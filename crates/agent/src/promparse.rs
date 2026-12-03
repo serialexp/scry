@@ -113,23 +113,55 @@ impl Scrape {
 }
 
 /// Parse a Prometheus text exposition body.
-pub fn parse(body: &str) -> Scrape {
+pub fn parse_bounded(body: &str, budget: usize) -> Option<Scrape> {
     let mut scrape = Scrape::default();
+    let mut used = 0usize;
     for raw in body.lines() {
         let line = raw.trim();
         if line.is_empty() {
             continue;
         }
         if let Some(rest) = line.strip_prefix('#') {
+            if rest.trim_start().starts_with("TYPE") {
+                // Include the hash table slot and generously account for its
+                // growth. Charging duplicate declarations is conservative.
+                used = used.checked_add(rest.len().saturating_add(128))?;
+                if used > budget {
+                    return None;
+                }
+            }
             parse_comment(rest.trim_start(), &mut scrape.types);
             continue;
         }
+        if line.len() > crate::cri::MAX_LOG_BYTES {
+            scrape.skipped += 1;
+            continue;
+        }
         match parse_sample_line(line) {
-            Some(m) => scrape.metrics.push(m),
+            Some(m) => {
+                used = used.checked_add(
+                    2 * std::mem::size_of::<ScrapedMetric>()
+                        + m.name.capacity()
+                        + m.labels.capacity() * std::mem::size_of::<LabelPair>()
+                        + m.labels
+                            .iter()
+                            .map(|pair| pair.key.capacity() + pair.value.capacity())
+                            .sum::<usize>(),
+                )?;
+                if used > budget {
+                    return None;
+                }
+                scrape.metrics.push(m);
+            }
             None => scrape.skipped += 1,
         }
     }
-    scrape
+    Some(scrape)
+}
+
+#[cfg(test)]
+pub fn parse(body: &str) -> Scrape {
+    parse_bounded(body, usize::MAX).unwrap()
 }
 
 /// Handle the content of a `#`-prefixed line (already stripped of `#`).

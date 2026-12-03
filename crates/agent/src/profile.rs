@@ -108,16 +108,20 @@ fn spawn_pull_task(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = ticker.tick() => match pull_once(&http, &target, duration, max_body_bytes).await {
-                    Ok(blob) => if tx.try_send(blob).is_err() {
+                _ = async {
+                    ticker.tick().await;
+                    let Ok(slot) = tx.try_reserve() else {
                         stats.backpressure_drops.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(target = %target.key, "dropping profile because outbound queue is full");
-                    },
-                    Err(error) => {
-                        stats.pull_failures.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(target = %target.key, %error, "pprof pull failed");
+                        return;
+                    };
+                    match pull_once(&http, &target, duration, max_body_bytes).await {
+                        Ok(blob) => { slot.send(blob); }
+                        Err(error) => {
+                            stats.pull_failures.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(target = %target.key, %error, "pprof pull failed");
+                        }
                     }
-                },
+                } => {},
                 _ = shutdown.changed() => if *shutdown.borrow() { break; },
             }
         }

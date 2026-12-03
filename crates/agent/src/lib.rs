@@ -42,10 +42,14 @@ use scry_client::Client;
 use status::{AgentRuntimeStats, SnapshotInputs};
 
 const ZSTD_LEVEL: i32 = 3;
+const LOG_QUEUE_CAPACITY: usize = 256;
+const FILTER_CACHE_CAPACITY: usize = 4096;
+const MAX_ENRICH_CACHE_ENTRY_BYTES: usize = 4096;
+const INGEST_IO_TIMEOUT: Duration = Duration::from_secs(10);
 // Scrape results can contain tens of thousands of owned series and samples. Keep
 // only a few waiting behind the batcher so upstream trouble cannot retain a huge
 // number of complete scrapes in memory.
-const METRICS_QUEUE_CAPACITY: usize = 4;
+const METRICS_QUEUE_CAPACITY: usize = 2;
 const PROFILE_QUEUE_CAPACITY: usize = 2;
 const METRIC_SAMPLE_WIRE_BYTES: usize = 24;
 const SERIES_WIRE_FIXED_BYTES: usize = 11; // fingerprint + type + label count
@@ -191,7 +195,7 @@ pub async fn run(args: Args) -> Result<()> {
     let profile_target_registry = discovery::new_profile_target_registry();
     let profile_stats = Arc::new(profile::ProfileStats::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (log_tx, mut log_rx) = mpsc::channel::<RawLog>(8192);
+    let (log_tx, mut log_rx) = mpsc::channel::<RawLog>(LOG_QUEUE_CAPACITY);
     let (metrics_tx, mut metrics_rx) =
         mpsc::channel::<scrape::ScrapeResult>(METRICS_QUEUE_CAPACITY);
     let (profiles_tx, mut profiles_rx) = mpsc::channel::<ProfileBlob>(PROFILE_QUEUE_CAPACITY);
@@ -312,23 +316,27 @@ pub async fn run(args: Args) -> Result<()> {
 
     // ── Connect ────────────────────────────────────────────────────────
     let signals = signal_mask(metrics_enabled, profile_config.enabled);
-    let mut conn = Client::connect(
-        &args.server_addr,
-        agent_id,
-        &node,
-        signals,
-        vec![
-            LabelPair {
-                key: "service".into(),
-                value: "scry-agent".into(),
-            },
-            LabelPair {
-                key: "node".into(),
-                value: node.clone(),
-            },
-        ],
+    let mut conn = tokio::time::timeout(
+        INGEST_IO_TIMEOUT,
+        Client::connect(
+            &args.server_addr,
+            agent_id,
+            &node,
+            signals,
+            vec![
+                LabelPair {
+                    key: "service".into(),
+                    value: "scry-agent".into(),
+                },
+                LabelPair {
+                    key: "node".into(),
+                    value: node.clone(),
+                },
+            ],
+        ),
     )
-    .await?;
+    .await
+    .context("ingest handshake timed out")??;
 
     // ── Signal → watch, observable from both the batcher loop and a flush
     // stuck mid-reconnect (so SIGTERM can't be swallowed by a backoff sleep).
@@ -471,6 +479,18 @@ pub async fn run(args: Args) -> Result<()> {
             &mut dropped,
         )
         .await;
+        if pending.record_count >= args.batch_max_lines
+            || pending.approx_bytes >= args.batch_max_bytes
+        {
+            flush(
+                &mut conn,
+                &mut pending,
+                &mut batch_id,
+                &mut runtime_stats,
+                &mut flush_sig,
+            )
+            .await?;
+        }
     }
     while let Ok(blob) = profiles_rx.try_recv() {
         flush_profile(
@@ -516,7 +536,11 @@ pub async fn run(args: Args) -> Result<()> {
     .await?;
     // Best-effort Goodbye: if the upstream is down at shutdown the socket is
     // dead and there's nothing to gracefully close.
-    if let Err(e) = conn.shutdown("agent shutdown").await {
+    let goodbye = tokio::time::timeout(INGEST_IO_TIMEOUT, conn.shutdown("agent shutdown")).await;
+    if let Err(e) = goodbye
+        .context("graceful goodbye timed out")
+        .and_then(|result| result)
+    {
         warn!(error = %e, "graceful goodbye failed (upstream likely down)");
     }
 
@@ -629,12 +653,16 @@ async fn ingest(
         let (fp, labels) = if pipeline.json_adds_labels() {
             // JSON labels vary per line → fingerprint isn't cacheable per stream.
             stream::enrich_labels(&base_labels, pipeline, obj)
+        } else if let Some(cached) = enrich_cache.get(&base_fp) {
+            cached.clone()
         } else {
-            // Labels stable per stream → rebuild once, cache by base fingerprint.
-            enrich_cache
-                .entry(base_fp)
-                .or_insert_with(|| stream::enrich_labels(&base_labels, pipeline, None))
-                .clone()
+            let enriched = stream::enrich_labels(&base_labels, pipeline, None);
+            if enrich_cache.len() < FILTER_CACHE_CAPACITY
+                && label_memory_bytes(&enriched.1) <= MAX_ENRICH_CACHE_ENTRY_BYTES
+            {
+                enrich_cache.insert(base_fp, enriched.clone());
+            }
+            enriched
         };
         let (attrs, body) = stream::enrich_entry(stream_name, rec.body, pipeline, obj);
         (fp, labels, attrs, body)
@@ -651,9 +679,11 @@ async fn ingest(
     };
 
     if !pipeline.keep.is_empty() {
-        let keep = *keep_cache
-            .entry(fp)
-            .or_insert_with(|| pipeline.keep.keeps(&labels));
+        let keep = if pipeline.json_adds_labels() {
+            pipeline.keep.keeps(&labels)
+        } else {
+            cached_keep(keep_cache, &pipeline.keep, fp, &labels)
+        };
         if !keep {
             *dropped += 1;
             // Sparse heartbeat so operators can see the filter cutting volume
@@ -675,7 +705,7 @@ async fn ingest(
         pending.ts_min = pending.ts_min.min(ts);
         pending.ts_max = pending.ts_max.max(ts);
     }
-    pending.approx_bytes += body.len() + 48;
+    pending.approx_bytes += body.capacity() + 48 + label_memory_bytes(&attributes);
     pending.record_count += 1;
 
     let entry = LogEntry {
@@ -688,13 +718,40 @@ async fn ingest(
     pending
         .streams
         .entry(fp)
-        .or_insert_with(|| LogStream {
-            fingerprint: fp,
-            labels,
-            entries: Vec::new(),
+        .or_insert_with(|| {
+            pending.approx_bytes += label_memory_bytes(&labels) + 128;
+            LogStream {
+                fingerprint: fp,
+                labels,
+                entries: Vec::new(),
+            }
         })
         .entries
         .push(entry);
+}
+
+fn label_memory_bytes(labels: &[LabelPair]) -> usize {
+    std::mem::size_of_val(labels)
+        + labels
+            .iter()
+            .map(|pair| pair.key.capacity() + pair.value.capacity())
+            .sum::<usize>()
+}
+
+fn cached_keep(
+    cache: &mut HashMap<u64, bool>,
+    keep: &scry_match::LabelFilter,
+    fingerprint: u64,
+    labels: &[LabelPair],
+) -> bool {
+    if let Some(kept) = cache.get(&fingerprint) {
+        return *kept;
+    }
+    let kept = keep.keeps(labels);
+    if cache.len() < FILTER_CACHE_CAPACITY {
+        cache.insert(fingerprint, kept);
+    }
+    kept
 }
 
 /// Fold one scrape result into bounded metrics batches.
@@ -720,9 +777,7 @@ async fn ingest_metrics(
     let mut kept = HashMap::with_capacity(result.series.len());
     for series in result.series {
         let keep = keep_filter.is_empty()
-            || *keep_cache
-                .entry(series.fingerprint)
-                .or_insert_with(|| keep_filter.keeps(&series.labels));
+            || cached_keep(keep_cache, keep_filter, series.fingerprint, &series.labels);
         if keep {
             kept.insert(series.fingerprint, (series, 0_usize));
         }
@@ -1004,7 +1059,11 @@ async fn ship_frame(
 ) -> Result<bool> {
     let mut backoff = Duration::from_millis(200);
     loop {
-        match conn.send_batch_stamped(frame).await {
+        match tokio::time::timeout(INGEST_IO_TIMEOUT, conn.send_batch_stamped(frame))
+            .await
+            .context("ingest batch send timed out")
+            .and_then(|result| result)
+        {
             Ok(()) => return Ok(true),
             Err(e) => {
                 warn!(error = %e, "batch send failed; reconnecting to ingest server");
@@ -1018,7 +1077,14 @@ async fn ship_frame(
                 return Ok(false);
             }
             runtime_stats.reconnect_attempts += 1;
-            match conn.reconnect().await {
+            let reconnect = tokio::select! {
+                _ = shutdown.changed() => return Ok(false),
+                result = tokio::time::timeout(INGEST_IO_TIMEOUT, conn.reconnect()) => result,
+            };
+            match reconnect
+                .context("ingest reconnect timed out")
+                .and_then(|result| result)
+            {
                 Ok(()) => {
                     runtime_stats.reconnect_successes += 1;
                     info!("reconnected to ingest server");

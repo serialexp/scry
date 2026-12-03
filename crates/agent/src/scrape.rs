@@ -29,6 +29,9 @@ use tracing::warn;
 
 use crate::promparse::{self, Scrape};
 
+const MAX_SCRAPE_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SCRAPE_STATE_BYTES: usize = 16 * 1024 * 1024;
+
 /// A resolved scrape target: where to fetch, the identifying labels every series
 /// from it carries, an optional bearer token, the TLS posture, and an optional
 /// exposed-label rename map (the metrics `label_map` from the config).
@@ -152,19 +155,42 @@ pub async fn scrape_once(
     now_ns: u64,
 ) -> ScrapeResult {
     let start = Instant::now();
-    let outcome = fetch(http, target).await;
+    let response = fetch(http, target).await;
     let elapsed_secs = start.elapsed().as_secs_f64();
+    let outcome = response.and_then(|body| {
+        let mut scrape = promparse::parse_bounded(&body, MAX_SCRAPE_STATE_BYTES)
+            .context("parsed scrape exceeds memory limit")?;
+        // Charge each sample as a new series. This bounds both the mapped
+        // result and its peak when target labels are copied into many series.
+        let target_bytes = label_bytes(&target.labels);
+        let mut mapped = 0usize;
+        for metric in &scrape.metrics {
+            let renamed_keys = metric
+                .labels
+                .iter()
+                .filter_map(|pair| target.label_map.get(&pair.key))
+                .map(String::len)
+                .sum::<usize>();
+            mapped = mapped.saturating_add(
+                target_bytes + label_bytes(&metric.labels) + metric.name.len() + renamed_keys + 256,
+            );
+            anyhow::ensure!(
+                mapped <= MAX_SCRAPE_STATE_BYTES,
+                "mapped scrape exceeds memory limit"
+            );
+        }
+        relabel_scrape(&mut scrape, &target.label_map);
+        Ok(scrape)
+    });
 
     let mut result = ScrapeResult::default();
     let up = match outcome {
-        Ok(body) => {
-            let mut scrape = promparse::parse(&body);
+        Ok(scrape) => {
             if scrape.skipped > 0 {
                 warn!(target = %target.url, skipped = scrape.skipped, "skipped malformed metric lines");
             }
             // Rename exposed labels (config metrics.label_map) before the
             // exported_<key> collision check inside scrape_to_series.
-            relabel_scrape(&mut scrape, &target.label_map);
             let (series, samples) = scrape_to_series(&scrape, &target.labels, now_ns);
             result.series = series;
             result.samples = samples;
@@ -188,18 +214,39 @@ pub async fn scrape_once(
     result
 }
 
+fn label_bytes(labels: &[LabelPair]) -> usize {
+    // Include a potential exported_ prefix on each exposed label.
+    labels
+        .iter()
+        .map(|pair| pair.key.len() + pair.value.len() + std::mem::size_of::<LabelPair>() + 9)
+        .sum()
+}
+
 /// HTTP GET the target body. Errors on a non-2xx status or transport failure.
 async fn fetch(http: &reqwest::Client, target: &ScrapeTarget) -> anyhow::Result<String> {
     let mut req = http.get(&target.url);
     if let Some(src) = &target.bearer {
         req = req.bearer_auth(src.resolve()?);
     }
-    let resp = req.send().await?;
+    let mut resp = req.send().await?;
     let status = resp.status();
     if !status.is_success() {
         anyhow::bail!("target returned HTTP {status}");
     }
-    Ok(resp.text().await?)
+    anyhow::ensure!(
+        resp.content_length()
+            .is_none_or(|n| n <= MAX_SCRAPE_BODY_BYTES as u64),
+        "scrape response exceeds byte limit",
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(
+            body.len() + chunk.len() <= MAX_SCRAPE_BODY_BYTES,
+            "scrape response exceeds byte limit"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).context("scrape response is not UTF-8")
 }
 
 /// Rename exposed metric label keys in place, per the metrics `label_map`

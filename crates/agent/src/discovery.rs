@@ -7,7 +7,7 @@
 //! watch only *enriches*: it maintains a uid → pod-labels map the batcher
 //! consults when building a stream's label set.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +25,10 @@ use crate::config::PodScrapeJob;
 use crate::cri::{spawn_tailer, PodPath, RawLog};
 use crate::profile::ProfileTarget;
 use crate::scrape::{self, ClientPool, ScrapeResult, ScrapeTarget};
+
+// At most one 16 KiB read buffer, three 64 KiB partial lines, and one
+// blocked send per tailer. Cap the number of tailers as well as each buffer.
+const MAX_LOG_TAILERS: usize = 256;
 
 /// Shared uid → pod-labels map, written by the watcher, read by the batcher.
 pub type PodRegistry = Arc<RwLock<HashMap<String, BTreeMap<String, String>>>>;
@@ -380,9 +384,8 @@ pub fn build_profile_target(pod: &Pod, node: &str) -> Option<ProfileTarget> {
     })
 }
 
-/// Periodically scan `logs_root` for container log files and keep one tailer
-/// running per file. New files get a tailer; vanished files (deleted pods)
-/// have theirs aborted. Tailers feed `tx`.
+/// Follow the newest restart log in each container directory. Retire the
+/// previous tailer even if kubelet still keeps its file on disk.
 pub fn spawn_log_scanner(
     logs_root: PathBuf,
     from_start: bool,
@@ -393,18 +396,24 @@ pub fn spawn_log_scanner(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut active: HashMap<PathBuf, tokio::task::JoinHandle<()>> = HashMap::new();
+        let mut first_scan = true;
         loop {
             let found = scan(&logs_root).await;
-            let found_set: HashSet<PathBuf> = found.iter().map(|(_, p)| p.clone()).collect();
+            for (_, handle) in
+                active.extract_if(|path, handle| !found.contains_key(path) || handle.is_finished())
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
 
-            for (pod, path) in found {
+            for (path, pod) in found {
                 if let std::collections::hash_map::Entry::Vacant(slot) = active.entry(path.clone())
                 {
                     info!(path = %path.display(), "tailing new container log");
                     let h = spawn_tailer(
                         Arc::new(pod),
                         path,
-                        from_start,
+                        from_start || !first_scan,
                         poll,
                         tx.clone(),
                         shutdown.clone(),
@@ -412,15 +421,7 @@ pub fn spawn_log_scanner(
                     slot.insert(h);
                 }
             }
-            // Drop tailers whose files vanished.
-            active.retain(|path, h| {
-                if found_set.contains(path) {
-                    true
-                } else {
-                    h.abort();
-                    false
-                }
-            });
+            first_scan = false;
 
             tokio::select! {
                 _ = tokio::time::sleep(scan_interval) => {}
@@ -436,10 +437,9 @@ pub fn spawn_log_scanner(
     })
 }
 
-/// Enumerate `<logs_root>/<pod_dir>/<container>/<N>.log`. Rotated files
-/// (`<N>.log.<timestamp>`) are skipped — their extension isn't `log`.
-async fn scan(logs_root: &PathBuf) -> Vec<(PodPath, PathBuf)> {
-    let mut out = Vec::new();
+/// Keep at most one `<logs_root>/<pod_dir>/<container>/<N>.log` per container.
+async fn scan(logs_root: &PathBuf) -> HashMap<PathBuf, PodPath> {
+    let mut out = HashMap::new();
     let mut pod_dirs = match tokio::fs::read_dir(logs_root).await {
         Ok(d) => d,
         Err(e) => {
@@ -463,13 +463,33 @@ async fn scan(logs_root: &PathBuf) -> Vec<(PodPath, PathBuf)> {
                 Ok(d) => d,
                 Err(_) => continue,
             };
+            let mut latest = None;
             while let Ok(Some(file)) = files.next_entry().await {
                 let path = file.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("log") {
                     continue;
                 }
-                if let Some(pp) = PodPath::from_log_file(&path) {
-                    out.push((pp, path));
+                let Some(restart) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                if latest.as_ref().is_none_or(|(n, _)| restart > *n) {
+                    latest = Some((restart, path));
+                }
+            }
+            if let Some((_, path)) = latest {
+                if let Some(pod) = PodPath::from_log_file(&path) {
+                    if out.len() == MAX_LOG_TAILERS {
+                        warn!(
+                            limit = MAX_LOG_TAILERS,
+                            "container log tailer limit reached"
+                        );
+                        return out;
+                    }
+                    out.insert(path, pod);
                 }
             }
         }
@@ -599,9 +619,14 @@ fn spawn_scrape_task(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = ticker.tick() => {
+                sent = async {
+                    ticker.tick().await;
+                    let Ok(slot) = tx.reserve().await else { return false; };
                     let result = scrape::scrape_once(&http, &target, scrape::now_unix_nano()).await;
-                    if tx.send(result).await.is_err() {
+                    slot.send(result);
+                    true
+                } => {
+                    if !sent {
                         break; // batcher gone
                     }
                 }

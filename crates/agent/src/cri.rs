@@ -23,11 +23,12 @@ use anyhow::{Context, Result};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{mpsc, watch};
-use tracing::{debug, warn};
+use tracing::debug;
 
 /// Largest slice of a log file we read in a single poll wake. Bounds the
 /// per-iteration allocation; if more is pending we loop again immediately.
-const READ_CHUNK: u64 = 4 * 1024 * 1024;
+const READ_CHUNK: usize = 16 * 1024;
+pub(crate) const MAX_LOG_BYTES: usize = 64 * 1024;
 
 /// Which CRI output stream a line came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,23 +125,37 @@ fn parse_line(line: &str) -> Option<(u64, Stream, bool, &str)> {
 
 /// Per-stream accumulator for partial (`P`) lines.
 #[derive(Default)]
+struct PartialLog {
+    body: String,
+    discarded: bool,
+}
+
+#[derive(Default)]
 struct PartialBufs {
-    stdout: String,
-    stderr: String,
+    stdout: PartialLog,
+    stderr: PartialLog,
 }
 
 impl PartialBufs {
     fn clear(&mut self) {
-        self.stdout.clear();
-        self.stderr.clear();
+        for partial in [&mut self.stdout, &mut self.stderr] {
+            partial.body.clear();
+            partial.discarded = false;
+        }
     }
 
-    fn buf(&mut self, s: Stream) -> &mut String {
+    fn buf(&mut self, s: Stream) -> &mut PartialLog {
         match s {
             Stream::Stdout => &mut self.stdout,
             Stream::Stderr => &mut self.stderr,
         }
     }
+}
+
+#[derive(Default)]
+struct LineBuffer {
+    bytes: Vec<u8>,
+    discarded: bool,
 }
 
 /// Spawn a polling tailer for one container log file. Emits [`RawLog`] into
@@ -160,19 +175,25 @@ pub fn spawn_tailer(
         if !from_start {
             offset = current_len(&path).await.unwrap_or(0);
         }
-        let mut leftover: Vec<u8> = Vec::new();
+        let mut chunk = vec![0; READ_CHUNK];
+        let mut leftover = LineBuffer::default();
         let mut partial = PartialBufs::default();
 
         loop {
             // Drain everything currently available, in bounded chunks.
             loop {
-                match read_new(&path, &mut offset, &mut leftover, &mut partial).await {
-                    Ok(Some(bytes)) => {
-                        if !bytes.is_empty() {
-                            process_chunk(&pod, &bytes, &mut partial, &tx).await;
+                match read_new(&path, &mut offset, &mut chunk).await {
+                    Ok(Some((n, reset))) => {
+                        if reset {
+                            leftover.bytes.clear();
+                            leftover.discarded = false;
+                            partial.clear();
                         }
-                        // A full chunk likely means more is pending; keep going.
-                        if bytes.len() < READ_CHUNK as usize {
+                        if !process_chunk(&pod, &chunk[..n], &mut leftover, &mut partial, &tx).await
+                        {
+                            return;
+                        }
+                        if n < READ_CHUNK {
                             break;
                         }
                     }
@@ -204,103 +225,116 @@ async fn current_len(path: &Path) -> Result<u64> {
     Ok(tokio::fs::metadata(path).await?.len())
 }
 
-/// Read newly-appended bytes from `path` starting at `*offset`, returning the
-/// completed-line bytes (everything up to the last `\n`). Updates `*offset`
-/// and stashes any trailing partial line into `leftover`. Detects truncation
-/// (file shorter than offset → rotated) and resets to the file start.
+/// Read newly appended bytes into reusable scratch and report truncation so
+/// the caller can discard partial lines from the previous file contents.
 async fn read_new(
     path: &Path,
     offset: &mut u64,
-    leftover: &mut Vec<u8>,
-    partial: &mut PartialBufs,
-) -> Result<Option<Vec<u8>>> {
+    chunk: &mut [u8],
+) -> Result<Option<(usize, bool)>> {
     let mut f = match File::open(path).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).context("open log file"),
     };
     let len = f.metadata().await?.len();
-    if len < *offset {
-        // Rotated or truncated: drop any cross-file partial state and start over.
+    let reset = len < *offset;
+    if reset {
         *offset = 0;
-        leftover.clear();
-        partial.clear();
     }
     if len == *offset {
-        return Ok(None);
+        return Ok(reset.then_some((0, true)));
     }
-    let to_read = (len - *offset).min(READ_CHUNK);
+    let to_read = (len - *offset).min(chunk.len() as u64) as usize;
     f.seek(SeekFrom::Start(*offset)).await?;
-    let mut buf = vec![0u8; to_read as usize];
-    f.read_exact(&mut buf).await?;
-    *offset += to_read;
-
-    // Combine with any previously-stashed partial bytes.
-    let mut combined = std::mem::take(leftover);
-    combined.extend_from_slice(&buf);
-
-    // Everything up to the last newline is complete; the tail is the new leftover.
-    match combined.iter().rposition(|&b| b == b'\n') {
-        Some(idx) => {
-            let rest = combined.split_off(idx + 1);
-            *leftover = rest;
-            Ok(Some(combined))
-        }
-        None => {
-            *leftover = combined;
-            Ok(Some(Vec::new()))
-        }
-    }
+    let n = f.read(&mut chunk[..to_read]).await?;
+    *offset += n as u64;
+    Ok(Some((n, reset)))
 }
 
-/// Parse complete lines from `bytes`, reassemble partials, and emit.
+/// Keep at most one physical partial line and one logical partial per stream.
+/// After an overflow, discard through the corresponding line terminator.
 async fn process_chunk(
     pod: &Arc<PodPath>,
     bytes: &[u8],
+    leftover: &mut LineBuffer,
     partial: &mut PartialBufs,
     tx: &mpsc::Sender<RawLog>,
-) {
-    for raw in bytes.split(|&b| b == b'\n') {
-        if raw.is_empty() {
+) -> bool {
+    for fragment in bytes.split_inclusive(|&b| b == b'\n') {
+        let complete = fragment.strip_suffix(b"\n");
+        let raw = complete.unwrap_or(fragment);
+        if leftover.discarded || leftover.bytes.len() + raw.len() > MAX_LOG_BYTES {
+            if !leftover.discarded {
+                debug!("discarding oversized physical CRI line");
+                leftover.bytes.clear();
+                partial.clear();
+            }
+            leftover.discarded = complete.is_none();
             continue;
         }
-        let line = match std::str::from_utf8(raw) {
-            Ok(s) => s,
-            Err(_) => {
-                warn!("skipping non-utf8 log line");
+        if complete.is_none() || !leftover.bytes.is_empty() {
+            let needed = leftover.bytes.len() + raw.len();
+            if needed > leftover.bytes.capacity() {
+                let capacity = next_line_capacity(leftover.bytes.capacity(), needed);
+                leftover
+                    .bytes
+                    .reserve_exact(capacity - leftover.bytes.len());
+            }
+            leftover.bytes.extend_from_slice(raw);
+            if complete.is_none() {
                 continue;
             }
-        };
-        let (ts, stream, is_full, msg) = match parse_line(line) {
-            Some(p) => p,
-            None => continue,
-        };
-
-        let buf = partial.buf(stream);
-        let body = if buf.is_empty() {
-            msg.to_string()
-        } else {
-            buf.push_str(msg);
-            std::mem::take(buf)
-        };
-
-        if !is_full {
-            // Partial: stash and wait for the terminating F line.
-            let buf = partial.buf(stream);
-            *buf = body;
-            continue;
         }
-
-        let rec = RawLog {
-            pod: Arc::clone(pod),
-            stream,
-            ts_unix_nano: ts,
-            body,
+        let line = if leftover.bytes.is_empty() {
+            raw
+        } else {
+            &leftover.bytes
         };
-        if tx.send(rec).await.is_err() {
-            break;
+        let record = parse_record(pod, line, partial);
+        leftover.bytes.clear();
+        if let Some(record) = record {
+            if tx.send(record).await.is_err() {
+                return false;
+            }
         }
     }
+    true
+}
+
+fn parse_record(pod: &Arc<PodPath>, raw: &[u8], partial: &mut PartialBufs) -> Option<RawLog> {
+    let line = std::str::from_utf8(raw).ok()?;
+    let (ts, stream, is_full, msg) = parse_line(line)?;
+    let buf = partial.buf(stream);
+    if buf.discarded || buf.body.len() + msg.len() > MAX_LOG_BYTES {
+        buf.body.clear();
+        buf.discarded = !is_full;
+        return None;
+    }
+    let body = if !buf.body.is_empty() || !is_full {
+        let needed = buf.body.len() + msg.len();
+        if needed > buf.body.capacity() {
+            let capacity = next_line_capacity(buf.body.capacity(), needed);
+            buf.body.reserve_exact(capacity - buf.body.len());
+        }
+        buf.body.push_str(msg);
+        if !is_full {
+            return None;
+        }
+        std::mem::take(&mut buf.body)
+    } else {
+        msg.to_owned()
+    };
+    Some(RawLog {
+        pod: Arc::clone(pod),
+        stream,
+        ts_unix_nano: ts,
+        body,
+    })
+}
+
+fn next_line_capacity(current: usize, needed: usize) -> usize {
+    (current * 2).max(needed).min(MAX_LOG_BYTES)
 }
 
 #[cfg(test)]
@@ -344,10 +378,64 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let mut partial = PartialBufs::default();
         let chunk = b"2024-10-01T12:00:00.000000000Z stdout P part1 \n2024-10-01T12:00:00.000000000Z stdout F part2\n";
-        process_chunk(&pod, chunk, &mut partial, &tx).await;
+        process_chunk(&pod, chunk, &mut LineBuffer::default(), &mut partial, &tx).await;
         let rec = rx.try_recv().unwrap();
         assert_eq!(rec.body, "part1 part2");
         assert_eq!(rec.stream, Stream::Stdout);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn stalled_shipper_bounds_queue_and_both_kinds_of_partial_lines() {
+        let pod = Arc::new(PodPath {
+            namespace: "ns".into(),
+            pod: "pod".into(),
+            uid: "uid".into(),
+            container: "c".into(),
+        });
+        let (tx, mut rx) = mpsc::channel(crate::LOG_QUEUE_CAPACITY);
+        let mut partial = PartialBufs::default();
+        let mut line = LineBuffer::default();
+        let chunk = vec![b'x'; READ_CHUNK];
+        for _ in 0..100 {
+            assert!(process_chunk(&pod, &chunk, &mut line, &mut partial, &tx).await);
+            assert!(line.bytes.capacity() <= MAX_LOG_BYTES);
+        }
+        assert!(line.discarded);
+        assert!(process_chunk(&pod, b"\n", &mut line, &mut partial, &tx).await);
+        let payload = "x".repeat(16 * 1024);
+        let fragment = format!("2024-10-01T12:00:00Z stdout P {payload}\n");
+        for _ in 0..100 {
+            assert!(process_chunk(&pod, fragment.as_bytes(), &mut line, &mut partial, &tx).await);
+            assert!(partial.stdout.body.capacity() <= MAX_LOG_BYTES);
+        }
+        assert!(partial.stdout.discarded);
+        let full = format!("2024-10-01T12:00:00Z stdout F {payload}\n");
+        assert!(process_chunk(&pod, full.as_bytes(), &mut line, &mut partial, &tx).await);
+        assert!(
+            rx.is_empty(),
+            "discard the rest of the oversized logical entry"
+        );
+
+        // No receiver progress, as when the batcher is retrying a dead peer.
+        let sender = tokio::spawn(async move {
+            for _ in 0..=crate::LOG_QUEUE_CAPACITY {
+                if !process_chunk(&pod, full.as_bytes(), &mut line, &mut partial, &tx).await {
+                    return;
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rx.len() < crate::LOG_QUEUE_CAPACITY {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(rx.len(), crate::LOG_QUEUE_CAPACITY);
+        assert!(!sender.is_finished(), "tailer must pause with a full queue");
+        assert_eq!(rx.recv().await.unwrap().body.len(), payload.len());
+        sender.await.unwrap();
+        assert_eq!(rx.len(), crate::LOG_QUEUE_CAPACITY);
     }
 }
