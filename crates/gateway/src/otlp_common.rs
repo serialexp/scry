@@ -27,13 +27,25 @@ struct ExportError {
     message: String,
 }
 
-pub(crate) fn http_export_error(status: StatusCode, message: String) -> Response {
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/x-protobuf")],
-        ExportError { message }.encode_to_vec(),
-    )
-        .into_response()
+#[derive(Debug)]
+pub struct OtlpHttpError(StatusCode, String);
+
+impl From<(StatusCode, String)> for OtlpHttpError {
+    fn from((status, message): (StatusCode, String)) -> Self {
+        Self(status, message)
+    }
+}
+
+impl IntoResponse for OtlpHttpError {
+    fn into_response(self) -> Response {
+        let Self(status, message) = self;
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/x-protobuf")],
+            ExportError { message }.encode_to_vec(),
+        )
+            .into_response()
+    }
 }
 
 pub(crate) fn grpc_delivery_error(error: anyhow::Error) -> tonic::Status {

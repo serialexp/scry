@@ -22,8 +22,8 @@ use scry_proto::{
 
 use crate::{
     otlp_common::{
-        anyvalue_to_string, decode_request, encode_response, hex_lower, http_export_error,
-        insert_if_absent, kv_to_labels,
+        anyvalue_to_string, decode_request, encode_response, hex_lower, insert_if_absent,
+        kv_to_labels, OtlpHttpError,
     },
     sink::{http_delivery_error, AppState, CanonicalLogsBatch, LogsFanout},
 };
@@ -56,20 +56,18 @@ pub async fn handle(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Response, Response> {
+) -> Result<Response, OtlpHttpError> {
     let (request, encoding) = decode_request::<ExportLogsServiceRequest>(&headers, body)
         .inspect_err(|_| {
             if let Some(metrics) = state.metrics() {
                 metrics.inbound_rejected(crate::metrics::Inbound::OtlpHttp);
             }
-        })
-        .map_err(|(status, message)| http_export_error(status, message))?;
+        })?;
     let response = accept(&state, request).await.map_err(|error| {
         if let Some(metrics) = state.metrics() {
             metrics.inbound_rejected(crate::metrics::Inbound::OtlpHttp);
         }
-        let (status, message) = http_delivery_error(error);
-        http_export_error(status, message)
+        OtlpHttpError::from(http_delivery_error(error))
     })?;
     if let Some(metrics) = state.metrics() {
         metrics.inbound_accepted(crate::metrics::Inbound::OtlpHttp);
