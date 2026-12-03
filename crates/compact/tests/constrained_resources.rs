@@ -2,19 +2,232 @@
 
 use std::{sync::Arc, time::Duration};
 
+use arrow::array::{Array, FixedSizeBinaryArray, UInt64Array};
 use bytes::Bytes;
 use futures::StreamExt;
 use object_store::{memory::InMemory, path::Path as ObjPath, ObjectStore, ObjectStoreExt};
-use scry_block::postings::encode_postings;
-use scry_block::{block_path, BlockBuilder, BlockBuilderConfig, LogsBlockBuilder};
+use scry_block::postings::{decode_postings, encode_postings};
+use scry_block::{
+    block_path, BlockBuilder, BlockBuilderConfig, LogsBlockBuilder, MetricsBlockBuilder,
+    TracesBlockBuilder,
+};
 use scry_catalog::Catalog;
 use scry_compact::{compact_once, CompactConfig, CompactResources, ResourceConfig};
-use scry_proto::streaming::LogsAppender;
+use scry_proto::streaming::{DecodedSpan, LogsAppender, MetricsAppender, TracesAppender};
 use tempfile::TempDir;
 use uuid::Uuid;
 
 const MIB: u64 = 1024 * 1024;
 const BUCKET: &str = "test";
+
+#[tokio::test]
+async fn trace_l2_runs_merge_in_global_order_without_an_external_sort() {
+    const BLOCKS: u64 = 8;
+    const ROWS: u64 = 12_000;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let tmp = TempDir::new().unwrap();
+    let catalog = Catalog::open(&tmp.path().join("catalog.sqlite"), BUCKET).unwrap();
+    let writer = Uuid::now_v7();
+    for block in 0..BLOCKS {
+        let mut builder = TracesBlockBuilder::new(writer, block_cfg());
+        for row in (0..ROWS).rev() {
+            let trace_id = (row / 4 + 1).to_be_bytes();
+            let mut id = [0; 16];
+            id[8..].copy_from_slice(&trace_id);
+            let start = 1_000_000 + row * BLOCKS + block;
+            builder.append_span(&DecodedSpan {
+                trace_id: &id,
+                span_id: &start.to_be_bytes(),
+                parent_span_id: None,
+                resource_labels: &[],
+                scope_name: b"test",
+                scope_version: b"1",
+                name: b"checkout",
+                kind: 0,
+                start_unix_nano: start,
+                end_unix_nano: start + 100,
+                status_code: 0,
+                status_message: b"",
+                attributes: &[],
+                events: &[],
+                links: &[],
+            });
+        }
+        let mut meta = builder
+            .finish_and_upload(store.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        meta.level = 2;
+        let encoded = serde_json::to_vec(&meta).unwrap();
+        meta.meta_json_size_bytes = Some(encoded.len() as u64);
+        store
+            .put(&sidecar_path(&meta, "meta.json"), encoded.into())
+            .await
+            .unwrap();
+        catalog.insert_block(&meta).unwrap();
+    }
+    let catalog = Arc::new(std::sync::Mutex::new(catalog));
+    let mut config = ResourceConfig::from_envelope(512 * MIB);
+    config.datafusion_memory_bytes = 4 * MIB;
+    let resources = CompactResources::new(config.clone()).unwrap();
+    let report = compact_once(
+        store.clone(),
+        &catalog,
+        BUCKET,
+        &CompactConfig::default(),
+        &block_cfg(),
+        resources.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.merges, 1, "{report:?}");
+    assert_eq!(report.blocks_in as u64, BLOCKS);
+    let output = catalog
+        .lock()
+        .unwrap()
+        .list_blocks()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .meta;
+    assert_eq!(output.level, 3);
+    let bytes = store
+        .get(&sidecar_path(&output, "parquet"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let batches = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut previous = ([0; 16], 0);
+    let mut count = 0;
+    for batch in batches {
+        let batch = batch.unwrap();
+        let ids = batch
+            .column_by_name("trace_id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        let starts = batch
+            .column_by_name("start_unix_nano")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            let next = (ids.value(row).try_into().unwrap(), starts.value(row));
+            assert!(previous < next);
+            previous = next;
+            count += 1;
+        }
+    }
+    assert_eq!(count, BLOCKS * ROWS);
+    assert!(resources.telemetry().datafusion_peak_bytes as u64 <= config.datafusion_memory_bytes);
+    assert_eq!(resources.telemetry().sampled_spill_peak_bytes, 0);
+}
+
+#[tokio::test]
+async fn eight_metrics_blocks_merge_compressed_postings_under_a_tight_datafusion_pool() {
+    const SERIES_PER_INPUT: u64 = 12_000;
+    const BLOCKS: usize = 8;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let tmp = TempDir::new().unwrap();
+    let catalog = Catalog::open(&tmp.path().join("catalog.sqlite"), BUCKET).unwrap();
+    let writer = Uuid::now_v7();
+    let mut expected = Vec::with_capacity(BLOCKS * SERIES_PER_INPUT as usize);
+    for block in 0..BLOCKS as u64 {
+        let mut builder = MetricsBlockBuilder::new(writer, block_cfg());
+        for series in 0..SERIES_PER_INPUT {
+            let id = block * SERIES_PER_INPUT + series + 1;
+            let fp = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            builder.observe_series(
+                fp,
+                1,
+                vec![
+                    (b"__name__".to_vec(), b"requests_total".to_vec()),
+                    (
+                        b"instance".to_vec(),
+                        format!("node-{}", series % 256).into_bytes(),
+                    ),
+                ],
+            );
+            builder.append_sample(fp, 1_000_000 + id, series as f64);
+            expected.push(fp);
+        }
+        let meta = builder
+            .finish_and_upload(store.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(meta.postings_size_bytes.unwrap() > 100_000);
+        catalog.insert_block(&meta).unwrap();
+    }
+    expected.sort_unstable();
+    let catalog = Arc::new(std::sync::Mutex::new(catalog));
+    let mut config = ResourceConfig::from_envelope(512 * MIB);
+    config.datafusion_memory_bytes = 4 * MIB;
+    let resources = CompactResources::new(config.clone()).unwrap();
+    let policy = CompactConfig {
+        signal_filter: Some("metrics".into()),
+        ..CompactConfig::default()
+    };
+    let plan = scry_compact::plan_catalog(&catalog.lock().unwrap(), &policy)
+        .unwrap()
+        .merges
+        .pop()
+        .unwrap();
+    assert_eq!(plan.inputs.len(), BLOCKS);
+    let outcome = scry_compact::compact_partition(
+        &plan,
+        store.clone(),
+        &catalog,
+        BUCKET,
+        writer,
+        &policy,
+        &block_cfg(),
+        &scry_block::AlwaysValid,
+        &scry_block::NoopSink,
+        &resources,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error:#}"));
+    assert!(matches!(
+        outcome,
+        scry_compact::PartitionOutcome::Merged { .. }
+    ));
+    let output = catalog
+        .lock()
+        .unwrap()
+        .list_blocks()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .meta;
+    assert_eq!(output.row_count, BLOCKS as u64 * SERIES_PER_INPUT);
+    assert_eq!(output.level, 1);
+    let bytes = store
+        .get(&sidecar_path(&output, "postings.parquet"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let posting = decode_postings(bytes)
+        .unwrap()
+        .into_iter()
+        .find(|(key, _)| key.0 == "__name__" && key.1 == "requests_total")
+        .unwrap();
+    assert_eq!(posting.1, expected);
+    let telemetry = resources.telemetry();
+    assert!(telemetry.weighted_peak_bytes <= config.non_datafusion_memory_bytes);
+    assert!(telemetry.datafusion_peak_bytes as u64 <= config.datafusion_memory_bytes);
+    assert_eq!(telemetry.sampled_spill_peak_bytes, 0);
+}
 
 fn block_cfg() -> BlockBuilderConfig {
     BlockBuilderConfig {
@@ -163,19 +376,25 @@ async fn large_input_meta_does_not_block_compaction() {
 #[tokio::test]
 async fn oversized_uncompressed_postings_row_group_fails_preflight() {
     let (store, catalog, _tmp) = fixture(["first", "second"]).await;
-    let input = catalog.lock().unwrap().list_blocks().unwrap()[0].clone();
-    // The catalog retains the original small compressed-sidecar estimate, so
-    // admission succeeds; parquet metadata then exposes this pathological row
-    // group's much larger uncompressed size before any rows are decoded.
+    let mut input = catalog.lock().unwrap().list_blocks().unwrap()[0].clone();
+    // Record the actual compressed size in the catalog. Preflight must still
+    // defer this pathological row from its measured Parquet shape, before any
+    // row is decoded or output is staged.
     let entries = vec![(
         ("service".to_owned(), "api".to_owned()),
-        (0..300_000).collect(),
+        (0..700_000).collect(),
     )];
     let bytes = encode_postings(&entries, &block_cfg().postings_writer_props().unwrap()).unwrap();
+    input.meta.postings_size_bytes = Some(bytes.len() as u64);
     store
         .put(&sidecar_path(&input.meta, "postings.parquet"), bytes.into())
         .await
         .unwrap();
+    {
+        let catalog = catalog.lock().unwrap();
+        catalog.delete_blocks(&[input.meta.uuid]).unwrap();
+        catalog.insert_block(&input.meta).unwrap();
+    }
 
     let resources = constrained(Duration::from_secs(1));
     let report = compact_once(
@@ -193,6 +412,7 @@ async fn oversized_uncompressed_postings_row_group_fails_preflight() {
     assert_eq!(meta_count(&store).await, 2, "no output committed");
     assert_eq!(catalog.lock().unwrap().list_blocks().unwrap().len(), 2);
     assert_eq!(resources.telemetry().weighted_running_bytes, 0);
+    assert_eq!(resources.telemetry().admissions, 0);
 }
 
 #[tokio::test]

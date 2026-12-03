@@ -336,6 +336,10 @@ impl Catalog {
               ON blocks(bucket, signal, date, level)
               WHERE deleted_at IS NULL AND superseded = 0;
 
+            CREATE INDEX IF NOT EXISTS idx_blocks_compact_candidates
+              ON blocks(bucket, signal, date, level, schema_version, byte_size, ts_min, uuid)
+              WHERE deleted_at IS NULL AND superseded = 0;
+
             -- Durable, order-independent compaction claims. No foreign keys:
             -- both ancestors and intermediate descendants are intentionally
             -- removable while the claim remains useful for stale-peer repair.
@@ -680,6 +684,64 @@ impl Catalog {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Select only the smallest compatible fanout from each eligible partition.
+    /// SQLite scans the covering index once for group counts, then reads the
+    /// first fanout rows by size per qualifying group.
+    pub fn compaction_inputs(
+        &self,
+        fanout: usize,
+        max_level: u32,
+        signal: Option<&str>,
+    ) -> Result<Vec<CatalogEntry>> {
+        let fanout = i64::try_from(fanout).context("compaction fanout exceeds SQLite integer")?;
+        let mut partitions = self.conn.prepare_cached(
+            "SELECT signal, date, level, schema_version FROM blocks
+             WHERE bucket = ?1 AND (?2 IS NULL OR signal = ?2) AND level < ?3
+               AND deleted_at IS NULL AND superseded = 0
+             GROUP BY signal, date, level, schema_version HAVING count(*) >= ?4",
+        )?;
+        let mut inputs = self.conn.prepare_cached(
+            "SELECT uuid, bucket, signal, date, writer_id, level, ts_min, ts_max, row_count,
+                    byte_size, schema_version, NULL, has_postings, postings_size_bytes,
+                    has_body_bloom, body_bloom_size_bytes, wal_seg_max, wal_shard, meta_json_size_bytes
+             FROM blocks
+             WHERE bucket = ?1 AND signal = ?2 AND date = ?3 AND level = ?4 AND schema_version = ?5
+               AND deleted_at IS NULL AND superseded = 0
+             ORDER BY byte_size, ts_min, uuid LIMIT ?6",
+        )?;
+        let mut groups = partitions.query(params![self.bucket, signal, max_level, fanout])?;
+        let mut out = Vec::new();
+        while let Some(row) = groups.next()? {
+            let signal = row.get_ref(0)?.as_str()?;
+            let date = row.get_ref(1)?.as_str()?;
+            let level: i64 = row.get(2)?;
+            let schema: i64 = row.get(3)?;
+            let selected = inputs.query_map(
+                params![self.bucket, signal, date, level, schema, fanout],
+                row_to_entry,
+            )?;
+            for input in selected {
+                out.push(input?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Revalidate individual planned inputs after reconciling the partition.
+    pub fn all_blocks_live(&self, uuids: impl IntoIterator<Item = Uuid>) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM blocks WHERE uuid = ?1 AND deleted_at IS NULL AND superseded = 0",
+        )?;
+        for uuid in uuids {
+            let mut buf = Uuid::encode_buffer();
+            let text: &str = uuid.hyphenated().encode_lower(&mut buf);
+            if !stmt.exists([text])? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// List at most `limit` live blocks for a given signal and schema version,

@@ -37,6 +37,72 @@ fn meta(uuid: Uuid, writer: Uuid, ts_min: u64, rows: u64) -> BlockMeta {
     }
 }
 
+#[test]
+fn compaction_inputs_select_smallest_live_blocks_with_matching_schema() {
+    let tmp = TempDir::new().unwrap();
+    let catalog = Catalog::open(&tmp.path().join("catalog.sqlite"), "test").unwrap();
+    let writer = Uuid::now_v7();
+    let mut blocks = (1..=5)
+        .map(|size| meta(Uuid::now_v7(), writer, 1000, size))
+        .collect::<Vec<_>>();
+    blocks[1].schema_version = 2;
+    blocks[2].level = 3;
+    for block in &blocks {
+        catalog.insert_block(block).unwrap();
+    }
+    catalog.mark_deleted(&[blocks[0].uuid], 1, 2).unwrap();
+    let chosen = catalog.compaction_inputs(2, 3, Some("dummy")).unwrap();
+    assert_eq!(
+        chosen
+            .iter()
+            .map(|entry| entry.meta.uuid)
+            .collect::<Vec<_>>(),
+        vec![blocks[3].uuid, blocks[4].uuid]
+    );
+    assert!(catalog
+        .all_blocks_live(chosen.iter().map(|entry| entry.meta.uuid))
+        .unwrap());
+    assert!(!catalog.all_blocks_live([blocks[0].uuid]).unwrap());
+    assert!(catalog
+        .compaction_inputs(2, 3, Some("logs"))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+#[ignore = "production-sized catalog benchmark"]
+fn bench_compaction_candidates_at_production_scale() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("catalog.sqlite");
+    let catalog = Catalog::open(&path, "test").unwrap();
+    let fixture = Connection::open(&path).unwrap();
+    fixture
+        .execute_batch(
+            "WITH RECURSIVE numbers(n) AS (
+             VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 270701
+         )
+         INSERT INTO blocks (uuid, bucket, signal, date, writer_id, level,
+                             ts_min, ts_max, row_count, byte_size, schema_version)
+         SELECT printf('00000000-0000-4000-8000-%012x', n), 'test',
+                CASE WHEN n % 20 = 0 THEN 'logs' ELSE 'metrics' END,
+                date('2026-01-01', printf('+%d days', n % 7)),
+                '00000000-0000-4000-8000-000000000001',
+                CASE WHEN n > 268050 THEN 1 ELSE 0 END,
+                n, n, 100000, 256000 + n % 1700, 1
+         FROM numbers",
+        )
+        .unwrap();
+    drop(fixture);
+    let started = std::time::Instant::now();
+    let selected = catalog.compaction_inputs(8, 3, None).unwrap();
+    eprintln!(
+        "270,701 live catalog rows, {} candidates, planning {:?}",
+        selected.len(),
+        started.elapsed()
+    );
+    assert_eq!(selected.len(), 2 * 7 * 2 * 8);
+}
+
 /// D-054: inserting a block advances the persistent WAL high-water
 /// atomically, monotonically, and per-`(writer, signal, shard)`; and the
 /// `wal_seg_max`/`wal_shard` columns round-trip through `list_blocks`.

@@ -234,7 +234,7 @@ pub struct Args {
     #[arg(long)]
     compact_memory_budget_mib: Option<u64>,
 
-    /// Directory for bounded compaction spill files.
+    /// Directory for bounded compaction spill files. Defaults to a sibling of the catalog.
     #[arg(long)]
     compact_spill_dir: Option<PathBuf>,
 
@@ -957,7 +957,8 @@ pub async fn run(args: Args) -> Result<()> {
                 scry_resources::resolve_memory_budget(args.compact_memory_budget_mib, detected)
                     .context("resolving embedded compaction memory budget")?;
             let mut compact_resource_cfg = ResourceConfig::from_envelope(budget.bytes);
-            compact_resource_cfg.spill_dir = args.compact_spill_dir.clone();
+            compact_resource_cfg
+                .set_catalog_spill_dir(&catalog_path, args.compact_spill_dir.clone());
             compact_resource_cfg.allow_memory_backed_spill = args.compact_allow_memory_backed_spill;
             compact_resource_cfg.spill_bytes = args
                 .compact_spill_max_mib
@@ -1299,8 +1300,9 @@ async fn run_maintenance_loop<L: LeaseProvider>(
     {
         let stuck = catalog
             .lock()
-            .map(|c| c.list_blocks().unwrap_or_default())
-            .map(|live| scry_compact::validate_against_catalog(&live, &compact_cfg))
+            .ok()
+            .and_then(|c| scry_compact::plan_catalog(&c, &compact_cfg).ok())
+            .map(|plan| plan.oversized)
             .unwrap_or_default();
         if !stuck.is_empty() {
             warn!(

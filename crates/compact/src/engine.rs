@@ -45,7 +45,7 @@ use scry_catalog::{Catalog, CatalogHandle, PendingReap};
 use uuid::Uuid;
 
 use crate::merge::merge_blocks;
-use crate::policy::{plan_merges, CompactConfig, OversizedPartition, PlannedMerge};
+use crate::policy::{plan_catalog, CompactConfig, OversizedPartition, PlannedMerge};
 use crate::resource::CompactResources;
 
 // A body bloom stores roughly 1.2 bytes per distinct gram at the default 1%
@@ -80,9 +80,11 @@ pub(crate) fn meta_json_estimate(inputs: &[scry_catalog::CatalogEntry]) -> u64 {
     })
 }
 
-fn estimate_non_datafusion_bytes(plan: &PlannedMerge, resources: &CompactResources) -> Result<u64> {
-    let (postings, body_blooms) = plan
-        .inputs
+pub(crate) fn estimate_sidecar_bytes(
+    inputs: &[scry_catalog::CatalogEntry],
+    resources: &CompactResources,
+) -> Result<u64> {
+    let (postings, body_blooms) = inputs
         .iter()
         .try_fold((0u64, 0u64), |(postings, body_blooms), entry| {
             // Older sidecars may advertise an index without recording its size.
@@ -108,8 +110,6 @@ fn estimate_non_datafusion_bytes(plan: &PlannedMerge, resources: &CompactResourc
             requested_bytes: u64::MAX,
             budget_bytes: resources.config().non_datafusion_memory_bytes,
         })?;
-    let fixed = resources.config().merge_fixed_bytes();
-    let meta_estimate = meta_json_estimate(&plan.inputs);
     postings
         .checked_mul(SIDECAR_DECODE_MULTIPLIER)
         .and_then(|bytes| {
@@ -117,8 +117,6 @@ fn estimate_non_datafusion_bytes(plan: &PlannedMerge, resources: &CompactResourc
                 .checked_mul(BODY_BLOOM_WORKING_SET_MULTIPLIER)
                 .and_then(|bloom| bytes.checked_add(bloom))
         })
-        .and_then(|bytes| bytes.checked_add(fixed))
-        .and_then(|bytes| bytes.checked_add(meta_estimate))
         .ok_or_else(|| {
             crate::resource::ResourceError::RequestTooLarge {
                 requested_bytes: u64::MAX,
@@ -201,10 +199,9 @@ pub async fn compact_once(
     resources: Arc<CompactResources>,
 ) -> Result<CompactReport> {
     cfg.validate().context("invalid compaction policy")?;
-    let live = catalog
-        .with(|c| c.list_blocks())
-        .context("list live blocks")?;
-    let plan = plan_merges(&live, cfg);
+    let plan = catalog
+        .with(|c| plan_catalog(c, cfg))
+        .context("plan catalog compaction")?;
     let plans = plan.merges;
     let mut report = CompactReport {
         oversized: plan.oversized.len(),
@@ -221,7 +218,7 @@ pub async fn compact_once(
     // is process-wide and survives across passes.
     let writer_id = Uuid::now_v7();
 
-    let parallelism = cfg.parallelism.max(1);
+    let parallelism = resources.merge_parallelism(cfg.parallelism);
     let results: Vec<_> = futures::stream::iter(plans.into_iter().map(|plan| {
         let store = store.clone();
         let catalog = catalog.clone();
@@ -365,18 +362,6 @@ pub async fn compact_partition<C: CatalogHandle>(
         return Ok(PartitionOutcome::Aborted);
     }
 
-    // DataFusion accounts for parquet input decoding and sort state in its own
-    // spill-aware pool. Weighted admission covers the fixed output writer plus
-    // sidecar state, estimated from sidecar sizes rather than charging the main
-    // parquet a second time. Postings need decoded-map/Arrow headroom. A body
-    // bloom's compact bitset substantially understates the streaming builder's
-    // distinct-gram hash set, so estimate that working representation separately.
-    let estimated = estimate_non_datafusion_bytes(plan, resources)?;
-    let resource_permit = resources
-        .admit(estimated)
-        .await
-        .context("compaction resource admission")?;
-
     // 1. Merge → upload data objects → fenced meta.json commit. `None` means
     //    the fence tripped before the commit; the inputs are untouched.
     let merged = match merge_blocks(
@@ -389,7 +374,6 @@ pub async fn compact_partition<C: CatalogHandle>(
         block_cfg,
         fence,
         resources,
-        resource_permit.reserved_bytes(),
     )
     .await
     .with_context(|| format!("merging {} {} blocks", plan.inputs.len(), plan.signal))?
@@ -482,8 +466,8 @@ fn now_unix_nano() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{estimate_non_datafusion_bytes, is_resource_failure};
-    use crate::{CompactResources, PlannedMerge, ResourceConfig};
+    use super::{estimate_sidecar_bytes, is_resource_failure};
+    use crate::{CompactResources, ResourceConfig};
     use datafusion::error::DataFusionError;
     use scry_block::BlockMeta;
     use scry_catalog::CatalogEntry;
@@ -520,18 +504,12 @@ mod tests {
             bucket: "test".into(),
             level: 0,
         };
-        let plan = PlannedMerge {
-            signal: "logs".into(),
-            date: "1970-01-01".into(),
-            input_level: 0,
-            inputs: vec![entry],
-        };
         let resources =
             CompactResources::new(ResourceConfig::from_envelope(512 * 1024 * 1024)).unwrap();
 
-        let estimated = estimate_non_datafusion_bytes(&plan, &resources).unwrap();
+        let estimated = estimate_sidecar_bytes(&[entry], &resources).unwrap();
         assert!(
-            estimated >= resources.config().merge_fixed_bytes() + 2 * 1024 * 1024 * 160,
+            estimated >= 2 * 1024 * 1024 * 160,
             "unknown bloom size must not be charged as zero"
         );
     }

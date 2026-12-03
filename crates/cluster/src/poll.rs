@@ -36,7 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::{path::Path as ObjPath, ObjectStore, ObjectStoreExt};
 use scry_block::BlockMeta;
 use scry_catalog::{date_dir, CatalogHandle};
@@ -93,7 +93,7 @@ pub const DEFAULT_POLL_LOOKBACK: Duration = Duration::from_secs(15 * 60);
 pub async fn poll_once<C, S>(
     store: &S,
     catalog: &C,
-    bucket: &str,
+    _bucket: &str,
     lookback: Duration,
 ) -> Result<PollReport>
 where
@@ -141,7 +141,7 @@ where
                 Ok(())
             })
             .context("probe listed blocks against the catalog")?;
-        fetch_and_apply(store, catalog, bucket, locations, Some(&known), &mut report).await?;
+        fetch_and_apply(store, catalog, locations, Some(&known), &mut report, true).await?;
     }
 
     Ok(report)
@@ -183,7 +183,7 @@ where
 pub async fn full_walk_with_grace<C, S>(
     store: &S,
     catalog: &C,
-    bucket: &str,
+    _bucket: &str,
     reap_grace: Duration,
 ) -> Result<PollReport>
 where
@@ -207,7 +207,7 @@ where
         known_blocks = known.len(),
         "catalog full-walk listing complete; fetching sidecars"
     );
-    fetch_and_apply(store, catalog, bucket, locations, Some(&known), &mut report).await?;
+    fetch_and_apply(store, catalog, locations, Some(&known), &mut report, true).await?;
     tracing::info!(
         seen = report.seen,
         skipped = report.skipped,
@@ -234,7 +234,7 @@ where
 pub async fn reconcile_partition<C, S>(
     store: &S,
     catalog: &C,
-    bucket: &str,
+    _bucket: &str,
     signal: &str,
     date: &str,
     reap_grace: Duration,
@@ -244,23 +244,35 @@ where
     S: ObjectStore + ?Sized,
 {
     let prefix = ObjPath::from(format!("{signal}/{}/", date.replace('-', "/")));
-    let locations = collect_meta_locations(store, Some(&prefix)).await?;
     let mut report = PollReport::default();
-    // Filtered by what the catalog already holds, exactly as D-066 taught the
-    // full walk. The LIST is still authoritative — it discovers every committed
-    // `meta.json` in the prefix, including one a crashed peer wrote — but the
-    // GETs skip sidecars the catalog already has. On a converged catalog this
-    // turns ~3,900 GETs into approximately zero, dropping the per-partition
-    // cost from ~50 s to the LIST time (~2 s).
-    //
-    // This was previously `None` ("deliberately unfiltered") out of caution.
-    // The filter is safe because `known_block_uuids()` returns every row in
-    // `blocks` (no liveness filter), so a superseded or soft-deleted block is
-    // still "known" and never re-fetched — matching the full walk's guarantee.
-    let known = catalog
-        .with(|c| c.known_block_uuids())
-        .context("load known block uuids for partition reconcile")?;
-    fetch_and_apply(store, catalog, bucket, locations, Some(&known), &mut report).await?;
+    // LIST remains authoritative. Probe known UUIDs in bounded batches so a
+    // busy day does not retain the full object listing or a catalog snapshot.
+    // Incremental polling owns cursors here: a batch of this listing alone
+    // cannot prove it is safe to advance one past unseen keys.
+    let mut listings = store
+        .list(Some(&prefix))
+        .try_filter(|meta| futures::future::ready(meta.location.as_ref().ends_with(".meta.json")))
+        .try_chunks(256);
+    while let Some(page) = listings.next().await {
+        let page = page
+            .map_err(|error| error.1)
+            .context("list compaction partition")?;
+        let mut unknown = Vec::new();
+        catalog.with(|c| -> Result<()> {
+            for meta in page {
+                if let Some(key) = parse_block_key(&meta.location) {
+                    if c.has_block(key.uuid)? {
+                        report.seen += 1;
+                        report.skipped += 1;
+                        continue;
+                    }
+                }
+                unknown.push(meta.location);
+            }
+            Ok(())
+        })?;
+        fetch_and_apply(store, catalog, unknown, None, &mut report, false).await?;
+    }
     // The caller compacts on the strength of this reconcile. A committed
     // sidecar that could not be fetched may be exactly the prior holder's
     // output whose inputs now look live; merging them again would create a
@@ -449,10 +461,10 @@ fn bump_high(high: &mut HashMap<String, Uuid>, prefix: &str, uuid: Uuid) {
 async fn fetch_and_apply<C, S>(
     store: &S,
     catalog: &C,
-    _bucket: &str,
     locations: Vec<ObjPath>,
     known: Option<&HashSet<Uuid>>,
     report: &mut PollReport,
+    advance_cursors: bool,
 ) -> Result<()>
 where
     C: CatalogHandle,
@@ -503,7 +515,11 @@ where
         };
         (loc, res)
     }))
-    .buffer_unordered(SIDECAR_FETCH_CONCURRENCY);
+    .buffer_unordered(if advance_cursors {
+        SIDECAR_FETCH_CONCURRENCY
+    } else {
+        2
+    });
 
     while let Some((loc, res)) = fetches.next().await {
         report.seen += 1;
@@ -519,7 +535,9 @@ where
                 // earned, which on a large bucket is hours of work thrown away
                 // for one flaky GET.
                 report.fetch_failed += 1;
-                poison(&mut poisoned, &loc);
+                if advance_cursors {
+                    poison(&mut poisoned, &loc);
+                }
                 if matches!(
                     e,
                     object_store::Error::PermissionDenied { .. }
@@ -545,7 +563,9 @@ where
             Ok(m) => m,
             Err(e) => {
                 report.failed += 1;
-                poison(&mut poisoned, &loc);
+                if advance_cursors {
+                    poison(&mut poisoned, &loc);
+                }
                 tracing::warn!(location = %loc, error = %e, "skipping unparseable meta.json");
                 continue;
             }
@@ -562,15 +582,17 @@ where
         // The cursor key comes from the sidecar itself, which agrees with
         // the object key by construction. This path already paid a GET, so
         // building the prefix text here is not a per-listed-key cost.
-        bump_high(
-            &mut high,
-            &partition_prefix(
-                &meta.signal,
-                &date_dir(meta.ts_min_unix_nano),
-                meta.writer_id,
-            ),
-            meta.uuid,
-        );
+        if advance_cursors {
+            bump_high(
+                &mut high,
+                &partition_prefix(
+                    &meta.signal,
+                    &date_dir(meta.ts_min_unix_nano),
+                    meta.writer_id,
+                ),
+                meta.uuid,
+            );
+        }
 
         if last_progress.elapsed() >= Duration::from_secs(10) {
             tracing::info!(

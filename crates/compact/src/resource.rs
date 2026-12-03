@@ -5,7 +5,7 @@
 //! share one bounded [`DiskManager`], and Arrow/parquet/sidecar memory that
 //! DataFusion cannot account for is admitted by a weighted semaphore.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MIB: u64 = 1024 * 1024;
+pub(crate) const MAX_MERGE_METADATA_BYTES: u64 = 16 * MIB;
 
 /// Resolved limits used to construct a process-wide compaction envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +93,11 @@ impl ResourceConfig {
             max_waiters: 32,
             admission_timeout: Duration::from_secs(30),
         }
+    }
+
+    /// Use the catalog volume unless the operator selected a separate disk.
+    pub fn set_catalog_spill_dir(&mut self, catalog: &Path, explicit: Option<PathBuf>) {
+        self.spill_dir = Some(explicit.unwrap_or_else(|| catalog.with_extension("spill")));
     }
 
     pub fn validate(&self) -> Result<(), ResourceError> {
@@ -323,10 +329,7 @@ impl CompactResources {
         let pool = Arc::new(PeakTrackingMemoryPool::new(
             config.datafusion_memory_bytes as usize,
         ));
-        let mode = match &config.spill_dir {
-            Some(path) => DiskManagerMode::Directories(vec![path.clone()]),
-            None => DiskManagerMode::OsTmpDirectory,
-        };
+        let mode = DiskManagerMode::Directories(vec![spill_base.clone()]);
         let disk = Arc::new(
             DiskManager::builder()
                 .with_mode(mode)
@@ -355,7 +358,7 @@ impl CompactResources {
             non_datafusion_memory_bytes = config.non_datafusion_memory_bytes,
             spill_bytes = config.spill_bytes,
             spill_page_cache_headroom_bytes = config.spill_page_cache_headroom_bytes,
-            spill_dir = ?config.spill_dir,
+            spill_dir = %spill_base.display(),
             max_waiters = config.max_waiters,
             "resolved compaction resource envelope"
         );
@@ -469,6 +472,18 @@ impl CompactResources {
             rejected: self.rejected.load(Ordering::Relaxed),
             cumulative_wait_micros: self.wait_micros.load(Ordering::Relaxed),
         }
+    }
+
+    /// Limit concurrent preparation and reconciliation even before a merge
+    /// acquires its exact weighted permit.
+    pub fn merge_parallelism(&self, requested: usize) -> usize {
+        let floor = self
+            .config
+            .merge_fixed_bytes()
+            .max(MAX_MERGE_METADATA_BYTES);
+        requested
+            .max(1)
+            .min((self.config.non_datafusion_memory_bytes / floor).max(1) as usize)
     }
 }
 
@@ -700,5 +715,23 @@ mod tests {
         let cfg = ResourceConfig::from_envelope(1024 * MIB);
         assert_eq!(cfg.datafusion_memory_bytes, 512 * MIB);
         assert_eq!(cfg.non_datafusion_memory_bytes, 256 * MIB);
+    }
+
+    #[test]
+    fn spill_uses_the_catalog_volume_or_configured_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalog = temp.path().join("catalog.sqlite");
+        let mut cfg = config();
+        cfg.set_catalog_spill_dir(&catalog, None);
+        let resources = CompactResources::new(cfg.clone()).unwrap();
+        assert_eq!(
+            catalog.with_extension("spill").read_dir().unwrap().count(),
+            1
+        );
+        drop(resources);
+        let explicit = temp.path().join("dedicated-spill");
+        cfg.set_catalog_spill_dir(&catalog, Some(explicit.clone()));
+        let _resources = CompactResources::new(cfg).unwrap();
+        assert_eq!(explicit.read_dir().unwrap().count(), 1);
     }
 }

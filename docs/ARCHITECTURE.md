@@ -1236,7 +1236,8 @@ amplification cost.
 
 > **Implementation status (D-036/D-038/D-039).** Size-tiered compaction runs
 > both as a standalone single-instance command and inside `scry ingest --mode
-> full`. The merge uses a bounded, spill-aware DataFusion `ORDER BY`, rebuilds
+> full`. The merge streams the already ordered Parquet blocks through DataFusion's
+> `SortPreservingMergeExec`, admits Parquet read buffers by bytes, rebuilds
 > signal sidecars, and publishes `meta.json` last. Embedded multi-instance work
 > requires a fenced Valkey lease per `(signal, date, level)` partition because
 > UUID-addressed outputs make duplicate committed merges a correctness error, not

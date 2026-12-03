@@ -1,12 +1,10 @@
-//! The merge engine: read K input blocks, stream-sort them through
+//! The merge engine: read K ordered input blocks and stream-merge them through
 //! DataFusion, and write one merged block (main parquet + rebuilt
 //! sidecars + meta) at the next level up.
 //!
 //! Per `ARCHITECTURE.md § Compaction § Per-merge sequence`, the merged
-//! main parquet is the K inputs read back and re-sorted by the signal's
-//! sort key — `ORDER BY` over a DataFusion union of the input parquets,
-//! which streams (and spills to disk under memory pressure) so a merge
-//! never has to hold the whole partition in RAM. Sidecars are rebuilt:
+//! main parquet merges the K separately ordered input runs, using one
+//! Parquet stream per immutable block. Sidecars are rebuilt:
 //!
 //! - **postings** (metrics/logs): the union of the inputs' postings,
 //!   re-sorted/deduped — read back with `scry_block::postings`.
@@ -22,22 +20,31 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use arrow::array::{Array, ListArray, StringArray, UInt64Array};
 use arrow::datatypes::SchemaRef;
-use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
-use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::prelude::{col, ParquetReadOptions, SessionConfig, SessionContext};
-use futures::{Stream, StreamExt, TryStreamExt};
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_expr::{expressions::Column, LexOrdering, PhysicalSortExpr};
+use datafusion::physical_plan::{
+    sorts::sort_preserving_merge::SortPreservingMergeExec,
+    stream::RecordBatchStreamAdapter,
+    streaming::{PartitionStream, StreamingTableExec},
+    ExecutionPlan,
+};
+use datafusion::prelude::{SessionConfig, SessionContext};
+use futures::{StreamExt, TryStreamExt};
 use object_store::buffered::BufWriter as ObjectStoreWriter;
 use object_store::{path::Path as ObjPath, ObjectStore, ObjectStoreExt};
-use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::async_reader::{
+    ParquetObjectReader, ParquetRecordBatchStream, ParquetRecordBatchStreamBuilder,
+};
 use parquet::arrow::AsyncArrowWriter;
+use parquet::file::metadata::{FooterTail, ParquetMetaDataReader};
 use scry_block::postings::{postings_record_batch, postings_schema, PostingsEntry};
 use scry_block::{
     block_path, compacted_ancestor_closure, logs_physical_schema_v1, logs_physical_schema_v2,
@@ -45,6 +52,83 @@ use scry_block::{
 };
 use scry_catalog::CatalogEntry;
 use uuid::Uuid;
+
+const SCAN_BATCH_ROWS: usize = 256;
+const MAX_FOOTER_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PARTITION_BATCH_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+struct ParquetPartition {
+    reader: ParquetObjectReader,
+    metadata: ArrowReaderMetadata,
+    batch_bytes: u64,
+}
+
+impl PartitionStream for ParquetPartition {
+    fn schema(&self) -> &SchemaRef {
+        self.metadata.schema()
+    }
+
+    fn execute(
+        &self,
+        context: Arc<datafusion::execution::TaskContext>,
+    ) -> SendableRecordBatchStream {
+        use datafusion::error::DataFusionError;
+        let reader = self.reader.clone();
+        let metadata = self.metadata.clone();
+        let batch_bytes = self.batch_bytes;
+        let rows = context.session_config().batch_size();
+        let stream = futures::stream::once(async move {
+            let batches = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata)
+                .with_batch_size(rows)
+                .build()
+                .map_err(DataFusionError::from)?;
+            Ok::<_, DataFusionError>(batches.map(move |batch| {
+                let batch = batch.map_err(DataFusionError::from)?;
+                let actual = batch.get_array_memory_size() as u64;
+                if actual > batch_bytes {
+                    return Err(DataFusionError::ResourcesExhausted(format!(
+                        "compaction input batch used {actual} bytes, above its {batch_bytes}-byte allowance"
+                    )));
+                }
+                Ok(batch)
+            }))
+        })
+        .try_flatten();
+        Box::pin(RecordBatchStreamAdapter::new(self.schema().clone(), stream))
+    }
+}
+
+fn ordered_input_plan(
+    schema: SchemaRef,
+    partitions: Vec<Arc<dyn PartitionStream>>,
+    sort_cols: &[&str],
+) -> Result<SortPreservingMergeExec> {
+    let ordering = LexOrdering::new(
+        sort_cols
+            .iter()
+            .map(|column| {
+                let index = schema.index_of(column)?;
+                anyhow::ensure!(
+                    !schema.field(index).is_nullable(),
+                    "nullable compaction sort column {column}"
+                );
+                Ok(PhysicalSortExpr::new(
+                    Arc::new(Column::new(column, index)),
+                    arrow::compute::SortOptions::default(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    )
+    .context("missing compaction sort key")?;
+    // The block builders sort logs by (stream fingerprint, timestamp),
+    // metrics by (series fingerprint, timestamp), traces by (trace id, start),
+    // and profiles by timestamp. Each partition is exactly one such block.
+    // The same ordered merge writes higher-level blocks.
+    let input =
+        StreamingTableExec::try_new(schema, partitions, None, [ordering.clone()], false, None)?;
+    Ok(SortPreservingMergeExec::new(ordering, Arc::new(input)))
+}
 
 /// Per-signal knobs the merge needs: the sort key (so the merged block
 /// keeps the same intra-block ordering its readers prune on), and which
@@ -96,35 +180,29 @@ struct SidecarBudgets {
     input_meta: u64,
     fingerprints: u64,
     bloom: u64,
-    postings: u64,
     series_types: u64,
     output_meta: u64,
 }
 
 impl SidecarBudgets {
-    fn for_permit(admitted_non_df_bytes: u64, fixed_bytes: u64, meta_estimate: u64) -> Self {
-        // Divide only the permit remainder after fixed writer/upload state into
-        // weighted shares that sum to one complete sidecar allowance.
-        //
-        // Lifecycle: input_meta runs first and is released before the DataFusion
-        // scan. fingerprints, bloom, postings, and series_types live during the
-        // scan. output_meta runs last after everything else is released.
-        //
-        // The admission estimate includes the catalog-tracked meta.json sizes
-        // (with a conservative fallback for pre-upgrade blocks), so the permit
-        // is large enough to cover realistic meta.json files.
-        let scan_pool = admitted_non_df_bytes
-            .saturating_sub(fixed_bytes)
-            .saturating_sub(meta_estimate);
-        // scan_pool divided: bloom and postings each get 2 shares,
-        // fingerprints and series_types each get 1 share → 6 shares total.
-        let scan_unit = scan_pool / 6;
+    fn new(sidecar_bytes: u64, meta_estimate: u64, spec: &SignalSpec) -> Self {
+        // Postings cursor and writer admission is independent of the compressed
+        // file size. Divide the remaining sidecar estimate among fingerprints,
+        // the body bloom, and series type accounting.
+        let scan_unit = sidecar_bytes / 4;
         Self {
             input_meta: meta_estimate,
-            fingerprints: scan_unit,
+            fingerprints: if spec.fp_col.is_some() {
+                scan_unit.max(meta_estimate.saturating_mul(2))
+            } else {
+                0
+            },
             bloom: scan_unit.saturating_mul(2),
-            postings: scan_unit.saturating_mul(2),
-            series_types: scan_unit,
+            series_types: if spec.has_series_types {
+                scan_unit.max(meta_estimate)
+            } else {
+                0
+            },
             output_meta: meta_estimate.max(scan_unit),
         }
     }
@@ -151,74 +229,52 @@ struct SignalSpec {
     has_series_types: bool,
 }
 
-type PostingsStream = Pin<
-    Box<dyn Stream<Item = std::result::Result<RecordBatch, parquet::errors::ParquetError>> + Send>,
->;
-
 struct PostingsCursor {
-    stream: PostingsStream,
-    batch: Option<RecordBatch>,
-    row: usize,
-    current: Option<PostingsEntry>,
+    stream: ParquetRecordBatchStream<ParquetObjectReader>,
     row_budget: u64,
 }
 
 impl PostingsCursor {
-    async fn advance(&mut self) -> Result<()> {
-        loop {
-            if let Some(batch) = &self.batch {
-                if self.row < batch.num_rows() {
-                    let names = batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .context("postings col 0 not Utf8")?;
-                    let values = batch
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .context("postings col 1 not Utf8")?;
-                    let lists = batch
-                        .column(2)
-                        .as_any()
-                        .downcast_ref::<ListArray>()
-                        .context("postings col 2 not List")?;
-                    let fps = lists.value(self.row);
-                    let fps = fps
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .context("postings fingerprint list not UInt64")?;
-                    let requested = names
-                        .value(self.row)
-                        .len()
-                        .saturating_add(values.value(self.row).len())
-                        .saturating_add(fps.len().saturating_mul(std::mem::size_of::<u64>()))
-                        .saturating_add(16) as u64;
-                    if requested > self.row_budget {
-                        return Err(sidecar_limit("postings row", self.row_budget));
-                    }
-                    self.current = Some((
-                        (
-                            names.value(self.row).to_owned(),
-                            values.value(self.row).to_owned(),
-                        ),
-                        fps.values().to_vec(),
-                    ));
-                    self.row += 1;
-                    return Ok(());
-                }
+    async fn next_row(&mut self) -> Result<Option<PostingsEntry>> {
+        while let Some(batch) = self
+            .stream
+            .try_next()
+            .await
+            .context("read postings batch")?
+        {
+            if batch.num_rows() == 0 {
+                continue;
             }
-            self.batch = self
-                .stream
-                .try_next()
-                .await
-                .context("read postings batch")?;
-            self.row = 0;
-            if self.batch.is_none() {
-                self.current = None;
-                return Ok(());
+            anyhow::ensure!(batch.num_rows() == 1, "expected a single postings row");
+            if batch.get_array_memory_size() as u64 > self.row_budget {
+                return Err(sidecar_limit("decoded postings batch", self.row_budget));
             }
+            let names = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .context("postings col 0 not Utf8")?;
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .context("postings col 1 not Utf8")?;
+            let lists = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .context("postings col 2 not List")?;
+            let fps = lists.value(0);
+            let fps = fps
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .context("postings fingerprint list not UInt64")?;
+            return Ok(Some((
+                (names.value(0).to_owned(), values.value(0).to_owned()),
+                fps.values().to_vec(),
+            )));
         }
+        Ok(None)
     }
 }
 
@@ -279,7 +335,7 @@ fn spec_for(signal: &str) -> Result<SignalSpec> {
 ///
 /// ## Commit-point fence
 ///
-/// A merge can run for minutes (DataFusion sort over the K inputs). In a
+/// A merge can run for minutes while streaming the input blocks. In a
 /// multi-instance deployment the lease guarding this partition can be lost
 /// mid-merge (a renewal failed; a peer took over). Blocks are addressed by
 /// random UUID, **not** content hash, so two instances merging the same
@@ -306,7 +362,7 @@ fn spec_for(signal: &str) -> Result<SignalSpec> {
 #[allow(clippy::too_many_arguments)]
 pub async fn merge_blocks(
     store: Arc<dyn ObjectStore>,
-    bucket: &str,
+    _bucket: &str,
     signal: &str,
     inputs: &[CatalogEntry],
     out_level: u32,
@@ -314,7 +370,6 @@ pub async fn merge_blocks(
     block_cfg: &BlockBuilderConfig,
     fence: &dyn Fence,
     resources: &Arc<crate::resource::CompactResources>,
-    admitted_non_df_bytes: u64,
 ) -> Result<Option<BlockMeta>> {
     anyhow::ensure!(!inputs.is_empty(), "merge_blocks called with no inputs");
     let schema_version = inputs[0].meta.schema_version;
@@ -350,7 +405,6 @@ pub async fn merge_blocks(
     let cleanup = OutputCleanupGuard::new(store.clone(), staged_paths);
     let result = merge_blocks_inner(
         store.clone(),
-        bucket,
         signal,
         inputs,
         out_level,
@@ -359,7 +413,6 @@ pub async fn merge_blocks(
         block_cfg,
         fence,
         resources,
-        admitted_non_df_bytes,
         &cleanup,
     )
     .await;
@@ -382,7 +435,6 @@ pub async fn merge_blocks(
 #[allow(clippy::too_many_arguments)]
 async fn merge_blocks_inner(
     store: Arc<dyn ObjectStore>,
-    bucket: &str,
     signal: &str,
     inputs: &[CatalogEntry],
     out_level: u32,
@@ -391,16 +443,89 @@ async fn merge_blocks_inner(
     block_cfg: &BlockBuilderConfig,
     fence: &dyn Fence,
     resources: &Arc<crate::resource::CompactResources>,
-    admitted_non_df_bytes: u64,
     cleanup: &OutputCleanupGuard,
 ) -> Result<Option<BlockMeta>> {
     let spec = spec_for(signal)?;
     let meta_estimate = super::engine::meta_json_estimate(inputs);
-    let budgets = SidecarBudgets::for_permit(
-        admitted_non_df_bytes,
-        resources.config().merge_fixed_bytes(),
-        meta_estimate,
-    );
+    let sidecar_bytes = super::engine::estimate_sidecar_bytes(inputs, resources)?;
+    let budgets = SidecarBudgets::new(sidecar_bytes, meta_estimate, &spec);
+    let expected_schema = expected_main_schema(signal, inputs[0].meta.schema_version)?;
+    let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::with_capacity(inputs.len());
+    let mut main_read_bytes = 0u64;
+    let mut metadata_bytes = 0u64;
+    let mut postings = Vec::new();
+    let mut postings_cursor_bytes = 0u64;
+    let mut postings_row_bytes = 0u64;
+    for input in inputs {
+        let mut main = open_parquet(&store, input, "parquet", &mut metadata_bytes).await?;
+        if let Some(expected) = &expected_schema {
+            anyhow::ensure!(
+                main.schema() == expected,
+                "merge input {} parquet schema does not match {signal} schema version {}",
+                input.meta.uuid,
+                input.meta.schema_version
+            );
+        }
+        let (row_groups, largest_decoded) = row_group_sizes(&main.metadata);
+        // Main Parquet disables dictionaries. Every scanner can hold one group
+        // of column chunks plus two decoded batches waiting for the merge.
+        main.batch_bytes = largest_decoded
+            .saturating_mul(2)
+            .clamp(256 * 1024, MAX_PARTITION_BATCH_BYTES);
+        main_read_bytes = main_read_bytes
+            .saturating_add(row_groups)
+            .saturating_add(main.batch_bytes * 2);
+        partitions.push(Arc::new(main));
+
+        if spec.fp_col.is_some() && input.meta.has_postings {
+            let sidecar =
+                open_parquet(&store, input, "postings.parquet", &mut metadata_bytes).await?;
+            anyhow::ensure!(
+                sidecar.schema() == &postings_schema(),
+                "invalid postings schema for {}",
+                input.meta.uuid
+            );
+            let (row_groups, largest_decoded) = row_group_sizes(&sidecar.metadata);
+            // The physical uncompressed size does not include expanded
+            // dictionary values or decoded LIST offsets and UInt64 buffers.
+            // One row can reference at most two dictionary strings and every
+            // level entry in the fingerprint column.
+            let largest_list = sidecar
+                .metadata
+                .metadata()
+                .row_groups()
+                .iter()
+                .map(|rg| (rg.column(2).num_values().max(0) as u64).saturating_mul(8))
+                .max()
+                .unwrap_or(0);
+            let row_bytes = largest_decoded
+                .saturating_add(largest_list)
+                .saturating_add(4096);
+            postings_row_bytes = postings_row_bytes.saturating_add(row_bytes);
+            // Parquet retains the fetched chunks and decoder state while Arrow
+            // and the owned current row are both live for this cursor.
+            postings_cursor_bytes = postings_cursor_bytes
+                .saturating_add(row_groups)
+                .saturating_add(row_bytes.saturating_mul(2));
+            postings.push((sidecar, row_bytes));
+        }
+    }
+    let estimated = resources
+        .config()
+        .merge_fixed_bytes()
+        .saturating_add(metadata_bytes)
+        .saturating_add(meta_estimate.saturating_mul(2))
+        .saturating_add(budgets.fingerprints)
+        .saturating_add(budgets.bloom)
+        .saturating_add(budgets.series_types)
+        .saturating_add(
+            main_read_bytes
+                .max(postings_cursor_bytes.saturating_add(postings_row_bytes.saturating_mul(3))),
+        );
+    let _permit = resources
+        .admit(estimated)
+        .await
+        .context("compaction resource admission")?;
 
     // Catalog entries intentionally omit sidecar-only fields. Fetch every
     // durable input meta exactly once for all signals, validate that it is the
@@ -459,86 +584,13 @@ async fn merge_blocks_inner(
         .expect("non-empty");
     let schema_version = inputs[0].meta.schema_version;
 
-    // ── DataFusion: union the input main parquets, sort by the signal
-    //    key, stream the result. ────────────────────────────────────
-    // Disable Utf8View: DataFusion otherwise reads parquet string
-    // columns back as `Utf8View`, which (a) breaks the body-column
-    // downcast below and (b) would change the merged block's schema away
-    // from the `Utf8` a freshly-written block uses. The merged block must
-    // be schema-identical to an L0 block so every reader treats it the
-    // same.
-    let mut session_cfg = SessionConfig::new();
-    session_cfg
-        .options_mut()
-        .execution
-        .parquet
-        .schema_force_view_types = false;
+    let session_cfg = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_batch_size(SCAN_BATCH_ROWS);
     let ctx = SessionContext::new_with_config_rt(session_cfg, resources.runtime_env());
-    let url = ObjectStoreUrl::parse(format!("s3://{bucket}"))
-        .map_err(|e| anyhow::anyhow!("parse object store url: {e}"))?;
-    ctx.runtime_env()
-        .register_object_store(url.as_ref(), store.clone());
-
-    // Validate the metadata version against the canonical physical schema, not
-    // merely against the other inputs. Otherwise consistently mislabeled blocks
-    // could be co-merged and publish an output whose metadata lies about its
-    // parquet shape. Do this before DataFusion creates a stream or any output is
-    // staged.
-    let expected_schema = expected_main_schema(signal, schema_version)?;
-    let mut input_schema: Option<SchemaRef> = None;
-    for entry in inputs {
-        let schema = fetch_main_schema(&store, entry).await?;
-        if let Some(expected) = &expected_schema {
-            anyhow::ensure!(
-                schema.as_ref() == expected.as_ref(),
-                "merge input {} parquet schema does not match {signal} schema version {schema_version}",
-                entry.meta.uuid
-            );
-        }
-        if let Some(first) = &input_schema {
-            anyhow::ensure!(
-                schema.as_ref() == first.as_ref(),
-                "merge input {} parquet schema differs from the other inputs",
-                entry.meta.uuid
-            );
-        } else {
-            input_schema = Some(schema);
-        }
-    }
-
-    let paths: Vec<String> = inputs
-        .iter()
-        .map(|e| {
-            format!(
-                "s3://{bucket}/{}",
-                block_path(
-                    &e.meta.signal,
-                    e.meta.ts_min_unix_nano,
-                    e.meta.writer_id,
-                    e.meta.uuid,
-                    "parquet",
-                )
-            )
-        })
-        .collect();
-
-    let df = ctx
-        .read_parquet(paths, ParquetReadOptions::default())
-        .await
-        .map_err(crate::resource::CompactResources::classify_datafusion)
-        .context("read_parquet over input blocks")?;
-    let sort_exprs: Vec<_> = spec
-        .sort_cols
-        .iter()
-        .map(|c| col(*c).sort(true, false))
-        .collect();
-    let df = df
-        .sort(sort_exprs)
-        .map_err(crate::resource::CompactResources::classify_datafusion)
-        .context("sort merged inputs")?;
-    let mut stream = df
-        .execute_stream()
-        .await
+    let merge = ordered_input_plan(partitions[0].schema().clone(), partitions, spec.sort_cols)?;
+    let mut stream = merge
+        .execute(0, ctx.task_ctx())
         .map_err(crate::resource::CompactResources::classify_datafusion)
         .context("execute merge stream")?;
     let out_schema = stream.schema();
@@ -614,7 +666,7 @@ async fn merge_blocks_inner(
                 }
             }
             writer.write(&batch).await.context("write merged batch")?;
-            if writer.in_progress_size() >= resources.config().parquet_writer_memory_bytes {
+            if writer.memory_size() >= resources.config().parquet_writer_memory_bytes {
                 writer
                     .flush()
                     .await
@@ -637,6 +689,8 @@ async fn merge_blocks_inner(
         .await
         .context("head merged main parquet")?
         .size;
+    drop(stream);
+    drop(merge);
 
     // ── Postings (metrics/logs): bounded k-way union of sorted inputs. ─
     let (has_postings, postings_size_bytes) = if spec.fp_col.is_some() {
@@ -649,11 +703,11 @@ async fn merge_blocks_inner(
         ));
         let size = merge_postings_streaming(
             store.clone(),
-            inputs,
+            postings,
             path,
             block_cfg,
             resources,
-            budgets.postings,
+            postings_row_bytes,
         )
         .await?;
         (true, Some(size))
@@ -841,70 +895,23 @@ async fn merge_blocks_inner(
 
 /// K-way merge the already-sorted input postings streams into bounded output
 /// batches. Only one input record batch, one current row per input, and one
-/// output batch are retained at a time. A single pathological postings row is
-/// rejected against the permit-relative budget, though parquet decoding itself
-/// may allocate that row before it can be inspected.
+/// output batch are retained at a time.
 async fn merge_postings_streaming(
     store: Arc<dyn ObjectStore>,
-    inputs: &[CatalogEntry],
+    inputs: Vec<(ParquetPartition, u64)>,
     output_path: ObjPath,
     block_cfg: &BlockBuilderConfig,
     resources: &Arc<crate::resource::CompactResources>,
-    postings_budget: u64,
+    working_budget: u64,
 ) -> Result<u64> {
-    // Cursor batches/current rows, the active merged list, the pending output
-    // batch, and ArrowWriter state can overlap. Give each class one quarter of
-    // the postings share; divide the cursor quarter across all fanout inputs.
-    let working_budget = (postings_budget / 4).max(1);
-    let postings_inputs = inputs
-        .iter()
-        .filter(|entry| entry.meta.has_postings)
-        .count();
-    let per_cursor_budget = working_budget
-        .checked_div(postings_inputs.max(1) as u64)
-        .unwrap_or(0)
-        .max(1);
-    let mut cursors = Vec::new();
-    for entry in inputs.iter().filter(|entry| entry.meta.has_postings) {
-        let path = ObjPath::from(block_path(
-            &entry.meta.signal,
-            entry.meta.ts_min_unix_nano,
-            entry.meta.writer_id,
-            entry.meta.uuid,
-            "postings.parquet",
-        ));
-        let meta = store
-            .head(&path)
-            .await
-            .with_context(|| format!("HEAD input postings {path}"))?;
-        let reader =
-            ParquetObjectReader::new(store.clone(), path.clone()).with_file_size(meta.size);
-        let builder = ParquetRecordBatchStreamBuilder::new(reader)
-            .await
-            .with_context(|| format!("open input postings {path}"))?;
-        let largest_row_group = builder
-            .metadata()
-            .row_groups()
-            .iter()
-            .map(|group| group.total_byte_size().max(0) as u64)
-            .max()
-            .unwrap_or(0);
-        if largest_row_group > per_cursor_budget {
-            return Err(sidecar_limit("postings row group", per_cursor_budget));
-        }
-        let stream = builder
-            .with_batch_size(1)
-            .build()
-            .with_context(|| format!("build input postings stream {path}"))?;
-        let mut cursor = PostingsCursor {
-            stream: Box::pin(stream),
-            batch: None,
-            row: 0,
-            current: None,
-            row_budget: per_cursor_budget,
-        };
-        cursor.advance().await?;
-        cursors.push(cursor);
+    let mut cursors = Vec::with_capacity(inputs.len());
+    for (input, row_budget) in inputs {
+        let stream =
+            ParquetRecordBatchStreamBuilder::new_with_metadata(input.reader, input.metadata)
+                .with_batch_size(1)
+                .build()
+                .context("build input postings stream")?;
+        cursors.push(PostingsCursor { stream, row_budget });
     }
 
     let props = block_cfg.postings_writer_props()?;
@@ -924,49 +931,54 @@ async fn merge_postings_streaming(
         .max(1);
     let result: Result<()> = async {
         let mut heap = BinaryHeap::new();
-        for (index, cursor) in cursors.iter().enumerate() {
-            if let Some((key, _)) = &cursor.current {
-                heap.push(Reverse((key.clone(), index)));
+        for (index, cursor) in cursors.iter_mut().enumerate() {
+            if let Some((key, values)) = cursor.next_row().await? {
+                heap.push(Reverse((key, index, values)));
             }
         }
         let mut output = Vec::<PostingsEntry>::new();
         let mut output_bytes = 0usize;
-        while let Some(Reverse((key, index))) = heap.pop() {
-            let mut fps = Vec::new();
-            let mut matching = vec![index];
-            while let Some(Reverse((next, _))) = heap.peek() {
+        let mut matching = Vec::with_capacity(cursors.len());
+        while let Some(Reverse((key, index, mut fps))) = heap.pop() {
+            let mut fp_count = fps.len();
+            matching.push((index, Vec::new()));
+            while let Some(Reverse((next, _, _))) = heap.peek() {
                 if next != &key {
                     break;
                 }
-                let Reverse((_, i)) = heap.pop().expect("peeked heap entry");
-                matching.push(i);
+                let Reverse((_, i, values)) = heap.pop().expect("peeked heap entry");
+                fp_count = fp_count.saturating_add(values.len());
+                matching.push((i, values));
             }
-            for i in matching {
-                let (_, values) = cursors[i].current.take().context("missing postings row")?;
-                let requested = fps.len().saturating_add(values.len()).saturating_mul(8) as u64;
-                if requested > limit {
-                    return Err(crate::resource::ResourceError::RequestTooLarge {
-                        requested_bytes: requested,
-                        budget_bytes: limit,
-                    }
-                    .into());
-                }
+            let requested = fp_count.saturating_mul(8) as u64;
+            if requested > limit {
+                return Err(sidecar_limit("merged postings list", limit));
+            }
+            fps.reserve_exact(fp_count - fps.len());
+            for (i, values) in matching.drain(..) {
                 fps.extend(values);
-                cursors[i].advance().await?;
-                if let Some((next, _)) = &cursors[i].current {
-                    heap.push(Reverse((next.clone(), i)));
+                if let Some((next, values)) = cursors[i].next_row().await? {
+                    heap.push(Reverse((next, i, values)));
                 }
             }
             fps.sort_unstable();
             fps.dedup();
-            output_bytes =
-                output_bytes.saturating_add(key.0.len() + key.1.len() + fps.len() * 8 + 16);
+            let row_bytes = key.0.capacity() + key.1.capacity() + fps.capacity() * 8 + 64;
+            if !output.is_empty() && output_bytes.saturating_add(row_bytes) > batch_limit {
+                writer.write(&postings_record_batch(&output)?).await?;
+                output.clear();
+                output_bytes = 0;
+                if writer.memory_size() >= batch_limit {
+                    writer.flush().await?;
+                }
+            }
+            output_bytes = output_bytes.saturating_add(row_bytes);
             output.push((key, fps));
             if output_bytes >= batch_limit {
                 writer.write(&postings_record_batch(&output)?).await?;
                 output.clear();
                 output_bytes = 0;
-                if writer.in_progress_size() >= batch_limit {
+                if writer.memory_size() >= batch_limit {
                     writer.flush().await?;
                 }
             }
@@ -988,26 +1000,97 @@ async fn merge_postings_streaming(
     Ok(store.head(&output_path).await?.size)
 }
 
-async fn fetch_main_schema(
+async fn open_parquet(
     store: &Arc<dyn ObjectStore>,
     entry: &CatalogEntry,
-) -> Result<SchemaRef> {
+    suffix: &str,
+    metadata_bytes: &mut u64,
+) -> Result<ParquetPartition> {
     let path = ObjPath::from(block_path(
         &entry.meta.signal,
         entry.meta.ts_min_unix_nano,
         entry.meta.writer_id,
         entry.meta.uuid,
-        "parquet",
+        suffix,
     ));
     let object = store
         .head(&path)
         .await
         .with_context(|| format!("HEAD input parquet {path}"))?;
-    let reader = ParquetObjectReader::new(store.clone(), path.clone()).with_file_size(object.size);
-    let builder = ParquetRecordBatchStreamBuilder::new(reader)
-        .await
-        .with_context(|| format!("open input parquet {path}"))?;
-    Ok(builder.schema().clone())
+    if suffix == "postings.parquet" {
+        if let Some(expected) = entry.meta.postings_size_bytes {
+            if object.size > expected {
+                return Err(sidecar_limit(
+                    "postings file grew after cataloging",
+                    expected,
+                ));
+            }
+        }
+    }
+    // Read a small suffix first so corrupt footers cannot request a giant
+    // range. In the common case this also fetches all footer metadata.
+    let start = object.size.saturating_sub(64 * 1024);
+    let tail = store.get_range(&path, start..object.size).await?;
+    let footer_at = tail
+        .len()
+        .checked_sub(8)
+        .context("truncated parquet footer")?;
+    let footer = FooterTail::try_from(&tail[footer_at..])?;
+    let length = footer.metadata_length() as u64;
+    if length > MAX_FOOTER_BYTES {
+        return Err(sidecar_limit("parquet footer", MAX_FOOTER_BYTES));
+    }
+    let end = object.size - 8;
+    let offset = end
+        .checked_sub(length)
+        .context("parquet footer extends outside object")?;
+    let bytes = if offset >= start {
+        tail.slice((offset - start) as usize..footer_at)
+    } else {
+        store.get_range(&path, offset..end).await?
+    };
+    let metadata = ParquetMetaDataReader::decode_metadata(&bytes)?;
+    *metadata_bytes = metadata_bytes.saturating_add(metadata.memory_size() as u64);
+    use crate::resource::MAX_MERGE_METADATA_BYTES;
+    if *metadata_bytes > MAX_MERGE_METADATA_BYTES {
+        return Err(sidecar_limit("parquet metadata", MAX_MERGE_METADATA_BYTES));
+    }
+    let metadata = ArrowReaderMetadata::try_new(Arc::new(metadata), ArrowReaderOptions::new())?;
+    let reader = ParquetObjectReader::new(store.clone(), path).with_file_size(object.size);
+    Ok(ParquetPartition {
+        reader,
+        metadata,
+        batch_bytes: 0,
+    })
+}
+
+fn row_group_sizes(metadata: &ArrowReaderMetadata) -> (u64, u64) {
+    let mut resident = 0;
+    let mut decoded = 0;
+    for group in metadata.metadata().row_groups() {
+        let uncompressed = group.total_byte_size().max(0) as u64;
+        let compressed = group.compressed_size().max(0) as u64;
+        // Object-store range coalescing can retain gaps between column chunks.
+        let start = group
+            .columns()
+            .iter()
+            .map(|c| c.byte_range().0)
+            .min()
+            .unwrap_or(0);
+        let end = group
+            .columns()
+            .iter()
+            .map(|c| {
+                let (offset, length) = c.byte_range();
+                offset.saturating_add(length)
+            })
+            .max()
+            .unwrap_or(0);
+        resident =
+            resident.max(uncompressed.saturating_add(compressed.max(end.saturating_sub(start))));
+        decoded = decoded.max(uncompressed);
+    }
+    (resident, decoded)
 }
 
 async fn cleanup_paths(store: &Arc<dyn ObjectStore>, paths: &[ObjPath]) {
@@ -1046,11 +1129,11 @@ async fn fetch_meta(
         .get(&ObjPath::from(p))
         .await
         .context("get input meta.json")?;
-    let bytes = result.bytes().await.context("read input meta.json body")?;
-    *cumulative += bytes.len() as u64;
+    *cumulative = cumulative.saturating_add(result.meta.size);
     if *cumulative > budget {
         return Err(sidecar_limit("input meta.json", budget));
     }
+    let bytes = result.bytes().await.context("read input meta.json body")?;
     let mut fetched: BlockMeta = serde_json::from_slice(&bytes).context("parse input meta.json")?;
     fetched.meta_json_size_bytes = Some(bytes.len() as u64);
     Ok(fetched)

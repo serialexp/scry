@@ -26,8 +26,8 @@ use object_store::ObjectStore;
 use scry_block::BlockBuilderConfig;
 use scry_catalog::Catalog;
 use scry_compact::{
-    compact_once, validate_against_catalog, warn_oversized, CompactConfig, CompactReport,
-    CompactResources, ResourceConfig,
+    compact_once, plan_catalog, warn_oversized, CompactConfig, CompactReport, CompactResources,
+    ResourceConfig,
 };
 use scry_objstore::{open as open_objstore, ObjStoreConfig};
 use tracing::{info, warn};
@@ -90,7 +90,7 @@ pub struct Args {
     #[arg(long)]
     pub memory_budget_mib: Option<u64>,
 
-    /// Directory for bounded DataFusion spill files.
+    /// Directory for bounded DataFusion spill files. Defaults to a sibling of the catalog.
     #[arg(long)]
     pub spill_dir: Option<PathBuf>,
 
@@ -197,7 +197,7 @@ pub async fn run(mut args: Args) -> Result<()> {
     let detected = memory::detect_cgroup_memory_limit();
     let budget = memory::resolve_memory_budget(args.memory_budget_mib, detected)?;
     let mut resource_cfg = ResourceConfig::from_envelope(budget.bytes);
-    resource_cfg.spill_dir = args.spill_dir.clone();
+    resource_cfg.set_catalog_spill_dir(&args.catalog, args.spill_dir.clone());
     resource_cfg.allow_memory_backed_spill = args.allow_memory_backed_spill;
     resource_cfg.spill_bytes = args
         .spill_max_mib
@@ -507,12 +507,11 @@ async fn run_leased(
 
     // Report stuck partitions after the catalog is settled.
     {
-        let live = catalog
-            .lock()
-            .expect("catalog mutex poisoned")
-            .list_blocks()
-            .context("list live blocks")?;
-        let stuck = validate_against_catalog(&live, &compact_cfg);
+        let stuck = plan_catalog(
+            &catalog.lock().expect("catalog mutex poisoned"),
+            &compact_cfg,
+        )?
+        .oversized;
         if !stuck.is_empty() {
             warn_oversized(&stuck);
         }
@@ -793,8 +792,7 @@ fn stage_recovered_reaps(catalog: &Catalog, grace: Duration) -> Result<()> {
 }
 
 fn report_stuck_partitions(catalog: &Catalog, cfg: &CompactConfig) -> Result<()> {
-    let live = catalog.list_blocks().context("list live blocks")?;
-    let stuck = validate_against_catalog(&live, cfg);
+    let stuck = plan_catalog(catalog, cfg)?.oversized;
     if stuck.is_empty() {
         return Ok(());
     }

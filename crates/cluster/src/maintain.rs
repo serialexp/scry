@@ -35,7 +35,7 @@ use object_store::ObjectStore;
 use scry_block::{BlockBuilderConfig, BlockEvent, BlockEventSink, CompactionProgress};
 use scry_catalog::CatalogHandle;
 use scry_compact::{
-    compact_partition, plan_merges, reap_pending, CompactConfig, CompactReport, CompactResources,
+    compact_partition, plan_catalog, reap_pending, CompactConfig, CompactReport, CompactResources,
     PartitionOutcome,
 };
 use scry_retention::{
@@ -119,10 +119,9 @@ where
     C: CatalogHandle,
 {
     cfg.validate().context("invalid compaction policy")?;
-    let live = catalog
-        .with(|c| c.list_blocks())
-        .context("list live blocks")?;
-    let plan = plan_merges(&live, cfg);
+    let plan = catalog
+        .with(|c| plan_catalog(c, cfg))
+        .context("plan catalog compaction")?;
     let plans = plan.merges;
     let mut report = CompactReport {
         oversized: plan.oversized.len(),
@@ -146,7 +145,7 @@ where
         p.start(plans.len());
     }
 
-    let parallelism = cfg.parallelism.max(1);
+    let parallelism = resources.merge_parallelism(cfg.parallelism);
     let results: Vec<PartitionResult> = futures::stream::iter(plans.into_iter().map(|plan| {
         let store = store.clone();
         let bucket = bucket.to_string();
@@ -190,21 +189,15 @@ where
             }
 
             // Revalidate the exact inputs after authoritative reconciliation.
-            let still_live = match catalog.with(|c| c.list_blocks()) {
-                Ok(l) => l,
+            let still_live = match catalog.with(|c| c.all_blocks_live(plan.inputs.iter().map(|input| input.meta.uuid))) {
+                Ok(live) => live,
                 Err(e) => {
                     guard.release().await;
                     tracing::warn!(error = %e, "re-list after partition reconcile failed");
                     return PartitionResult::Failed;
                 }
             };
-            let live_ids: std::collections::HashSet<_> =
-                still_live.iter().map(|entry| entry.meta.uuid).collect();
-            if plan
-                .inputs
-                .iter()
-                .any(|input| !live_ids.contains(&input.meta.uuid))
-            {
+            if !still_live {
                 tracing::info!(
                     signal = %plan.signal,
                     date = %plan.date,

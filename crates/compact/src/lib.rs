@@ -19,7 +19,7 @@
 //!
 //! - [`policy`] — which blocks to merge ([`CompactConfig`],
 //!   [`plan_merges`]).
-//! - [`merge`] — read K inputs, stream-sort via DataFusion, rebuild
+//! - [`merge`] — stream-merge ordered inputs via DataFusion, rebuild
 //!   sidecars, upload ([`merge_blocks`](merge::merge_blocks)).
 //! - [`engine`] — the full per-merge lifecycle
 //!   ([`compact_once`](engine::compact_once) /
@@ -36,8 +36,8 @@ pub use engine::{
 };
 pub use merge::merge_blocks;
 pub use policy::{
-    plan_merges, projected_ancestry_len, validate_against_catalog, CompactConfig, CompactionPlan,
-    OversizedPartition, PlannedMerge,
+    plan_catalog, plan_merges, projected_ancestry_len, validate_against_catalog, CompactConfig,
+    CompactionPlan, OversizedPartition, PlannedMerge,
 };
 pub use resource::{
     CompactResources, ResourceConfig, ResourceError, ResourcePermit, ResourceTelemetry,
@@ -101,6 +101,10 @@ pub struct Args {
     /// parallelism multiplies throughput with no data-level conflict.
     #[arg(long, default_value_t = 1)]
     pub parallelism: usize,
+
+    /// Directory for bounded DataFusion spill files. Defaults to a sibling of the catalog.
+    #[arg(long)]
+    pub spill_dir: Option<PathBuf>,
 }
 
 /// Run the standalone (single-instance) compaction tool: one pass, or a
@@ -135,8 +139,10 @@ pub async fn run(args: Args) -> Result<()> {
     let detected = scry_resources::detect_cgroup_memory_limit();
     let budget = scry_resources::resolve_memory_budget(explicit_mib, detected)
         .context("resolving compaction memory budget")?;
-    let resources = CompactResources::new(ResourceConfig::from_envelope(budget.bytes))
-        .context("constructing compaction resource envelope")?;
+    let mut resource_cfg = ResourceConfig::from_envelope(budget.bytes);
+    resource_cfg.set_catalog_spill_dir(&args.catalog, args.spill_dir.clone());
+    let resources =
+        CompactResources::new(resource_cfg).context("constructing compaction resource envelope")?;
     tracing::info!(
         source = %budget.source,
         cgroup_limit_bytes = ?budget.cgroup_limit_bytes,
@@ -243,8 +249,7 @@ fn stage_recovered_reaps(catalog: &Catalog, grace: Duration) -> Result<()> {
 /// other partitions still compact fine, and refusing to start would turn a
 /// localized stall into a total outage of compaction.
 fn report_stuck_partitions(catalog: &Catalog, cfg: &CompactConfig) -> Result<()> {
-    let live = catalog.list_blocks().context("list live blocks")?;
-    let stuck = policy::validate_against_catalog(&live, cfg);
+    let stuck = plan_catalog(catalog, cfg)?.oversized;
     if stuck.is_empty() {
         return Ok(());
     }

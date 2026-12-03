@@ -174,7 +174,6 @@ async fn logs_v2_merge_preserves_opaque_raw_bytes() {
         &cfg(),
         &AlwaysValid,
         &resources,
-        resources.config().non_datafusion_memory_bytes,
     )
     .await
     .unwrap()
@@ -245,7 +244,6 @@ async fn logs_v3_merge_preserves_opaque_raw_and_receipt_values() {
         &cfg(),
         &AlwaysValid,
         &resources,
-        resources.config().non_datafusion_memory_bytes,
     )
     .await
     .unwrap()
@@ -318,7 +316,6 @@ async fn mixed_logs_versions_are_rejected_by_merge_entrypoint() {
         &cfg(),
         &AlwaysValid,
         &resources,
-        resources.config().non_datafusion_memory_bytes,
     )
     .await
     .unwrap_err();
@@ -353,7 +350,6 @@ async fn unknown_and_mislabeled_logs_schemas_are_rejected_without_output() {
             &cfg(),
             &AlwaysValid,
             &resources,
-            resources.config().non_datafusion_memory_bytes,
         )
         .await
         .unwrap_err();

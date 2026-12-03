@@ -168,6 +168,15 @@ pub fn validate_against_catalog(
     plan_merges(blocks, cfg).oversized
 }
 
+pub fn plan_catalog(
+    catalog: &scry_catalog::Catalog,
+    cfg: &CompactConfig,
+) -> anyhow::Result<CompactionPlan> {
+    let inputs =
+        catalog.compaction_inputs(cfg.fanout, cfg.max_level, cfg.signal_filter.as_deref())?;
+    Ok(plan_merges(&inputs, cfg))
+}
+
 /// Plan merges over the live block set. `blocks` should be the catalog's
 /// live rows ([`scry_catalog::Catalog::list_blocks`]); they are grouped
 /// by `(signal, schema_version, date, level)` and any partition with `>= fanout`
