@@ -115,10 +115,13 @@ pub async fn handle(
             metrics.inbound_rejected(crate::metrics::Inbound::PyroscopePushHttp);
         }
     })?;
+    state
+        .offer_profiles(batch)
+        .await
+        .map_err(crate::sink::http_delivery_error)?;
     if let Some(metrics) = state.metrics() {
         metrics.inbound_accepted(crate::metrics::Inbound::PyroscopePushHttp);
     }
-    state.offer_profiles(batch);
     let response = PushResponse::default();
     if json {
         Ok((

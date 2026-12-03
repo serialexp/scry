@@ -1,36 +1,32 @@
 //! The scry sink: re-encode a fanned-out `*Batch` to the native binschema wire
 //! and ship it to an upstream scry ingest server.
 //!
-//! This is the destination that used to be the gateway's *only* output (the old
-//! `upstream.rs`); it is now **one optional best-effort sink among several** — a
-//! gateway that only fans logs to Loki/OpenSearch runs with no scry sink at all
-//! (see `main.rs`, which builds this only when `--upstream` is set).
-//!
-//! It connects **lazily, inside its own worker**: a down-or-absent scry server
-//! at startup does not abort the gateway (mirroring the Loki/OpenSearch sinks,
-//! which connect per request). The worker drains its queue serially — one
-//! binschema batch per fanned-out item — re-deriving `ts_min`/`ts_max`/
-//! `record_count` from the decoded batch (the original frame's stamps don't
-//! survive fan-out). If it isn't connected it connects first; on a send failure
-//! it reconnects once and retries; on a persistent failure it drops the batch
-//! (best-effort), forgets the dead client, and re-attempts a fresh connect on
-//! the next item rather than blocking the queue behind a dead upstream.
+//! The worker connects lazily and acknowledges each request after the ingest
+//! server accepts its batch. The inbound request receives a retryable failure
+//! when the queue is full or upstream delivery fails.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use scry_client::Client;
 use scry_proto::{
     build,
     constants::{
-        Signal, CAP_LOGS_V2, CAP_STRUCTURED_METRICS_V2, COMPRESSION_ZSTD, PROTOCOL_VERSION_V2,
+        Signal, ACK_ACCEPTED, CAP_LOGS_V2, CAP_STRUCTURED_METRICS_V2, COMPRESSION_ZSTD,
+        PROTOCOL_VERSION_V2,
     },
     generated::{LogsBatch, MetricsBatch, MetricsBatchV2, ProfilesBatch, TracesBatch},
     LabelPair,
 };
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::timeout};
 use tracing::{info, warn};
 
-use crate::sink::Fanout;
+use crate::{
+    metrics::{GatewayMetrics, SinkKind, SinkReporter},
+    sink::{
+        spawn_required_sink, DeliveryUnavailable, Fanout, RequiredDelivery, SinkHandle,
+        DELIVERY_TIMEOUT,
+    },
+};
 
 const ZSTD_LEVEL: i32 = 3;
 
@@ -57,6 +53,17 @@ pub struct ScrySink {
 }
 
 impl ScrySink {
+    pub fn spawn(
+        conn: ScryConnect,
+        capacity: usize,
+        metrics: Option<Arc<GatewayMetrics>>,
+    ) -> SinkHandle {
+        let reporter = SinkReporter::new(metrics.clone(), SinkKind::Scry);
+        spawn_required_sink(capacity, metrics, move |rx| {
+            Self::new(conn, reporter).run(rx)
+        })
+    }
+
     pub fn new(conn: ScryConnect, reporter: crate::metrics::SinkReporter) -> Self {
         Self {
             conn,
@@ -67,15 +74,37 @@ impl ScrySink {
     }
 
     /// Drain the queue until it closes, shipping each item upstream.
-    pub async fn run(mut self, mut rx: mpsc::Receiver<Fanout>) {
-        while let Some(item) = rx.recv().await {
+    async fn run(mut self, mut rx: mpsc::Receiver<RequiredDelivery>) {
+        while let Some(RequiredDelivery { item, mut receipt }) = rx.recv().await {
+            if receipt.is_closed() {
+                continue;
+            }
             let gateway_signal = item.signal();
-            if let Err(e) = self.send(&item, gateway_signal).await {
+            let result = tokio::select! {
+                result = timeout(DELIVERY_TIMEOUT, self.send(&item, gateway_signal)) => {
+                    match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            self.client = None;
+                            Err(error.into())
+                        }
+                    }
+                }
+                () = receipt.closed() => {
+                    // A cancelled send may have written part or all of a frame.
+                    self.client = None;
+                    Err(anyhow::anyhow!("inbound stopped waiting for delivery"))
+                }
+            };
+            let result = result.map_err(|e| {
                 self.reporter.failed(gateway_signal);
-                warn!(error = %e, signal = gateway_signal.name(), "scry sink send failed; dropping batch");
-            } else {
+                warn!(error = %e, signal = gateway_signal.name(), "scry sink could not confirm delivery");
+                DeliveryUnavailable
+            });
+            if result.is_ok() {
                 self.reporter.delivered(gateway_signal);
             }
+            let _ = receipt.send(result);
         }
         info!("scry sink worker exiting (queue closed)");
     }
@@ -105,15 +134,14 @@ impl ScrySink {
             batch_id,
         )?
         .ok_or_else(|| anyhow::anyhow!("empty batch"))?;
-        if self
+        if let Ok(ack) = self
             .client
             .as_mut()
             .unwrap()
-            .send_batch_stamped(&mut frame)
+            .send_batch_confirmed(&mut frame)
             .await
-            .is_ok()
         {
-            return Ok(());
+            return self.check_ack(ack, gateway_signal);
         }
 
         // Upstream likely restarted. One reconnect + format re-selection so a
@@ -140,13 +168,29 @@ impl ScrySink {
             .client
             .as_mut()
             .unwrap()
-            .send_batch_stamped(&mut frame)
+            .send_batch_confirmed(&mut frame)
             .await;
         if resend.is_err() {
             self.reporter.attempt_failed(gateway_signal);
             self.client = None;
         }
-        resend
+        self.check_ack(resend?, gateway_signal)
+    }
+
+    fn check_ack(
+        &self,
+        ack: scry_proto::generated::BatchAck,
+        signal: crate::metrics::GatewaySignal,
+    ) -> anyhow::Result<()> {
+        if ack.status != ACK_ACCEPTED {
+            self.reporter.attempt_failed(signal);
+            anyhow::bail!(
+                "upstream did not accept batch (status {}, reason {})",
+                ack.status,
+                ack.reason_code
+            );
+        }
+        Ok(())
     }
 
     /// Open a fresh session to the upstream ingest server.
@@ -376,10 +420,10 @@ mod tests {
         metrics_v2::{MetricKind, Temporality},
     };
     use tokio::{
-        io::{AsyncWriteExt, BufReader, BufWriter},
+        io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter},
         net::TcpListener,
         sync::oneshot,
-        time::{sleep, timeout, Duration},
+        time::{timeout, Duration},
     };
 
     use super::*;
@@ -598,6 +642,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_write_and_otlp_require_upstream_acceptance() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::TraceService;
+        use prost::Message;
+        use tonic::codegen::Service;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink = ScrySink::spawn(
+            ScryConnect {
+                addr: listener.local_addr().unwrap().to_string(),
+                agent_id: [1; 16],
+                hostname: "delivery-test".into(),
+                signals: crate::sink::ACCEPT_ALL,
+                resource_attrs: vec![],
+            },
+            2,
+            None,
+        );
+        let state = crate::AppState::new(vec![sink]);
+        let mut app = crate::router(state.clone());
+        let remote_write = || {
+            use crate::promwrite::{Label, Sample, TimeSeries, WriteRequest};
+            let payload = WriteRequest {
+                timeseries: vec![TimeSeries {
+                    labels: vec![Label {
+                        name: "__name__".into(),
+                        value: "requests_total".into(),
+                    }],
+                    samples: vec![Sample {
+                        value: 1.0,
+                        timestamp: 123,
+                    }],
+                }],
+            };
+            Request::post("/api/v1/write")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .header("x-prometheus-remote-write-version", "0.1.0")
+                .body(Body::from(
+                    snap::raw::Encoder::new()
+                        .compress_vec(&payload.encode_to_vec())
+                        .unwrap(),
+                ))
+                .unwrap()
+        };
+        let traces = || {
+            Request::post("/v1/traces")
+                .header("content-type", "application/x-protobuf")
+                .body(Body::from(crate::otlp::sample_request(1).encode_to_vec()))
+                .unwrap()
+        };
+        let upstream = tokio::spawn(async move {
+            let (_, mut rd, mut wr) = handshake(&listener, 11, CAP_STRUCTURED_METRICS_V2).await;
+            for status in [ACK_ACCEPTED, scry_proto::constants::ACK_THROTTLED] {
+                let frame = read_frame::<Frame, _>(&mut rd).await.unwrap();
+                let (batch, _) = batch_payload(frame);
+                write_frame(
+                    &mut wr,
+                    &build::batch_ack(11, batch.batch_id, status, 0, 0, ""),
+                )
+                .await
+                .unwrap();
+                wr.flush().await.unwrap();
+            }
+        });
+        assert_eq!(
+            app.call(remote_write()).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            app.call(traces()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        upstream.await.unwrap();
+
+        // The same listeners remain available to send a retryable response
+        // after the ingest listener has shut down.
+        assert_eq!(
+            app.call(remote_write()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            app.call(traces()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let grpc = crate::otlp_grpc::OtlpTraceService::new(state);
+        assert_eq!(
+            grpc.export(tonic::Request::new(crate::otlp::sample_request(1)))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unavailable
+        );
+    }
+
+    #[tokio::test]
     async fn reconnect_downgrade_does_not_write_stale_sl2_and_requests_both_capabilities() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -624,12 +767,14 @@ mod tests {
             );
             // A stale pre-reconnect SL2 frame would be observable here. The
             // downgraded HelloAck must instead make re-encoding fail locally.
-            assert!(timeout(
-                Duration::from_millis(250),
-                read_frame::<Frame, _>(&mut second_rd)
-            )
-            .await
-            .is_err());
+            let mut byte = [0];
+            assert_eq!(
+                timeout(Duration::from_secs(5), second_rd.read(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
         });
 
         let mut sink = ScrySink::new(
@@ -656,9 +801,9 @@ mod tests {
         // closed it before asking the sink to write.
         sink.client = Some(sink.connect().await.unwrap());
         closed_rx.await.unwrap();
-        sleep(Duration::from_millis(25)).await;
         let error = sink.send(&item, GatewaySignal::Logs).await.unwrap_err();
         assert!(error.to_string().contains("refusing lossy downgrade"));
+        drop(sink);
         server.await.unwrap();
     }
 }

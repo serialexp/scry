@@ -2,12 +2,7 @@
 
 use std::collections::HashMap;
 
-use axum::{
-    body::Bytes,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::Response,
-};
+use axum::{body::Bytes, extract::State, http::HeaderMap, response::Response};
 use opentelemetry_proto::tonic::{
     collector::logs::v1::{
         ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
@@ -27,10 +22,10 @@ use scry_proto::{
 
 use crate::{
     otlp_common::{
-        anyvalue_to_string, decode_request, encode_response, hex_lower, insert_if_absent,
-        kv_to_labels,
+        anyvalue_to_string, decode_request, encode_response, hex_lower, http_export_error,
+        insert_if_absent, kv_to_labels,
     },
-    sink::{AppState, CanonicalLogsBatch, LogsFanout},
+    sink::{http_delivery_error, AppState, CanonicalLogsBatch, LogsFanout},
 };
 
 const REASON_COUNT: usize = 8;
@@ -61,19 +56,20 @@ pub async fn handle(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Response, (StatusCode, String)> {
+) -> Result<Response, Response> {
     let (request, encoding) = decode_request::<ExportLogsServiceRequest>(&headers, body)
         .inspect_err(|_| {
             if let Some(metrics) = state.metrics() {
                 metrics.inbound_rejected(crate::metrics::Inbound::OtlpHttp);
             }
-        })?;
-    let response = accept(&state, request).map_err(|error| {
+        })
+        .map_err(|(status, message)| http_export_error(status, message))?;
+    let response = accept(&state, request).await.map_err(|error| {
         if let Some(metrics) = state.metrics() {
             metrics.inbound_rejected(crate::metrics::Inbound::OtlpHttp);
         }
-        tracing::warn!(%error, "log redaction rejected OTLP batch");
-        (StatusCode::BAD_REQUEST, "invalid log batch".into())
+        let (status, message) = http_delivery_error(error);
+        http_export_error(status, message)
     })?;
     if let Some(metrics) = state.metrics() {
         metrics.inbound_accepted(crate::metrics::Inbound::OtlpHttp);
@@ -81,16 +77,18 @@ pub async fn handle(
     Ok(encode_response(&response, encoding))
 }
 
-pub fn accept(
+pub async fn accept(
     state: &AppState,
     request: ExportLogsServiceRequest,
 ) -> anyhow::Result<ExportLogsServiceResponse> {
     let mapped = map_logs(request);
     let response = response(mapped.rejected, &mapped.reasons);
-    state.offer_logs_fanout(LogsFanout {
-        projection: mapped.batch,
-        canonical: Some(mapped.canonical),
-    })?;
+    state
+        .offer_logs_fanout(LogsFanout {
+            projection: mapped.batch,
+            canonical: Some(mapped.canonical),
+        })
+        .await?;
     Ok(response)
 }
 
@@ -625,7 +623,7 @@ mod tests {
             },
         );
         let state = AppState::new(vec![sink]);
-        accept(&state, request).unwrap();
+        accept(&state, request).await.unwrap();
         drop(state);
         let crate::sink::Fanout::Logs(batch) = rx.await.unwrap() else {
             panic!("expected logs fanout");

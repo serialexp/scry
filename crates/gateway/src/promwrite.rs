@@ -25,7 +25,7 @@ use scry_proto::{
 
 use crate::{
     prometheus_proto::{v1, v2},
-    sink::AppState,
+    sink::{http_delivery_error, AppState},
 };
 
 // Minimal legacy v1 surface retained because the Mimir sink and probe construct
@@ -79,8 +79,7 @@ enum Revision {
     V2,
 }
 
-/// Handle a Remote Write push.  Structured aggregate data is not acknowledged
-/// until `AppState` grows a v2 metrics fanout path; returning 503 lets senders retry.
+/// Handle a Remote Write push and report the accepted counts after delivery.
 pub async fn handle(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -121,10 +120,13 @@ pub async fn handle(
         }
     };
 
+    state
+        .offer_structured_metrics(batch)
+        .await
+        .map_err(http_delivery_error)?;
     if let Some(metrics) = state.metrics() {
         metrics.inbound_accepted(crate::metrics::Inbound::PromRemoteWriteHttp);
     }
-    state.offer_structured_metrics(batch);
 
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::NO_CONTENT;

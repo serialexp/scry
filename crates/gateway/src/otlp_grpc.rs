@@ -20,7 +20,7 @@ use opentelemetry_proto::tonic::collector::{
 use tonic::{codec::CompressionEncoding, transport::Server, Request, Response, Status};
 use tracing::info;
 
-use crate::{otlp, otlp_logs, otlp_metrics, AppState};
+use crate::{otlp, otlp_common::grpc_delivery_error, otlp_logs, otlp_metrics, AppState};
 
 #[derive(Clone)]
 pub struct OtlpTraceService {
@@ -63,10 +63,9 @@ impl TraceService for OtlpTraceService {
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        otlp::accept(&self.state, request.into_inner()).map_err(|error| {
-            tracing::warn!(%error, "trace redaction rejected OTLP/gRPC batch");
-            Status::invalid_argument("invalid trace batch")
-        })?;
+        otlp::accept(&self.state, request.into_inner())
+            .await
+            .map_err(grpc_delivery_error)?;
         accepted(&self.state);
         Ok(Response::new(ExportTraceServiceResponse::default()))
     }
@@ -77,10 +76,9 @@ impl LogsService for OtlpLogsService {
         &self,
         request: Request<ExportLogsServiceRequest>,
     ) -> Result<Response<ExportLogsServiceResponse>, Status> {
-        let response = otlp_logs::accept(&self.state, request.into_inner()).map_err(|error| {
-            tracing::warn!(%error, "log redaction rejected OTLP/gRPC batch");
-            Status::invalid_argument("invalid log batch")
-        })?;
+        let response = otlp_logs::accept(&self.state, request.into_inner())
+            .await
+            .map_err(grpc_delivery_error)?;
         accepted(&self.state);
         Ok(Response::new(response))
     }
@@ -91,11 +89,11 @@ impl MetricsService for OtlpMetricsService {
         &self,
         request: Request<ExportMetricsServiceRequest>,
     ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
+        let response = otlp_metrics::accept(&self.state, request.into_inner())
+            .await
+            .map_err(grpc_delivery_error)?;
         accepted(&self.state);
-        Ok(Response::new(otlp_metrics::accept(
-            &self.state,
-            request.into_inner(),
-        )))
+        Ok(Response::new(response))
     }
 }
 

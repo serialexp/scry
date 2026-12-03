@@ -1762,6 +1762,14 @@ round-trip is covered by `scripts/smoke.sh`'s per-signal query legs.
 
 ## D-041: `scry-gateway` becomes a fan-out hub (native + foreign in; scry / Loki / OpenSearch out, all opt-in)
 
+**Delivery update (2026-12-03).** A configured Scry sink now requires the ingest
+server's batch acknowledgement before the gateway acknowledges the inbound
+request. A full queue, unavailable upstream, or missing acknowledgement
+produces a retryable error. Compatible best-effort sinks are offered the batch
+after Scry accepts it, so a failed Scry attempt does not enqueue another copy
+for those sinks. If the acknowledgement is lost after the batch was accepted,
+a retry can duplicate the batch at ingest.
+
 **Context.** `scry-gateway` was a one-way, single-destination foreign-protocol
 *terminator*: it accepted OTLP/HTTP traces, Pyroscope profiles, and Prometheus
 remote-write over HTTP, mapped each request to a typed `*Batch`, and forwarded it

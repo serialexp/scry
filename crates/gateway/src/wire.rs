@@ -27,11 +27,11 @@ use anyhow::{Context, Result};
 use scry_proto::{
     build,
     constants::{
-        Signal, ACK_ACCEPTED, ACK_REJECTED, DEFAULT_MAX_BATCH_BYTES, DEFAULT_MAX_INFLIGHT_BATCHES,
-        DEFAULT_SUGGESTED_BATCH_BYTES, ERR_HELLO_REQUIRED, ERR_PROTOCOL_VERSION,
-        ERR_SESSION_MISMATCH, GOODBYE_NORMAL, PROTOCOL_VERSION_V0, REJECT_BAD_SCHEMA,
-        REJECT_BATCH_TOO_LARGE, REJECT_SIGNAL_NOT_ANNOUNCED, SIGNAL_BIT_LOGS, SIGNAL_BIT_METRICS,
-        SIGNAL_BIT_PROFILES, SIGNAL_BIT_TRACES,
+        Signal, ACK_ACCEPTED, ACK_REJECTED, ACK_THROTTLED, DEFAULT_MAX_BATCH_BYTES,
+        DEFAULT_MAX_INFLIGHT_BATCHES, DEFAULT_SUGGESTED_BATCH_BYTES, ERR_HELLO_REQUIRED,
+        ERR_PROTOCOL_VERSION, ERR_SESSION_MISMATCH, GOODBYE_NORMAL, PROTOCOL_VERSION_V0,
+        REJECT_BAD_SCHEMA, REJECT_BATCH_TOO_LARGE, REJECT_SIGNAL_NOT_ANNOUNCED, SIGNAL_BIT_LOGS,
+        SIGNAL_BIT_METRICS, SIGNAL_BIT_PROFILES, SIGNAL_BIT_TRACES,
     },
     framing::{read_frame, write_frame, FrameError},
     generated::{FrameMsg, HelloOutput, LogsBatch, MetricsBatch, ProfilesBatch, TracesBatch},
@@ -304,37 +304,40 @@ async fn handle_conn(
 
                 // Decode into a typed batch and fan it out. Dummy is accepted but
                 // has no sink, so it's a no-op.
-                let decode_result: Result<()> = match sig.unwrap() {
-                    Signal::Logs => LogsBatch::decode(&decompressed)
-                        .map_err(|e| anyhow::anyhow!("LogsBatch: {e}"))
-                        .and_then(|batch| state.offer_logs(batch)),
-                    Signal::Metrics
-                        if decompressed
-                            .get(..4)
-                            .and_then(|bytes| bytes.try_into().ok())
-                            .map(u32::from_be_bytes)
-                            == Some(scry_proto::constants::METRICS_BATCH_V2_MAGIC) =>
-                    {
-                        scry_proto::generated::MetricsBatchV2::decode(&decompressed)
-                            .map_err(|e| anyhow::anyhow!("MetricsBatchV2: {e}"))
-                            .and_then(|batch| {
-                                scry_proto::metrics_v2::validate(&batch)
-                                    .map_err(|e| anyhow::anyhow!("MetricsBatchV2: {e}"))?;
-                                state.offer_structured_metrics(batch);
-                                Ok(())
-                            })
+                let decode_result: Result<()> = async {
+                    match sig.unwrap() {
+                        Signal::Logs => state.offer_logs(LogsBatch::decode(&decompressed)?).await,
+                        Signal::Metrics
+                            if decompressed
+                                .get(..4)
+                                .and_then(|bytes| bytes.try_into().ok())
+                                .map(u32::from_be_bytes)
+                                == Some(scry_proto::constants::METRICS_BATCH_V2_MAGIC) =>
+                        {
+                            let batch =
+                                scry_proto::generated::MetricsBatchV2::decode(&decompressed)?;
+                            scry_proto::metrics_v2::validate(&batch)?;
+                            state.offer_structured_metrics(batch).await
+                        }
+                        Signal::Metrics => {
+                            state
+                                .offer_metrics(MetricsBatch::decode(&decompressed)?)
+                                .await
+                        }
+                        Signal::Traces => {
+                            state
+                                .offer_traces(TracesBatch::decode(&decompressed)?)
+                                .await
+                        }
+                        Signal::Profiles => {
+                            state
+                                .offer_profiles(ProfilesBatch::decode(&decompressed)?)
+                                .await
+                        }
+                        Signal::Dummy => Ok(()),
                     }
-                    Signal::Metrics => MetricsBatch::decode(&decompressed)
-                        .map(|batch| state.offer_metrics(batch))
-                        .map_err(|e| anyhow::anyhow!("MetricsBatch: {e}")),
-                    Signal::Traces => TracesBatch::decode(&decompressed)
-                        .map_err(|e| anyhow::anyhow!("TracesBatch: {e}"))
-                        .and_then(|batch| state.offer_traces(batch)),
-                    Signal::Profiles => ProfilesBatch::decode(&decompressed)
-                        .map(|batch| state.offer_profiles(batch))
-                        .map_err(|e| anyhow::anyhow!("ProfilesBatch: {e}")),
-                    Signal::Dummy => Ok(()),
-                };
+                }
+                .await;
 
                 match decode_result {
                     Ok(()) => {
@@ -344,6 +347,23 @@ async fn handle_conn(
                         write_frame(
                             &mut wr,
                             &build::batch_ack(session_id, b.batch_id, ACK_ACCEPTED, 0, 0, ""),
+                        )
+                        .await?;
+                    }
+                    Err(e) if e.is::<crate::sink::DeliveryUnavailable>() => {
+                        if let Some(metrics) = state.metrics() {
+                            metrics.inbound_rejected(crate::metrics::Inbound::NativeWire);
+                        }
+                        write_frame(
+                            &mut wr,
+                            &build::batch_ack(
+                                session_id,
+                                b.batch_id,
+                                ACK_THROTTLED,
+                                1000,
+                                0,
+                                "scry ingest is unavailable",
+                            ),
                         )
                         .await?;
                     }

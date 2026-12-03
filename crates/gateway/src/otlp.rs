@@ -7,20 +7,15 @@
 //! promoted columns (`service.name`, `service.namespace`,
 //! `deployment.environment[.name]`) populate from the Map.
 
-use axum::{
-    body::Bytes,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::Response,
-};
+use axum::{body::Bytes, extract::State, http::HeaderMap, response::Response};
 use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
 use scry_proto::generated::{ResourceEntry, ScopeEntry, Span, SpanEvent, SpanLink, TracesBatch};
 
 use crate::{
-    otlp_common::{decode_request, encode_response, kv_to_labels},
-    sink::AppState,
+    otlp_common::{decode_request, encode_response, http_export_error, kv_to_labels},
+    sink::{http_delivery_error, AppState},
 };
 
 /// Handle one OTLP/HTTP trace export (protobuf or JSON, optionally gzip-compressed).
@@ -28,19 +23,20 @@ pub async fn handle(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Response, (StatusCode, String)> {
-    let (req, encoding) =
-        decode_request::<ExportTraceServiceRequest>(&headers, body).inspect_err(|_| {
+) -> Result<Response, Response> {
+    let (req, encoding) = decode_request::<ExportTraceServiceRequest>(&headers, body)
+        .inspect_err(|_| {
             if let Some(metrics) = state.metrics() {
                 metrics.inbound_rejected(crate::metrics::Inbound::OtlpHttp);
             }
-        })?;
-    accept(&state, req).map_err(|error| {
+        })
+        .map_err(|(status, message)| http_export_error(status, message))?;
+    accept(&state, req).await.map_err(|error| {
         if let Some(metrics) = state.metrics() {
             metrics.inbound_rejected(crate::metrics::Inbound::OtlpHttp);
         }
-        tracing::warn!(%error, "trace redaction rejected OTLP batch");
-        (StatusCode::BAD_REQUEST, "invalid trace batch".into())
+        let (status, message) = http_delivery_error(error);
+        http_export_error(status, message)
     })?;
     if let Some(metrics) = state.metrics() {
         metrics.inbound_accepted(crate::metrics::Inbound::OtlpHttp);
@@ -54,9 +50,9 @@ pub async fn handle(
 /// Accept one decoded OTLP trace export from either HTTP or gRPC.
 ///
 /// Both transports deliberately converge here so mapping, empty-batch handling,
-/// fan-out, and best-effort acknowledgement semantics cannot drift.
-pub fn accept(state: &AppState, req: ExportTraceServiceRequest) -> anyhow::Result<()> {
-    state.offer_traces(map_traces(req))
+/// and delivery handling cannot drift.
+pub async fn accept(state: &AppState, req: ExportTraceServiceRequest) -> anyhow::Result<()> {
+    state.offer_traces(map_traces(req)).await
 }
 
 /// Pure mapping: OTLP `ExportTraceServiceRequest` → our `TracesBatch`.
@@ -281,7 +277,7 @@ mod tests {
             },
         );
         let state = AppState::new(vec![sink]);
-        accept(&state, request).unwrap();
+        accept(&state, request).await.unwrap();
         drop(state);
         let crate::sink::Fanout::Traces(batch) = rx.await.unwrap() else {
             panic!("expected traces fanout");

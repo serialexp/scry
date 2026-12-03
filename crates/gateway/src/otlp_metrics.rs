@@ -2,12 +2,7 @@
 
 use std::collections::HashMap;
 
-use axum::{
-    body::Bytes,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::Response,
-};
+use axum::{body::Bytes, extract::State, http::HeaderMap, response::Response};
 use opentelemetry_proto::tonic::{
     collector::metrics::v1::{
         ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
@@ -32,8 +27,10 @@ use scry_proto::{
 };
 
 use crate::{
-    otlp_common::{decode_request, encode_response, insert_if_absent, kv_to_labels},
-    sink::AppState,
+    otlp_common::{
+        decode_request, encode_response, http_export_error, insert_if_absent, kv_to_labels,
+    },
+    sink::{http_delivery_error, AppState},
 };
 
 #[derive(Debug)]
@@ -54,27 +51,34 @@ pub async fn handle(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Response, (StatusCode, String)> {
+) -> Result<Response, Response> {
     let (request, encoding) = decode_request::<ExportMetricsServiceRequest>(&headers, body)
         .inspect_err(|_| {
             if let Some(metrics) = state.metrics() {
                 metrics.inbound_rejected(crate::metrics::Inbound::OtlpHttp);
             }
-        })?;
+        })
+        .map_err(|(status, message)| http_export_error(status, message))?;
+    let response = accept(&state, request).await.map_err(|error| {
+        if let Some(metrics) = state.metrics() {
+            metrics.inbound_rejected(crate::metrics::Inbound::OtlpHttp);
+        }
+        let (status, message) = http_delivery_error(error);
+        http_export_error(status, message)
+    })?;
     if let Some(metrics) = state.metrics() {
         metrics.inbound_accepted(crate::metrics::Inbound::OtlpHttp);
     }
-    let response = accept(&state, request);
     Ok(encode_response(&response, encoding))
 }
 
-pub fn accept(
+pub async fn accept(
     state: &AppState,
     request: ExportMetricsServiceRequest,
-) -> ExportMetricsServiceResponse {
+) -> anyhow::Result<ExportMetricsServiceResponse> {
     let mapped = map_metrics_v2(request);
-    state.offer_structured_metrics(mapped.batch);
-    ExportMetricsServiceResponse {
+    state.offer_structured_metrics(mapped.batch).await?;
+    Ok(ExportMetricsServiceResponse {
         partial_success: (mapped.rejected != 0).then(|| ExportMetricsPartialSuccess {
             rejected_data_points: mapped.rejected.min(i64::MAX as u64) as i64,
             error_message: format!(
@@ -82,7 +86,7 @@ pub fn accept(
                 mapped.rejected_details.join("; ")
             ),
         }),
-    }
+    })
 }
 
 pub fn map_metrics(request: ExportMetricsServiceRequest) -> MetricsMapping {

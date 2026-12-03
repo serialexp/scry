@@ -21,6 +21,29 @@ pub enum OtlpEncoding {
     Json,
 }
 
+#[derive(Clone, PartialEq, Message)]
+struct ExportError {
+    #[prost(string, tag = "2")]
+    message: String,
+}
+
+pub(crate) fn http_export_error(status: StatusCode, message: String) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/x-protobuf")],
+        ExportError { message }.encode_to_vec(),
+    )
+        .into_response()
+}
+
+pub(crate) fn grpc_delivery_error(error: anyhow::Error) -> tonic::Status {
+    if error.is::<crate::sink::DeliveryUnavailable>() {
+        return tonic::Status::unavailable(error.to_string());
+    }
+    tracing::warn!(%error, "invalid OTLP batch");
+    tonic::Status::invalid_argument("invalid batch")
+}
+
 pub fn decode_request<T>(
     headers: &HeaderMap,
     body: Bytes,

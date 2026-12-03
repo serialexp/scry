@@ -69,9 +69,6 @@ pub async fn handle(
         )
     })?;
 
-    if let Some(metrics) = state.metrics() {
-        metrics.inbound_accepted(crate::metrics::Inbound::PyroscopeHttp);
-    }
     let blob = ProfileBlob {
         ts_unix_nano: meta.ts_unix_nano,
         duration_nano: meta.duration_nano,
@@ -80,10 +77,15 @@ pub async fn handle(
         data,
     };
 
-    // Best-effort fan-out to every configured sink (see crate::sink / D-041).
-    state.offer_profiles(ProfilesBatch {
-        samples: vec![blob],
-    });
+    state
+        .offer_profiles(ProfilesBatch {
+            samples: vec![blob],
+        })
+        .await
+        .map_err(crate::sink::http_delivery_error)?;
+    if let Some(metrics) = state.metrics() {
+        metrics.inbound_accepted(crate::metrics::Inbound::PyroscopeHttp);
+    }
 
     Ok(StatusCode::OK)
 }

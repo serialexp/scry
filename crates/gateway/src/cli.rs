@@ -2,7 +2,8 @@
 //!
 //! Accepts records over the native binschema wire, OTLP/gRPC, **and** the foreign
 //! HTTP push protocols (OTLP traces, Pyroscope profiles, Prometheus remote-write) and
-//! forwards every record, best-effort, to every configured downstream sink.
+//! forwards every record to each compatible destination. A configured Scry
+//! sink must confirm delivery before the gateway acknowledges the request.
 //! Each sink is opt-in (at least one required): the scry ingest server
 //! (`--upstream`), Grafana Loki, OpenSearch, and Mimir.
 
@@ -21,7 +22,7 @@ use crate::{
     opensearch::{OpenSearchConfig, OpenSearchSink},
     otlp_grpc::serve as serve_otlp_grpc,
     router, serve_wire,
-    sink::{spawn_sink_instrumented, AppState, SinkHandle, ACCEPT_ALL},
+    sink::{spawn_sink_instrumented, AppState, SinkHandle},
     sink_scry::{ScryConnect, ScrySink},
     status::{GatewayStatus, ValkeyFleetSource},
 };
@@ -137,8 +138,8 @@ pub struct Args {
     ca_cert: Option<PathBuf>,
 
     /// Per-sink queue depth. Each item can contain a complete decoded batch, so
-    /// keep this deliberately small; on overflow the sink drops + counts rather
-    /// than retaining an outage-sized memory backlog.
+    /// keep this deliberately small. On overflow Scry requests return a
+    /// retryable error and best-effort destinations drop the batch.
     #[arg(long, default_value_t = 16)]
     sink_queue_cap: usize,
 
@@ -190,14 +191,7 @@ pub async fn run(args: Args) -> Result<()> {
                 value: "scry-gateway".into(),
             }],
         };
-        let reporter = SinkReporter::new(metrics.clone(), SinkKind::Scry);
-        sinks.push(spawn_sink_instrumented(
-            "scry",
-            ACCEPT_ALL,
-            args.sink_queue_cap,
-            metrics.clone(),
-            move |rx| ScrySink::new(conn, reporter).run(rx),
-        ));
+        sinks.push(ScrySink::spawn(conn, args.sink_queue_cap, metrics.clone()));
     }
 
     // Optional HTTP sinks (Loki/OpenSearch logs, Mimir metrics) share one

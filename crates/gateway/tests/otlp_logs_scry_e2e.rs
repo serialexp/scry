@@ -14,9 +14,9 @@ use opentelemetry_proto::tonic::common::v1::{any_value::Value, AnyValue, KeyValu
 use scry_block::{BlockBuilderConfig, BlockMeta};
 use scry_catalog::Catalog;
 use scry_gateway::{
-    metrics::{GatewayMetrics, GatewaySignal, QueueSnapshot, SinkKind, SinkReporter},
+    metrics::{GatewayMetrics, GatewaySignal, QueueSnapshot, SinkKind},
     otlp_logs::{accept, map_logs, sample_request},
-    sink::{spawn_sink_instrumented, AppState, ACCEPT_ALL},
+    sink::AppState,
     sink_scry::{ScryConnect, ScrySink},
 };
 use scry_proto::{constants::SIGNAL_BIT_LOGS, LabelPair};
@@ -130,10 +130,7 @@ async fn rich_otlp_log_crosses_gateway_and_real_ingest_into_queryable_v2_block()
             value: "test".into(),
         }],
     };
-    let reporter = SinkReporter::new(Some(metrics.clone()), SinkKind::Scry);
-    let sink = spawn_sink_instrumented("scry", ACCEPT_ALL, 8, Some(metrics.clone()), move |rx| {
-        ScrySink::new(connect, reporter).run(rx)
-    });
+    let sink = ScrySink::spawn(connect, 8, Some(metrics.clone()));
     let state = AppState::with_metrics(vec![sink], metrics.clone());
 
     let mut request = sample_request(1);
@@ -171,7 +168,7 @@ async fn rich_otlp_log_crosses_gateway_and_real_ingest_into_queryable_v2_block()
     let raw_len = u32::from_be_bytes(mapped.canonical.payload[10..14].try_into().unwrap()) as usize;
     let expected_raw = mapped.canonical.payload[14..14 + raw_len].to_vec();
 
-    let response = accept(&state, request).unwrap();
+    let response = accept(&state, request).await.unwrap();
     assert!(response.partial_success.is_none());
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

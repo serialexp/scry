@@ -7,18 +7,14 @@
 //! [`AppState`], which offers it to every configured [`SinkHandle`] whose signal
 //! mask accepts it.
 //!
-//! Offer is **non-blocking and best-effort**: each sink owns a bounded queue
-//! drained by its own worker task (see [`spawn_sink`]), so a slow or dead
-//! downstream never blocks the inbound, nor the other sinks — once its queue is
-//! full it drops + counts instead of stalling. The trade-off (documented in
-//! `docs/decisions.md` D-041): the inbound ACKs on enqueue, not on downstream
-//! confirmation, so durability across a downstream outage is bounded by the
-//! queue depth.
+//! Scry delivery requires an ingest acknowledgement before the gateway ACKs
+//! an inbound request. Other destinations use independent best-effort queues.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
+use std::time::Duration;
 
 use scry_proto::{
     constants::{SIGNAL_BIT_LOGS, SIGNAL_BIT_METRICS, SIGNAL_BIT_PROFILES, SIGNAL_BIT_TRACES},
@@ -26,10 +22,56 @@ use scry_proto::{
     redaction::{redact_logs_v1, redact_logs_v2, redact_traces_v1, LogsV2RedactionScratch},
     LogsV2DecodeLimits,
 };
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 use tracing::warn;
 
 use crate::metrics::{GatewayMetrics, GatewaySignal, QueueSnapshot, SinkKind};
+
+pub(crate) const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeliveryUnavailable;
+
+impl std::fmt::Display for DeliveryUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("scry ingest is unavailable")
+    }
+}
+
+impl std::error::Error for DeliveryUnavailable {}
+
+pub(crate) fn http_delivery_error(error: anyhow::Error) -> (axum::http::StatusCode, String) {
+    if error.is::<DeliveryUnavailable>() {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            error.to_string(),
+        );
+    }
+    tracing::warn!(%error, "invalid ingest batch");
+    (axum::http::StatusCode::BAD_REQUEST, "invalid batch".into())
+}
+
+pub(crate) struct RequiredDelivery {
+    pub item: Fanout,
+    pub receipt: oneshot::Sender<Result<(), DeliveryUnavailable>>,
+}
+
+enum SinkQueue {
+    BestEffort(mpsc::Sender<Fanout>),
+    Required(mpsc::Sender<RequiredDelivery>),
+}
+
+impl SinkQueue {
+    fn capacity(&self) -> usize {
+        match self {
+            Self::BestEffort(tx) => tx.capacity(),
+            Self::Required(tx) => tx.capacity(),
+        }
+    }
+}
 
 /// Every signal a sink could consume. The scry sink accepts this; the
 /// Loki/OpenSearch sinks accept only [`SIGNAL_BIT_LOGS`].
@@ -106,7 +148,7 @@ pub struct SinkHandle {
     /// OR-combined `SIGNAL_BIT_*` this sink consumes; other signals are skipped
     /// at offer time so e.g. a traces batch never wakes the Loki worker.
     accepts: u8,
-    tx: mpsc::Sender<Fanout>,
+    queue: SinkQueue,
     queue_capacity: usize,
     dropped: Arc<AtomicU64>,
     metrics: Option<Arc<GatewayMetrics>>,
@@ -116,13 +158,18 @@ impl SinkHandle {
     /// Best-effort enqueue: returns immediately. On a full or closed queue the
     /// item is dropped and the per-sink `dropped` counter is bumped (logged on a
     /// sparse cadence so a sustained outage doesn't spam).
-    fn offer(&self, item: Fanout) {
-        let signal = item.signal();
-        match self.tx.try_send(item) {
+    fn enqueue<T>(
+        &self,
+        tx: &mpsc::Sender<T>,
+        item: T,
+        signal: GatewaySignal,
+    ) -> Result<(), DeliveryUnavailable> {
+        match tx.try_send(item) {
             Ok(()) => {
                 if let (Some(metrics), Some(kind)) = (&self.metrics, self.kind) {
                     metrics.enqueued(kind, signal);
                 }
+                Ok(())
             }
             Err(error) => {
                 if let (Some(metrics), Some(kind)) = (&self.metrics, self.kind) {
@@ -135,8 +182,9 @@ impl SinkHandle {
                 }
                 let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n.is_multiple_of(1000) {
-                    warn!(sink = %self.name, dropped = n, "sink queue unavailable; dropping batch (best-effort)");
+                    warn!(sink = %self.name, dropped = n, "sink queue unavailable");
                 }
+                Err(DeliveryUnavailable)
             }
         }
     }
@@ -190,9 +238,32 @@ where
         name,
         kind,
         accepts,
-        tx,
+        queue: SinkQueue::BestEffort(tx),
         queue_capacity,
         dropped,
+        metrics,
+    }
+}
+
+pub(crate) fn spawn_required_sink<F, Fut>(
+    capacity: usize,
+    metrics: Option<Arc<GatewayMetrics>>,
+    worker: F,
+) -> SinkHandle
+where
+    F: FnOnce(mpsc::Receiver<RequiredDelivery>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let queue_capacity = capacity.max(1);
+    let (tx, rx) = mpsc::channel(queue_capacity);
+    tokio::spawn(worker(rx));
+    SinkHandle {
+        name: "scry".into(),
+        kind: Some(SinkKind::Scry),
+        accepts: ACCEPT_ALL,
+        queue: SinkQueue::Required(tx),
+        queue_capacity,
+        dropped: Arc::new(AtomicU64::new(0)),
         metrics,
     }
 }
@@ -225,20 +296,41 @@ impl AppState {
 
     /// Offer one item to every sink whose mask accepts its signal. The `Arc` is
     /// cloned per accepting sink (a refcount bump, not a payload copy).
-    fn fan(&self, item: Fanout) {
+    async fn fan(&self, item: Fanout) -> anyhow::Result<()> {
         let bit = item.signal_bit();
-        for s in self.sinks.iter() {
-            if s.accepts & bit != 0 {
-                s.offer(item.clone());
+        let signal = item.signal();
+        for sink in self.sinks.iter().filter(|s| s.accepts & bit != 0) {
+            if let SinkQueue::Required(tx) = &sink.queue {
+                let (receipt, result) = oneshot::channel();
+                sink.enqueue(
+                    tx,
+                    RequiredDelivery {
+                        item: item.clone(),
+                        receipt,
+                    },
+                    signal,
+                )?;
+                timeout(DELIVERY_TIMEOUT, result)
+                    .await
+                    .map_err(|_| DeliveryUnavailable)?
+                    .map_err(|_| DeliveryUnavailable)??;
             }
         }
+        // Offer to independent destinations only after Scry accepted the batch.
+        // An upstream retry otherwise duplicates delivery to those destinations.
+        for sink in self.sinks.iter().filter(|s| s.accepts & bit != 0) {
+            if let SinkQueue::BestEffort(tx) = &sink.queue {
+                let _ = sink.enqueue(tx, item.clone(), signal);
+            }
+        }
+        Ok(())
     }
 
-    pub fn offer_logs(&self, batch: LogsBatch) -> anyhow::Result<()> {
-        self.offer_logs_fanout(LogsFanout::v1(batch))
+    pub async fn offer_logs(&self, batch: LogsBatch) -> anyhow::Result<()> {
+        self.offer_logs_fanout(LogsFanout::v1(batch)).await
     }
 
-    pub fn offer_logs_fanout(&self, mut batch: LogsFanout) -> anyhow::Result<()> {
+    pub async fn offer_logs_fanout(&self, mut batch: LogsFanout) -> anyhow::Result<()> {
         let record_count = batch
             .canonical
             .as_ref()
@@ -276,31 +368,30 @@ impl AppState {
         if let Some(metrics) = &self.metrics {
             metrics.add_records(GatewaySignal::Logs, record_count);
         }
-        self.fan(Fanout::Logs(Arc::new(batch)));
-        Ok(())
+        self.fan(Fanout::Logs(Arc::new(batch))).await
     }
 
-    pub fn offer_metrics(&self, batch: MetricsBatch) {
+    pub async fn offer_metrics(&self, batch: MetricsBatch) -> anyhow::Result<()> {
         if batch.samples.is_empty() {
-            return;
+            return Ok(());
         }
         if let Some(metrics) = &self.metrics {
             metrics.add_records(GatewaySignal::Metrics, batch.samples.len() as u64);
         }
-        self.fan(Fanout::Metrics(Arc::new(batch)));
+        self.fan(Fanout::Metrics(Arc::new(batch))).await
     }
 
-    pub fn offer_structured_metrics(&self, batch: MetricsBatchV2) {
+    pub async fn offer_structured_metrics(&self, batch: MetricsBatchV2) -> anyhow::Result<()> {
         if batch.points.is_empty() {
-            return;
+            return Ok(());
         }
         if let Some(metrics) = &self.metrics {
             metrics.add_records(GatewaySignal::Metrics, batch.points.len() as u64);
         }
-        self.fan(Fanout::StructuredMetrics(Arc::new(batch)));
+        self.fan(Fanout::StructuredMetrics(Arc::new(batch))).await
     }
 
-    pub fn offer_traces(&self, batch: TracesBatch) -> anyhow::Result<()> {
+    pub async fn offer_traces(&self, batch: TracesBatch) -> anyhow::Result<()> {
         if batch.spans.is_empty() {
             return Ok(());
         }
@@ -312,18 +403,17 @@ impl AppState {
         if let Some(metrics) = &self.metrics {
             metrics.add_records(GatewaySignal::Traces, span_count);
         }
-        self.fan(Fanout::Traces(Arc::new(batch)));
-        Ok(())
+        self.fan(Fanout::Traces(Arc::new(batch))).await
     }
 
-    pub fn offer_profiles(&self, batch: ProfilesBatch) {
+    pub async fn offer_profiles(&self, batch: ProfilesBatch) -> anyhow::Result<()> {
         if batch.samples.is_empty() {
-            return;
+            return Ok(());
         }
         if let Some(metrics) = &self.metrics {
             metrics.add_records(GatewaySignal::Profiles, batch.samples.len() as u64);
         }
-        self.fan(Fanout::Profiles(Arc::new(batch)));
+        self.fan(Fanout::Profiles(Arc::new(batch))).await
     }
 
     /// The configured sinks (for startup logging / introspection).
@@ -337,7 +427,7 @@ impl AppState {
             .filter_map(|sink| {
                 Some(QueueSnapshot {
                     kind: sink.kind?,
-                    depth: sink.queue_capacity.saturating_sub(sink.tx.capacity()),
+                    depth: sink.queue_capacity.saturating_sub(sink.queue.capacity()),
                     capacity: sink.queue_capacity,
                 })
             })

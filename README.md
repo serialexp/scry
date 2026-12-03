@@ -57,7 +57,7 @@ DataFusion query service surfaced through per-signal views. That's `scry`.
     raw-Snappy protobuf), **legacy and Push v1 Pyroscope**, and **Prometheus
     Remote Write 1.0/2.0**; plus, opt-in, the
     **native binschema wire** (so the agent can point at it too) — then
-    forwards every accepted record, best-effort, to *all* configured
+    forwards every accepted record to *all* compatible
     downstream sinks at once: any of the scry ingest server, **Grafana
     Loki**, **OpenSearch** (both logs only), and/or **Mimir** (metrics only,
     via remote-write). Every sink is opt-in — a gateway that only tees logs
@@ -132,7 +132,7 @@ real. Architecture is documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.m
   structured metrics over HTTP and gRPC, Loki JSON/protobuf push, legacy and
   Push v1 Pyroscope, and Prometheus Remote Write 1.0/2.0 (plus the native binschema wire,
   opt-in), then forwards every accepted record
-  best-effort to *all* configured downstream sinks — any of the scry
+  to all compatible downstream sinks — any of the scry
   server, Grafana Loki, OpenSearch (logs only), and/or **Mimir**
   (metrics only, emitted as Remote Write 1.0 — D-044). Every sink is opt-in (no scry
   server required if you only tee to Loki/OpenSearch). All in → all out,
@@ -545,17 +545,16 @@ foreign HTTP protocols. The scry sink connects lazily, so a down/absent scry ser
 blocks startup. OTLP logs are sent as canonical producer raw-record v1 when the
 upstream was started with `--enable-logs-v2`; ingest stamps them before WAL as
 raw-record v2 and stores logs schema 3. The gateway refuses a lossy v1 downgrade for
-those batches when that capability is unavailable. This remains best-effort fan-out:
-the OTLP success response means accepted for bounded enqueue, not downstream WAL
-acceptance. Remote Write accepts v1 and v2 with their standard `proto=`
+those batches when that capability is unavailable. A configured Scry sink
+must return a batch acknowledgement before the gateway returns success.
+Remote Write accepts v1 and v2 with their standard `proto=`
 Content-Type parameter; parameter-less v1 requests must send
 `X-Prometheus-Remote-Write-Version: 0.1.0`. Loki/OpenSearch are logs-only;
 Mimir is metrics-only and emits Remote Write 1.0 to `{url}/api/v1/push`;
 traces and profiles can only reach the scry sink.
 `--ca-cert` (a PEM bundle) adds a custom CA on top of the built-in roots for
-the Loki/OpenSearch/Mimir HTTPS clients. Delivery is best-effort and
-independent per sink — a slow or down sink drops + counts without blocking
-the inbound or the other sinks (D-041). With `--valkey-url` (or
+the Loki/OpenSearch/Mimir HTTPS clients. These destinations use independent
+best-effort queues and count drops when a queue is full. With `--valkey-url` (or
 `SCRY_VALKEY_URL`) the gateway appears in Fleet; `--valkey-namespace` follows
 the daemon namespace convention. `--stats-listen` independently serves a local
 `/stats.json` + dashboard. Gateway status separates protocol/transport inbound
@@ -759,12 +758,12 @@ spec:
 ## Point existing telemetry at scry
 
 Aim your existing exporters at the **gateway** (`:4318`). It decodes each
-request into one batch and fans it out, best-effort, to every configured
-sink (any of scry / Loki / OpenSearch / Mimir; Loki + OpenSearch are
-logs-only, Mimir is metrics-only). The caller is ACKed once the batch is
-**enqueued**, not once the downstreams confirm —
-delivery is best-effort with no local spool, so durability across a
-downstream outage is bounded by each sink's in-memory queue depth (D-041).
+request into one batch and fans it out to compatible sinks. When Scry
+ingest is configured, the gateway waits for its batch acknowledgement and
+returns HTTP 503 or gRPC UNAVAILABLE when it cannot confirm delivery. Senders
+retry through their own queues. Loki, OpenSearch, and Mimir use bounded
+best-effort queues, with Loki and OpenSearch accepting logs and Mimir accepting
+metrics.
 
 - **OTLP traces, logs, and metrics.** OTLP/HTTP accepts protobuf or JSON,
   optionally gzip-compressed, at `/v1/{traces,logs,metrics}`. For example:

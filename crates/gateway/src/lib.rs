@@ -15,8 +15,8 @@
 //! - [`promwrite`]: Prometheus remote-write (`POST /api/v1/write`, `/api/v1/push`).
 //!
 //! Each inbound path decodes its request into a typed `*Batch` and hands it to
-//! [`AppState`] (in [`sink`]), which offers it best-effort to every
-//! [`sink::SinkHandle`] whose signal mask accepts it. Sinks:
+//! [`AppState`] (in [`sink`]), which sends it to every compatible sink.
+//! The Scry sink confirms delivery. Other sinks receive best-effort copies.
 //!
 //! - [`sink_scry`]: the scry ingest server (native wire) — accepts all signals.
 //! - [`loki`]: Grafana Loki push — logs only.

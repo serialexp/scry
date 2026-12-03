@@ -17,7 +17,7 @@ use scry_proto::{
         PROTOCOL_VERSION_V0, PROTOCOL_VERSION_V2,
     },
     framing::{read_frame, write_frame},
-    generated::FrameMsg,
+    generated::{BatchAck, FrameMsg},
     Frame, LabelPair,
 };
 use tokio::{
@@ -47,7 +47,7 @@ struct ConnectParams {
 /// The per-connection pieces replaced wholesale on every (re)connect.
 struct Established {
     wr: BufWriter<OwnedWriteHalf>,
-    ack_rx: mpsc::Receiver<()>,
+    ack_rx: mpsc::Receiver<BatchAck>,
     max_inflight: usize,
     session_id: u64,
     capabilities: u32,
@@ -65,7 +65,7 @@ struct Established {
 pub struct Client {
     params: ConnectParams,
     wr: BufWriter<OwnedWriteHalf>,
-    ack_rx: mpsc::Receiver<()>,
+    ack_rx: mpsc::Receiver<BatchAck>,
     max_inflight: usize,
     inflight: usize,
     session_id: u64,
@@ -256,7 +256,7 @@ impl Client {
         let session_id = hello_ack.session_id;
         let max_inflight = hello_ack.max_inflight_batches.max(1) as usize;
 
-        let (ack_tx, ack_rx) = mpsc::channel::<()>(1024);
+        let (ack_tx, ack_rx) = mpsc::channel::<BatchAck>(1024);
         let reader = tokio::spawn(reader_loop(rd, ack_tx));
 
         Ok(Established {
@@ -340,6 +340,32 @@ impl Client {
         self.send_batch(frame).await
     }
 
+    /// Send one batch and wait for its server acknowledgement. Use a dedicated
+    /// session for confirmed delivery so it has no outstanding pipelined sends.
+    /// After a transport error or cancellation, reconnect before sending again.
+    pub async fn send_batch_confirmed(&mut self, frame: &mut Frame) -> Result<BatchAck> {
+        anyhow::ensure!(
+            self.inflight == 0,
+            "batch confirmation requires an idle session"
+        );
+        let FrameMsg::Batch(batch) = &frame.msg else {
+            bail!("expected a batch frame");
+        };
+        let batch_id = batch.batch_id;
+        self.send_batch_stamped(frame).await?;
+        let ack = self
+            .ack_rx
+            .recv()
+            .await
+            .context("connection closed before batch acknowledgement")?;
+        self.inflight -= 1;
+        anyhow::ensure!(
+            ack.session_id == self.session_id && ack.batch_id == batch_id,
+            "unexpected batch acknowledgement"
+        );
+        Ok(ack)
+    }
+
     /// Send one already-built Batch frame, blocking on the inflight budget
     /// when the server hasn't acked enough prior batches yet.
     pub async fn send_batch(&mut self, frame: &Frame) -> Result<()> {
@@ -358,7 +384,7 @@ impl Client {
         // the caller can reconnect.
         loop {
             match self.ack_rx.try_recv() {
-                Ok(()) => self.inflight = self.inflight.saturating_sub(1),
+                Ok(_) => self.inflight = self.inflight.saturating_sub(1),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     bail!("ingest server closed connection (reader gone)");
@@ -377,17 +403,24 @@ impl Client {
     pub async fn shutdown(mut self, reason: &str) -> Result<()> {
         write_frame(&mut self.wr, &build::goodbye(GOODBYE_NORMAL, reason)).await?;
         self.wr.flush().await?;
-        drop(self.wr);
-        let _ = self.reader.await;
+        self.wr.shutdown().await?;
+        while self.ack_rx.recv().await.is_some() {}
+        let _ = (&mut self.reader).await;
         info!(unacked = self.inflight, "ingest session closed");
         Ok(())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.reader.abort();
     }
 }
 
 /// Drain server-initiated frames. Each `BatchAck` releases one inflight
 /// credit; everything else is logged and ignored (the client does not answer
 /// Ping/FlowControl yet).
-async fn reader_loop(mut rd: BufReader<OwnedReadHalf>, ack_tx: mpsc::Sender<()>) {
+async fn reader_loop(mut rd: BufReader<OwnedReadHalf>, ack_tx: mpsc::Sender<BatchAck>) {
     loop {
         match read_frame::<Frame, _>(&mut rd).await {
             Ok(f) => match f.msg {
@@ -401,7 +434,7 @@ async fn reader_loop(mut rd: BufReader<OwnedReadHalf>, ack_tx: mpsc::Sender<()>)
                             "non-accepted batch ack"
                         );
                     }
-                    if ack_tx.send(()).await.is_err() {
+                    if ack_tx.send(a).await.is_err() {
                         break;
                     }
                 }
