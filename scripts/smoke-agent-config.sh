@@ -66,12 +66,11 @@ empty_dev_objstore_bucket "agent-config"
 
 # ── CRI log tree ────────────────────────────────────────────────────
 # Single pod: namespace=default, pod=mypod, container=app.
-# One log line at known timestamp with JSON body.
+# One log line within the query CLI's default lookback.
 POD_DIR="$SMOKE_DIR/pods/default_mypod_smokeuid/app"
 mkdir -p "$POD_DIR"
-cat > "$POD_DIR/0.log" <<'EOF'
-2026-06-08T12:00:00.000000000Z stdout F {"level":"warn","msg":"hello","request_id":"r1"}
-EOF
+printf '%s stdout F %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.000000000Z)" \
+    '{"level":"warn","msg":"hello","request_id":"r1"}' > "$POD_DIR/0.log"
 
 # ── Agent TOML config ───────────────────────────────────────────────
 cat > "$SMOKE_DIR/agent.toml" <<'TOML'
@@ -95,7 +94,7 @@ test_info{container_name="c1"} 1
 EOF
 
 python3 - "$STUB_PORT" "$SMOKE_DIR/metrics.txt" > "$SMOKE_DIR/stub.log" 2>&1 <<'PY' &
-import sys, http.server, socketserver
+import sys, http.server
 port = int(sys.argv[1]); body = open(sys.argv[2], 'rb').read()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -104,7 +103,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
-with socketserver.TCPServer(('127.0.0.1', port), H) as s:
+with http.server.HTTPServer(('127.0.0.1', port), H) as s:
     s.serve_forever()
 PY
 STUB_PID=$!
@@ -121,15 +120,17 @@ INGEST_PID=$!
 
 trap 'kill -9 "$STUB_PID" "$INGEST_PID" "${AGENT_PID:-}" 2>/dev/null || true' EXIT
 
-# Wait for both listeners to bind.
-for _ in $(seq 1 50); do
-    (echo > "/dev/tcp/${LISTEN%:*}/${LISTEN#*:}") 2>/dev/null && break
-    sleep 0.1
-done
-for _ in $(seq 1 50); do
-    (echo > "/dev/tcp/127.0.0.1/$STUB_PORT") 2>/dev/null && break
-    sleep 0.1
-done
+# Wait for both listeners to bind before the agent's one scrape.
+wait_port() {
+    local host="$1" port="$2"
+    for _ in $(seq 1 50); do
+        (true > "/dev/tcp/$host/$port") 2>/dev/null && return 0
+        sleep 0.1
+    done
+    return 1
+}
+wait_port "${LISTEN%:*}" "${LISTEN#*:}" || { tail -30 "$SMOKE_DIR/ingestd.log" >&2; exit 1; }
+wait_port 127.0.0.1 "$STUB_PORT" || { tail -30 "$SMOKE_DIR/stub.log" >&2; exit 1; }
 
 # ── scry agent: one scrape + one log file ───────────────────────────
 # --no-discovery: pure static-target path + CRI file scan, no Kubernetes.
