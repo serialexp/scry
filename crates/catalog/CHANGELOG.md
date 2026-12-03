@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.24.2 (2026-12-03)
+
+### Bug Fixes
+
+- bound ordered merges and select candidates in SQLite
+
 ## 0.24.1 (2026-09-26)
 
 ### Bug Fixes
