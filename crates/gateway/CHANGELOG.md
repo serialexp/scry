@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.24.2 (2026-12-03)
+
+### Bug Fixes
+
+- confirm ingest delivery before acknowledging exporters
+
+### Refactoring
+
+- encode OTLP errors at the HTTP response boundary
+
 ## 0.24.1 (2026-09-26)
 
 ### Bug Fixes
