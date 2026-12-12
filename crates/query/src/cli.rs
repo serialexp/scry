@@ -32,6 +32,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use arrow::record_batch::RecordBatch;
 use arrow::util::pretty::pretty_format_batches;
 use clap::Parser;
 use datafusion::execution::context::SessionContext;
@@ -358,7 +359,7 @@ pub async fn run(args: Args) -> Result<()> {
     // degenerate trailer. Per-block scan stats live in the daemon's
     // `scan_complete` log event.
     if let Some(addr) = args.remote.as_deref() {
-        return run_remote(addr, signal, q, args.sql.clone(), args.limit).await;
+        return run_remote(addr, signal, q, args.sql.clone(), args.limit, args.show).await;
     }
 
     let cfg = ObjStoreConfig::from_env()
@@ -502,11 +503,7 @@ pub async fn run(args: Args) -> Result<()> {
     //     format them. Row count is taken from the streamed batches.
     let total_rows = if args.show {
         let batches = collect(physical.clone(), task_ctx).await?;
-        let stdout = std::io::stdout();
-        let mut out = BufWriter::new(stdout.lock());
-        let table = pretty_format_batches(&batches)?;
-        writeln!(out, "{table}")?;
-        out.flush()?;
+        print_batches(&batches)?;
         batches.iter().map(|b| b.num_rows()).sum::<usize>()
     } else {
         let mut stream = execute_stream(physical.clone(), task_ctx)?;
@@ -590,9 +587,19 @@ async fn run_metadata(
     Ok(())
 }
 
+/// Pretty-print result batches to stdout (`--show`, local and remote).
+fn print_batches(batches: &[RecordBatch]) -> Result<()> {
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let table = pretty_format_batches(batches)?;
+    writeln!(out, "{table}")?;
+    out.flush()?;
+    Ok(())
+}
+
 /// Send the query to a remote query daemon over the binschema query
 /// protocol, drain the resulting Arrow IPC stream into `RecordBatch`es,
-/// and print a degenerate trailer. The per-block scan stats and pool
+/// print them when `show` is set, and print a degenerate trailer. The per-block scan stats and pool
 /// deltas live in the daemon's `scan_complete` log event — we don't
 /// have access to them here.
 ///
@@ -608,6 +615,7 @@ async fn run_remote(
     query: Query,
     sql: Option<String>,
     limit: Option<usize>,
+    show: bool,
 ) -> Result<()> {
     // `addr` is host:port. No URL scheme — this is a raw TCP wire
     // protocol, not HTTP/gRPC. Accept `http://` / `https://` prefixes
@@ -639,6 +647,9 @@ async fn run_remote(
         .await
         .context("remote query")?;
     let server_total_rows = response.total_rows;
+    if show {
+        print_batches(&response.batches)?;
+    }
 
     let signal_name = signal.name();
     eprintln!();
