@@ -317,11 +317,18 @@ async fn valid_fence_merges_reaps_inputs_and_emits_events() {
     .await
     .unwrap();
 
-    let bytes_out = match outcome {
-        PartitionOutcome::Merged { bytes_out } => bytes_out,
+    let (bytes_out, reaped, reap_failed) = match outcome {
+        PartitionOutcome::Merged {
+            bytes_out,
+            reaped,
+            reap_failed,
+        } => (bytes_out, reaped, reap_failed),
         PartitionOutcome::Aborted => panic!("expected a committed merge"),
     };
     assert!(bytes_out > 0);
+    // The immediate zero-grace cleanup is reported, not discarded: the pass
+    // report (and the fleet's reclaimed-block balance) is built from this.
+    assert_eq!((reaped, reap_failed), (metas.len(), 0));
 
     // One merged L1 block live; the three inputs reaped from the catalog.
     let live = catalog.list_blocks().unwrap();

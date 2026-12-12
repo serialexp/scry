@@ -296,8 +296,14 @@ pub fn is_resource_failure(error: &anyhow::Error) -> bool {
 /// is folded into the pass-level [`CompactReport`] by [`CompactReport::absorb`].
 #[derive(Debug, Clone)]
 pub enum PartitionOutcome {
-    /// The merge committed: this is the merged block's `byte_size`.
-    Merged { bytes_out: u64 },
+    /// The merge committed. `bytes_out` is the merged block's `byte_size`;
+    /// `reaped` / `reap_failed` count the immediate zero-grace cleanup of
+    /// pending inputs that ran after the commit (both zero with a grace).
+    Merged {
+        bytes_out: u64,
+        reaped: usize,
+        reap_failed: usize,
+    },
     /// The lease was lost before the merge committed (or before a destructive
     /// step). Inputs are intact; nothing was superseded or deleted.
     Aborted,
@@ -306,11 +312,17 @@ pub enum PartitionOutcome {
 impl CompactReport {
     pub fn absorb(&mut self, outcome: &PartitionOutcome, inputs: usize) {
         match outcome {
-            PartitionOutcome::Merged { bytes_out } => {
+            PartitionOutcome::Merged {
+                bytes_out,
+                reaped,
+                reap_failed,
+            } => {
                 self.merges += 1;
                 self.blocks_in += inputs;
                 self.blocks_out += 1;
                 self.bytes_out += bytes_out;
+                self.reaped += reaped;
+                self.reap_failed += reap_failed;
             }
             PartitionOutcome::Aborted => {
                 self.aborted += 1;
@@ -403,16 +415,18 @@ pub async fn compact_partition<C: CatalogHandle>(
     // Grace is an eligibility timestamp, never an inline sleep. If immediate
     // cleanup is allowed and the fence remains valid, try it now; otherwise the
     // durable pending rows are retried by a later maintenance pass.
+    let mut reap_report = CompactReport::default();
     if cfg.grace.is_zero() && fence.check().is_ok() {
         let pending = catalog
             .with(|c| c.list_pending_reaps(now_unix_nano()))
             .context("list newly pending compaction reaps")?;
-        let mut report = CompactReport::default();
-        reap_pending(store, catalog, &pending, sink, &mut report).await;
+        reap_pending(store, catalog, &pending, sink, &mut reap_report).await;
     }
 
     Ok(PartitionOutcome::Merged {
         bytes_out: merged.byte_size,
+        reaped: reap_report.reaped,
+        reap_failed: reap_report.reap_failed,
     })
 }
 

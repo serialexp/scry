@@ -680,6 +680,7 @@ async fn run_leased(
                 if r.merges > 0
                     || r.partition_failed > 0
                     || r.resource_failed > 0
+                    || r.reap_failed > 0
                     || r.oversized > 0 =>
             {
                 let duration = started.elapsed();
@@ -691,6 +692,7 @@ async fn run_leased(
                     reaped = r.reaped,
                     reap_failed = r.reap_failed,
                     partition_failed = r.partition_failed,
+                    resource_failed = r.resource_failed,
                     lease_held = r.lease_held,
                     lease_unavailable = r.lease_unavailable,
                     oversized = r.oversized,
