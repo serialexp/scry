@@ -300,3 +300,27 @@ work is tracked below.
       (capped by unusually short configured windows) before both candidate
       selection and cache-key construction, so execution and identity remain
       identical while repeated dashboard requests can hit.
+
+## Compaction backlog follow-ups (found 2026-12-12, gothab investigation)
+
+- Compaction admission rejects ~99% of planned merges on gothab (compactd:
+  1,003,655 `RequestTooLarge` vs 16,248 merges in 8.6 days); the planner keeps
+  re-proposing the same `fanout` smallest inputs, so these partitions never
+  progress. The planner has no notion of the admission estimate.
+- `merge_blocks_inner`'s `main_read_bytes` charges every input its largest row
+  group's full *uncompressed* size plus its compressed size; this is the dominant
+  term (~38 MB per L0 metrics input). Verify against measured RSS before relying on it.
+- `insert_block` is `INSERT OR IGNORE`, and `reconcile_partition`/the walk skip
+  known UUIDs, so pre-v0.24 rows never get `meta_json_size_bytes` backfilled; the
+  4 MiB/input fallback (≈160 MB of an 8-input estimate) is permanent, despite the
+  doc comment saying "until the catalog is reconciled".
+- `compactd`'s "compaction pass completed" log omits `resource_failed`, so a pass
+  that rejected hundreds of merges logs `partition_failed=0` and looks healthy.
+- `compact_partition`'s immediate zero-grace reap counts into a throwaway
+  `CompactReport`, so `reaped` / `blocks.reclaimed` undercount (compactd: 50 reaped
+  vs 129,984 inputs superseded).
+- A resource-rejected plan still pays lease acquisition plus a partition LIST
+  (`reconcile_partition`) before admission runs; a permanent `RequestTooLarge`
+  could be detected before that.
+- `scry get --remote ... --show` prints no rows (only the remote trailer); `--show`
+  is honoured only on the local path in `crates/query/src/cli.rs`.
