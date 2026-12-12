@@ -1226,6 +1226,69 @@ async fn converged_partition_reconcile_fetches_no_sidecars() {
     );
 }
 
+/// Rows inserted before v0.24 carry no `meta_json_size_bytes`, and nothing
+/// else ever fills it in: `insert_block` ignores a known UUID and the walk
+/// skips its GET. Compaction admission then charges every such input a 4 MiB
+/// fallback, which on gothab pushed most 8-input merges over budget forever.
+/// The full walk backfills the size from its LIST response, so it costs no
+/// GETs, and it never overwrites a size that was measured from the bytes.
+#[tokio::test]
+async fn full_walk_backfills_missing_meta_json_sizes_without_gets() {
+    let probe = Arc::new(ProbeStore::new());
+    let store: Arc<dyn ObjectStore> = probe.clone();
+    let writer = Uuid::now_v7();
+    let old = build_logs_block(&store, writer, 0xE001, NOW, 10).await;
+    let sized = build_logs_block(&store, writer, 0xE002, NOW + 50, 10).await;
+
+    let (catalog, _tmp) = open_catalog();
+    let mut pre_v024 = old.clone();
+    pre_v024.meta_json_size_bytes = None;
+    catalog.insert_block(&pre_v024).unwrap();
+    // A deliberately wrong recorded size proves the backfill only fills NULLs.
+    let mut recorded = sized.clone();
+    recorded.meta_json_size_bytes = Some(7);
+    catalog.insert_block(&recorded).unwrap();
+
+    probe.reset();
+    let walk = full_walk(store.as_ref(), &catalog, BUCKET).await.unwrap();
+    assert_eq!(walk.meta_sizes_backfilled, 1);
+    assert_eq!(walk.skipped, 2, "both blocks were already known");
+    assert_eq!(
+        probe.meta_gets(),
+        0,
+        "the backfill reads sizes off the LIST"
+    );
+
+    let path = scry_block::block_path(
+        &old.signal,
+        old.ts_min_unix_nano,
+        old.writer_id,
+        old.uuid,
+        "meta.json",
+    );
+    let listed_size = store
+        .head(&object_store::path::Path::from(path))
+        .await
+        .unwrap()
+        .size;
+    let size_of = |uuid| {
+        catalog
+            .get_block(uuid)
+            .unwrap()
+            .expect("block row")
+            .meta
+            .meta_json_size_bytes
+    };
+    assert_eq!(size_of(old.uuid), Some(listed_size));
+    assert_eq!(size_of(sized.uuid), Some(7), "a recorded size is kept");
+
+    let again = full_walk(store.as_ref(), &catalog, BUCKET).await.unwrap();
+    assert_eq!(
+        again.meta_sizes_backfilled, 0,
+        "a converged walk fills nothing"
+    );
+}
+
 // ── Incremental poll: out-of-order commits and the look-back window ─────────
 //
 // Blocks do not commit in UUID order. Concurrent uploads finish out of order,

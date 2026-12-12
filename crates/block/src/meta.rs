@@ -208,9 +208,9 @@ pub struct BlockMeta {
     /// On-disk size of the `meta.json` sidecar object itself. Recorded by the
     /// catalog after serialization (block upload) or GET (bucket reconciliation)
     /// so the compaction admission estimate can account for the cost of fetching
-    /// all input metas during a merge. `None` for pre-v0.24 sidecars whose
-    /// catalogs haven't been reconciled yet; the compactor uses a conservative
-    /// fallback for those. Not serialized into the sidecar JSON — the sidecar
+    /// all input metas during a merge. `None` for pre-v0.24 rows until the
+    /// cluster full walk backfills them from its LIST response; the compactor
+    /// uses a conservative fallback meanwhile. Not serialized into the sidecar JSON — the sidecar
     /// can't know its own size — so it's always `None` when deserialized from
     /// disk; the catalog column is the authoritative source.
     #[serde(default)]

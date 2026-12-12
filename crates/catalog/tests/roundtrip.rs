@@ -1409,3 +1409,56 @@ fn list_source_blocks_filters_paginates_and_excludes_non_live() {
     assert_eq!(metrics.len(), 1);
     assert_eq!(metrics[0].meta.uuid, m.uuid);
 }
+
+/// Scale measurement for the full walk's `meta_json_size_bytes` backfill, at
+/// roughly gothab's catalog size (188k rows, nearly all pre-v0.24). Run
+/// deliberately in release:
+/// `cargo test --release -p scry-catalog --test roundtrip -- --ignored --nocapture backfill_scale`.
+/// `BACKFILL_ROWS` overrides the row count. Prints timings; asserts counts.
+#[test]
+#[ignore = "scale measurement; run deliberately in release"]
+fn backfill_scale() {
+    let rows: usize = std::env::var("BACKFILL_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200_000);
+    let tmp = TempDir::new().unwrap();
+    let catalog = Catalog::open(&tmp.path().join("catalog.sqlite"), "test").unwrap();
+    let writer = Uuid::now_v7();
+    let started = std::time::Instant::now();
+    let uuids: Vec<Uuid> = (0..rows)
+        .map(|i| {
+            let m = meta(Uuid::now_v7(), writer, 1_000 + i as u64, 10);
+            catalog.insert_block(&m).unwrap();
+            m.uuid
+        })
+        .collect();
+    eprintln!("insert {rows} rows: {:?}", started.elapsed());
+
+    let started = std::time::Instant::now();
+    let missing = catalog.uuids_missing_meta_json_size().unwrap();
+    eprintln!("uuids_missing_meta_json_size: {:?}", started.elapsed());
+    assert_eq!(missing.len(), rows);
+
+    let sizes: Vec<(Uuid, u64)> = uuids.iter().map(|u| (*u, 300_000)).collect();
+    let started = std::time::Instant::now();
+    let mut filled = 0;
+    let mut slowest = std::time::Duration::ZERO;
+    for chunk in sizes.chunks(4096) {
+        let t = std::time::Instant::now();
+        filled += catalog.backfill_meta_json_sizes(chunk).unwrap();
+        slowest = slowest.max(t.elapsed());
+    }
+    eprintln!(
+        "backfill {filled} rows: {:?} total, slowest 4096-row chunk (one catalog lock hold) {slowest:?}",
+        started.elapsed()
+    );
+    assert_eq!(filled, rows);
+
+    let started = std::time::Instant::now();
+    assert!(catalog.uuids_missing_meta_json_size().unwrap().is_empty());
+    eprintln!(
+        "converged uuids_missing_meta_json_size: {:?}",
+        started.elapsed()
+    );
+}

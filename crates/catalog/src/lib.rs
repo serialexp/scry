@@ -839,6 +839,54 @@ impl Catalog {
         Ok(out)
     }
 
+    /// UUIDs of every row whose `meta_json_size_bytes` is unknown.
+    ///
+    /// Rows inserted before v0.24 have no recorded sidecar size, and
+    /// `insert_block` is `INSERT OR IGNORE`, so re-observing such a block never
+    /// fills it in. Compaction admission then charges each of them a
+    /// conservative fallback, which on a large catalog refused nearly every
+    /// merge. The full walk uses this set to backfill sizes from its LIST
+    /// response (see [`backfill_meta_json_sizes`](Self::backfill_meta_json_sizes)).
+    /// Converged catalogs return an empty set.
+    pub fn uuids_missing_meta_json_size(&self) -> Result<HashSet<Uuid>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT uuid FROM blocks WHERE meta_json_size_bytes IS NULL")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for r in rows {
+            if let Ok(uuid) = Uuid::parse_str(&r?) {
+                out.insert(uuid);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Record the `meta.json` sizes of known blocks whose size is still
+    /// unknown, in one transaction. A row that already has a size is left
+    /// alone: the value was measured from the exact bytes when the block was
+    /// uploaded or fetched. Returns how many rows were filled in.
+    pub fn backfill_meta_json_sizes(&self, sizes: &[(Uuid, u64)]) -> Result<usize> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("begin meta.json size backfill")?;
+        let mut filled = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE blocks SET meta_json_size_bytes = ?2 \
+                 WHERE uuid = ?1 AND meta_json_size_bytes IS NULL",
+            )?;
+            let mut buf = Uuid::encode_buffer();
+            for (uuid, size) in sizes {
+                let text: &str = uuid.hyphenated().encode_lower(&mut buf);
+                filled += stmt.execute(params![text, *size as i64])?;
+            }
+        }
+        tx.commit().context("commit meta.json size backfill")?;
+        Ok(filled)
+    }
+
     /// Count of logical live blocks (queryable, neither retained nor superseded).
     pub fn block_count(&self) -> Result<usize> {
         let n: i64 = self.conn.query_row(

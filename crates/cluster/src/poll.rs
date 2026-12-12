@@ -25,6 +25,9 @@
 //! IGNORE`) and advances cursors to the max UUID seen per prefix. Cursors only
 //! advance (monotonic), so re-listing already-known blocks is a no-op.
 //!
+//! The full walk also backfills `meta_json_size_bytes` for known rows that
+//! lack it, from the sizes in the same LIST response.
+//!
 //! **The walk costs a LIST, not a GET per block** (D-066). The block UUID is
 //! in the object key, so a listed sidecar whose UUID the catalog already has
 //! is skipped without being fetched. Before this, a converged deployment paid
@@ -63,7 +66,15 @@ pub struct PollReport {
     /// logged, and skipped. These do **not** advance a cursor, so the next pass
     /// retries them.
     pub fetch_failed: usize,
+    /// Known blocks whose missing `meta_json_size_bytes` the full walk filled
+    /// in from its LIST response (sizes come with the listing, so no GET).
+    pub meta_sizes_backfilled: usize,
 }
+
+/// Rows updated per catalog lock while backfilling sidecar sizes, so one
+/// walk over a large pre-v0.24 catalog never holds the shared catalog mutex
+/// for the whole backfill.
+const META_SIZE_BACKFILL_CHUNK: usize = 4096;
 
 /// Build the object-store prefix for a `(signal, date, writer_id)` partition:
 /// `<signal>/<yyyy>/<mm>/<dd>/<writer_id>/`. Matches `scry_block::block_path`'s
@@ -122,7 +133,11 @@ where
             Some(offset) => {
                 collect_meta_locations_with_offset(store, &prefix_path, &offset).await?
             }
-            None => collect_meta_locations(store, Some(&prefix_path)).await?,
+            None => collect_meta_locations(store, Some(&prefix_path))
+                .await?
+                .into_iter()
+                .map(|(location, _size)| location)
+                .collect(),
         };
 
         // Re-listing the window returns mostly blocks the catalog already
@@ -192,8 +207,36 @@ where
 {
     let mut report = PollReport::default();
     tracing::info!("catalog full-walk starting bucket listing");
-    let locations = collect_meta_locations(store, None).await?;
-    let total = locations.len();
+    let listing = collect_meta_locations(store, None).await?;
+    let total = listing.len();
+
+    // Backfill sidecar sizes the catalog never recorded (rows inserted before
+    // v0.24). Compaction admission charges each such input a conservative
+    // fallback, and nothing else ever fills the column in: `insert_block`
+    // ignores a known UUID and the walk skips its GET. The LIST response
+    // already carries the size, so this costs no object-store requests.
+    let missing = catalog
+        .with(|c| c.uuids_missing_meta_json_size())
+        .context("load blocks missing a meta.json size")?;
+    let mut backfill: Vec<(Uuid, u64)> = Vec::new();
+    let mut locations: Vec<ObjPath> = Vec::with_capacity(listing.len());
+    for (location, size) in listing {
+        if !missing.is_empty() {
+            if let Some(key) = parse_block_key(&location) {
+                if missing.contains(&key.uuid) {
+                    backfill.push((key.uuid, size));
+                }
+            }
+        }
+        locations.push(location);
+    }
+    drop(missing);
+    for chunk in backfill.chunks(META_SIZE_BACKFILL_CHUNK) {
+        report.meta_sizes_backfilled += catalog
+            .with(|c| c.backfill_meta_json_sizes(chunk))
+            .context("backfill meta.json sizes")?;
+    }
+    drop(backfill);
 
     // One catalog-sized read, then the listing is filtered against it: a walk
     // over a converged bucket should cost a LIST and essentially no GETs. This
@@ -214,6 +257,7 @@ where
         inserted = report.inserted,
         failed = report.failed,
         fetch_failed = report.fetch_failed,
+        meta_sizes_backfilled = report.meta_sizes_backfilled,
         "catalog full-walk complete"
     );
     let eligible = (SystemTime::now()
@@ -295,8 +339,12 @@ where
     Ok(report)
 }
 
-/// List a prefix and return the locations of every `*.meta.json` object.
-async fn collect_meta_locations<S>(store: &S, prefix: Option<&ObjPath>) -> Result<Vec<ObjPath>>
+/// List a prefix and return the location and object size of every
+/// `*.meta.json` object.
+async fn collect_meta_locations<S>(
+    store: &S,
+    prefix: Option<&ObjPath>,
+) -> Result<Vec<(ObjPath, u64)>>
 where
     S: ObjectStore + ?Sized,
 {
@@ -311,13 +359,14 @@ where
             continue;
         }
         if loc.ends_with(".meta.json") {
-            out.push(meta.location);
+            out.push((meta.location, meta.size));
         }
     }
     Ok(out)
 }
 
-/// Like [`collect_meta_locations`] but only objects strictly after `offset`.
+/// Like [`collect_meta_locations`] but only objects strictly after `offset`,
+/// and without sizes (the incremental poll has no use for them).
 async fn collect_meta_locations_with_offset<S>(
     store: &S,
     prefix: &ObjPath,

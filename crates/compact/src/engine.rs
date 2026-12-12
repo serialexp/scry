@@ -58,7 +58,8 @@ const SIDECAR_DECODE_MULTIPLIER: u64 = 3;
 
 /// Conservative fallback per-input estimate for meta.json fetch + parse memory,
 /// used for pre-v0.24 catalog entries that don't yet have `meta_json_size_bytes`
-/// recorded. Production metrics blocks carry `all_fingerprints` and `series_types`
+/// recorded. The cluster full walk backfills those sizes from its LIST
+/// response, so this only applies until a catalog's first walk completes. Production metrics blocks carry `all_fingerprints` and `series_types`
 /// arrays that make them 295 KiB to 2.9 MiB (measured Sep 2026). 4 MiB per input
 /// leaves headroom for growth until the catalog is reconciled and real sizes are
 /// available.
@@ -67,8 +68,8 @@ pub(crate) const META_JSON_FALLBACK_PER_INPUT: u64 = 4 * 1024 * 1024;
 /// Sum the expected meta.json sizes for a set of compaction inputs.
 ///
 /// Uses the catalog-tracked `meta_json_size_bytes` when available; falls back to
-/// [`META_JSON_FALLBACK_PER_INPUT`] for pre-upgrade entries that haven't been
-/// reconciled yet.
+/// [`META_JSON_FALLBACK_PER_INPUT`] for pre-upgrade entries that no full walk
+/// has backfilled yet.
 pub(crate) fn meta_json_estimate(inputs: &[scry_catalog::CatalogEntry]) -> u64 {
     inputs.iter().fold(0u64, |acc, entry| {
         acc.saturating_add(
