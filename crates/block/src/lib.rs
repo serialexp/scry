@@ -38,6 +38,19 @@ pub use meta::{
     compacted_ancestor_closure, BlockMeta, MAX_COMPACTED_ANCESTORS, MAX_COMPACTED_ANCESTRY_BYTES,
 };
 pub use metrics::MetricsBlockBuilder;
+
+/// Uncompressed byte limit for one parquet data page (and dictionary page)
+/// in every block file. Pinned rather than inherited from parquet's default
+/// so compaction's reader-memory estimate can rely on it: a streaming reader
+/// holds roughly one decoded page per column, not the whole row group.
+/// The writer checks the limit after each mini-batch of
+/// [`PARQUET_WRITE_BATCH_VALUES`] values, so a page can overshoot it by up
+/// to one mini-batch.
+pub const PARQUET_DATA_PAGE_BYTES: usize = 1024 * 1024;
+
+/// Values the parquet column writer encodes between page-size checks; see
+/// [`PARQUET_DATA_PAGE_BYTES`]. Pinned for the same reason.
+pub const PARQUET_WRITE_BATCH_VALUES: usize = 1024;
 pub use profiles::ProfilesBlockBuilder;
 pub use traces::TracesBlockBuilder;
 
@@ -268,6 +281,8 @@ impl BlockBuilderConfig {
             )?))
             .set_max_row_group_row_count(Some(self.row_group_size))
             .set_dictionary_enabled(false)
+            .set_data_page_size_limit(PARQUET_DATA_PAGE_BYTES)
+            .set_write_batch_size(PARQUET_WRITE_BATCH_VALUES)
             .build())
     }
 
@@ -285,6 +300,9 @@ impl BlockBuilderConfig {
                 self.compression_level,
             )?))
             .set_max_row_group_row_count(Some(self.row_group_size))
+            .set_data_page_size_limit(PARQUET_DATA_PAGE_BYTES)
+            .set_dictionary_page_size_limit(PARQUET_DATA_PAGE_BYTES)
+            .set_write_batch_size(PARQUET_WRITE_BATCH_VALUES)
             .build())
     }
 }
@@ -480,6 +498,26 @@ mod tests {
             props.dictionary_enabled(&col),
             "postings dictionary must stay on"
         );
+    }
+
+    /// Compaction's reader-memory estimate assumes these page and mini-batch
+    /// limits for every block file it reads, so both writers must pin them.
+    #[test]
+    fn writer_props_pin_page_limits() {
+        let cfg = BlockBuilderConfig::default();
+        let col = ColumnPath::from("any");
+        for props in [
+            cfg.main_writer_props().unwrap(),
+            cfg.postings_writer_props().unwrap(),
+        ] {
+            assert_eq!(props.data_page_size_limit(), PARQUET_DATA_PAGE_BYTES);
+            assert_eq!(
+                props.column_data_page_size_limit(&col),
+                PARQUET_DATA_PAGE_BYTES
+            );
+            assert_eq!(props.dictionary_page_size_limit(), PARQUET_DATA_PAGE_BYTES);
+            assert_eq!(props.write_batch_size(), PARQUET_WRITE_BATCH_VALUES);
+        }
     }
 
     /// An `ObjectStore` whose `put` fails the first `fail_first` attempts

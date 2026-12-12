@@ -31,9 +31,13 @@ uuid               = { workspace = true }
 
 [dev-dependencies]
 async-trait        = { workspace = true }
+scry-alloc         = { workspace = true }
 scry-query         = { workspace = true }
 scry-proto         = { workspace = true }
 tempfile           = "3"
+# merge_memory.rs reads jemalloc's allocation counters to measure merge peaks.
+# Dev-only, so resolver 2 keeps `stats` out of production builds.
+tikv-jemalloc-ctl  = { version = "0.7", features = ["use_std", "stats"] }
 
 [lints]
 workspace = true

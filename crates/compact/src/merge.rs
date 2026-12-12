@@ -432,23 +432,101 @@ pub async fn merge_blocks(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn merge_blocks_inner(
-    store: Arc<dyn ObjectStore>,
+/// Itemised non-DataFusion memory estimate for one merge, as charged against
+/// the weighted admission budget. The main stream and the postings union run
+/// one after the other, so only the larger of the two is charged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MergeEstimate {
+    /// Output multipart buffer, parquet writer target and one streamed batch.
+    pub fixed: u64,
+    /// Parquet footers read for every input main and postings file.
+    pub footers: u64,
+    /// Input `meta.json` fetches, charged twice (bytes plus parsed form).
+    pub input_metas: u64,
+    /// Distinct-fingerprint accumulator.
+    pub fingerprints: u64,
+    /// Body bloom builder.
+    pub bloom: u64,
+    /// Unioned `series_types` map.
+    pub series_types: u64,
+    /// Per-input main parquet readers during the ordered merge.
+    pub main_read: u64,
+    /// Per-input postings cursors during the postings union.
+    pub postings_merge: u64,
+}
+
+impl MergeEstimate {
+    /// Bytes requested from admission.
+    pub fn total(&self) -> u64 {
+        self.fixed
+            .saturating_add(self.footers)
+            .saturating_add(self.input_metas)
+            .saturating_add(self.fingerprints)
+            .saturating_add(self.bloom)
+            .saturating_add(self.series_types)
+            .saturating_add(self.main_read.max(self.postings_merge))
+    }
+}
+
+impl std::fmt::Display for MergeEstimate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MIB: f64 = 1024.0 * 1024.0;
+        let mib = |bytes: u64| bytes as f64 / MIB;
+        write!(
+            f,
+            "estimate {:.1} MiB = fixed {:.1} + footers {:.1} + input metas {:.1} + \
+             fingerprints {:.1} + bloom {:.1} + series types {:.1} + \
+             max(main read {:.1}, postings merge {:.1})",
+            mib(self.total()),
+            mib(self.fixed),
+            mib(self.footers),
+            mib(self.input_metas),
+            mib(self.fingerprints),
+            mib(self.bloom),
+            mib(self.series_types),
+            mib(self.main_read),
+            mib(self.postings_merge),
+        )
+    }
+}
+
+/// Estimate a merge's non-DataFusion memory without running it: opens the
+/// same input footers the merge would and returns the itemised estimate that
+/// admission would charge. For diagnostics and measurement harnesses.
+pub async fn estimate_merge(
+    store: &Arc<dyn ObjectStore>,
     signal: &str,
     inputs: &[CatalogEntry],
-    out_level: u32,
-    writer_id: Uuid,
-    block_uuid: Uuid,
-    block_cfg: &BlockBuilderConfig,
-    fence: &dyn Fence,
     resources: &Arc<crate::resource::CompactResources>,
-    cleanup: &OutputCleanupGuard,
-) -> Result<Option<BlockMeta>> {
+) -> Result<MergeEstimate> {
+    anyhow::ensure!(!inputs.is_empty(), "estimate_merge called with no inputs");
     let spec = spec_for(signal)?;
+    Ok(prepare_inputs(store, signal, &spec, inputs, resources)
+        .await?
+        .estimate)
+}
+
+/// Opened inputs and the budgets derived from them, ready to merge.
+struct PreparedInputs {
+    partitions: Vec<Arc<dyn PartitionStream>>,
+    postings: Vec<(ParquetPartition, u64)>,
+    postings_row_bytes: u64,
+    budgets: SidecarBudgets,
+    estimate: MergeEstimate,
+}
+
+/// Open every input's main (and postings) parquet footer, validate schemas,
+/// size each reader's batch allowance, and itemise the admission estimate.
+async fn prepare_inputs(
+    store: &Arc<dyn ObjectStore>,
+    signal: &str,
+    spec: &SignalSpec,
+    inputs: &[CatalogEntry],
+    resources: &Arc<crate::resource::CompactResources>,
+) -> Result<PreparedInputs> {
     let meta_estimate = super::engine::meta_json_estimate(inputs);
     let sidecar_bytes = super::engine::estimate_sidecar_bytes(inputs, resources)?;
-    let budgets = SidecarBudgets::new(sidecar_bytes, meta_estimate, &spec);
+    let budgets = SidecarBudgets::new(sidecar_bytes, meta_estimate, spec);
     let expected_schema = expected_main_schema(signal, inputs[0].meta.schema_version)?;
     let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::with_capacity(inputs.len());
     let mut main_read_bytes = 0u64;
@@ -457,7 +535,7 @@ async fn merge_blocks_inner(
     let mut postings_cursor_bytes = 0u64;
     let mut postings_row_bytes = 0u64;
     for input in inputs {
-        let mut main = open_parquet(&store, input, "parquet", &mut metadata_bytes).await?;
+        let mut main = open_parquet(store, input, "parquet", &mut metadata_bytes).await?;
         if let Some(expected) = &expected_schema {
             anyhow::ensure!(
                 main.schema() == expected,
@@ -467,19 +545,20 @@ async fn merge_blocks_inner(
             );
         }
         let (row_groups, largest_decoded) = row_group_sizes(&main.metadata);
-        // Main Parquet disables dictionaries. Every scanner can hold one group
-        // of column chunks plus two decoded batches waiting for the merge.
+        // Every scanner holds one group's compressed column chunks, one
+        // decoded page per column, and two decoded batches waiting for the
+        // merge.
         main.batch_bytes = largest_decoded
             .saturating_mul(2)
             .clamp(256 * 1024, MAX_PARTITION_BATCH_BYTES);
         main_read_bytes = main_read_bytes
             .saturating_add(row_groups)
             .saturating_add(main.batch_bytes * 2);
-        partitions.push(Arc::new(main));
+        partitions.push(Arc::new(main) as Arc<dyn PartitionStream>);
 
         if spec.fp_col.is_some() && input.meta.has_postings {
             let sidecar =
-                open_parquet(&store, input, "postings.parquet", &mut metadata_bytes).await?;
+                open_parquet(store, input, "postings.parquet", &mut metadata_bytes).await?;
             anyhow::ensure!(
                 sidecar.schema() == &postings_schema(),
                 "invalid postings schema for {}",
@@ -510,22 +589,50 @@ async fn merge_blocks_inner(
             postings.push((sidecar, row_bytes));
         }
     }
-    let estimated = resources
-        .config()
-        .merge_fixed_bytes()
-        .saturating_add(metadata_bytes)
-        .saturating_add(meta_estimate.saturating_mul(2))
-        .saturating_add(budgets.fingerprints)
-        .saturating_add(budgets.bloom)
-        .saturating_add(budgets.series_types)
-        .saturating_add(
-            main_read_bytes
-                .max(postings_cursor_bytes.saturating_add(postings_row_bytes.saturating_mul(3))),
-        );
+    let estimate = MergeEstimate {
+        fixed: resources.config().merge_fixed_bytes(),
+        footers: metadata_bytes,
+        input_metas: meta_estimate.saturating_mul(2),
+        fingerprints: budgets.fingerprints,
+        bloom: budgets.bloom,
+        series_types: budgets.series_types,
+        main_read: main_read_bytes,
+        postings_merge: postings_cursor_bytes.saturating_add(postings_row_bytes.saturating_mul(3)),
+    };
+    Ok(PreparedInputs {
+        partitions,
+        postings,
+        postings_row_bytes,
+        budgets,
+        estimate,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_blocks_inner(
+    store: Arc<dyn ObjectStore>,
+    signal: &str,
+    inputs: &[CatalogEntry],
+    out_level: u32,
+    writer_id: Uuid,
+    block_uuid: Uuid,
+    block_cfg: &BlockBuilderConfig,
+    fence: &dyn Fence,
+    resources: &Arc<crate::resource::CompactResources>,
+    cleanup: &OutputCleanupGuard,
+) -> Result<Option<BlockMeta>> {
+    let spec = spec_for(signal)?;
+    let PreparedInputs {
+        partitions,
+        postings,
+        postings_row_bytes,
+        budgets,
+        estimate,
+    } = prepare_inputs(&store, signal, &spec, inputs, resources).await?;
     let _permit = resources
-        .admit(estimated)
+        .admit(estimate.total())
         .await
-        .context("compaction resource admission")?;
+        .with_context(|| format!("compaction resource admission ({estimate})"))?;
 
     // Catalog entries intentionally omit sidecar-only fields. Fetch every
     // durable input meta exactly once for all signals, validate that it is the
@@ -1064,12 +1171,52 @@ async fn open_parquet(
     })
 }
 
+/// Multiplier on a column chunk's mean encoded value size when bounding how
+/// far one writer mini-batch can push a page past its byte limit. The mean
+/// understates a mini-batch of unusually long values; this covers skew.
+const PAGE_OVERSHOOT_SKEW: u64 = 8;
+
+/// Upper bound on one decoded page of `column`, plus its decoded dictionary
+/// page when it has one.
+///
+/// A streaming parquet reader decompresses one page per column at a time,
+/// so this, not the column chunk, is what decoding keeps resident. The
+/// writer (see [`scry_block::PARQUET_DATA_PAGE_BYTES`]) closes a page once
+/// it reaches the byte limit, checked after each mini-batch of
+/// [`scry_block::PARQUET_WRITE_BATCH_VALUES`] values, so a page is at most
+/// the limit plus one mini-batch. A page can never exceed its whole chunk.
+fn decoded_page_bound(column: &parquet::file::metadata::ColumnChunkMetaData) -> u64 {
+    let uncompressed = column.uncompressed_size().max(0) as u64;
+    let values = (column.num_values().max(1)) as u64;
+    let mean_value = uncompressed.div_ceil(values);
+    let page = (scry_block::PARQUET_DATA_PAGE_BYTES as u64).saturating_add(
+        mean_value
+            .saturating_mul(scry_block::PARQUET_WRITE_BATCH_VALUES as u64)
+            .saturating_mul(PAGE_OVERSHOOT_SKEW),
+    );
+    let pages = if column.dictionary_page_offset().is_some() {
+        2
+    } else {
+        1
+    };
+    uncompressed.min(page.saturating_mul(pages))
+}
+
+/// `(resident, decoded)` for the input file's largest row group: `resident`
+/// is the reader's peak while streaming one group (its fetched compressed
+/// column chunks plus one decoded page per column), and `decoded` is the
+/// group's full uncompressed size, which sizes batch allowances.
 fn row_group_sizes(metadata: &ArrowReaderMetadata) -> (u64, u64) {
     let mut resident = 0;
     let mut decoded = 0;
     for group in metadata.metadata().row_groups() {
         let uncompressed = group.total_byte_size().max(0) as u64;
         let compressed = group.compressed_size().max(0) as u64;
+        let pages = group
+            .columns()
+            .iter()
+            .map(decoded_page_bound)
+            .fold(0u64, u64::saturating_add);
         // Object-store range coalescing can retain gaps between column chunks.
         let start = group
             .columns()
@@ -1086,8 +1233,7 @@ fn row_group_sizes(metadata: &ArrowReaderMetadata) -> (u64, u64) {
             })
             .max()
             .unwrap_or(0);
-        resident =
-            resident.max(uncompressed.saturating_add(compressed.max(end.saturating_sub(start))));
+        resident = resident.max(pages.saturating_add(compressed.max(end.saturating_sub(start))));
         decoded = decoded.max(uncompressed);
     }
     (resident, decoded)
@@ -1137,4 +1283,133 @@ async fn fetch_meta(
     let mut fetched: BlockMeta = serde_json::from_slice(&bytes).context("parse input meta.json")?;
     fetched.meta_json_size_bytes = Some(bytes.len() as u64);
     Ok(fetched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{ArrayRef, StringArray, UInt64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::column::page::Page;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    const ROWS: usize = 600_000;
+
+    /// One large row group: sequential `u64`s and strings of pseudo-random
+    /// length (1..=200 bytes), so pages close on bytes, not row counts.
+    fn encode(props: WriterProperties) -> bytes::Bytes {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut text = String::new();
+        let strings: Vec<String> = (0..ROWS)
+            .map(|row| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let len = 1 + (state >> 33) as usize % 200;
+                text.clear();
+                // A few hundred distinct values keeps the dictionary useful.
+                for _ in 0..len {
+                    text.push(char::from(b'a' + (row % 26) as u8));
+                }
+                text.clone()
+            })
+            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::UInt64, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from_iter_values(0..ROWS as u64)) as ArrayRef,
+                Arc::new(StringArray::from(strings)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut out, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        bytes::Bytes::from(out)
+    }
+
+    /// Decoded bytes of the largest data page, plus the dictionary page, of
+    /// each column in the first row group, read from the actual page headers.
+    fn decoded_page_peaks(file: &bytes::Bytes) -> Vec<u64> {
+        let reader = SerializedFileReader::new(file.clone()).unwrap();
+        let group = reader.get_row_group(0).unwrap();
+        (0..group.num_columns())
+            .map(|column| {
+                let mut dictionary = 0u64;
+                let mut largest = 0u64;
+                for page in group.get_column_page_reader(column).unwrap() {
+                    let page = page.unwrap();
+                    let len = page.buffer().len() as u64;
+                    match page {
+                        Page::DictionaryPage { .. } => dictionary = len,
+                        _ => largest = largest.max(len),
+                    }
+                }
+                dictionary + largest
+            })
+            .collect()
+    }
+
+    /// Every column's bound must cover its real decoded page peak. With
+    /// `shrinks`, the bound must also stay far below the uncompressed data,
+    /// which holds whenever chunks are much larger than a page.
+    fn assert_bound_covers_pages(props: WriterProperties, shrinks: bool) {
+        let file = encode(props);
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new()).unwrap();
+        let group = &metadata.metadata().row_groups()[0];
+        assert_eq!(group.num_rows(), ROWS as i64, "expected one row group");
+        let peaks = decoded_page_peaks(&file);
+        for (column, peak) in group.columns().iter().zip(peaks) {
+            let bound = decoded_page_bound(column);
+            assert!(
+                bound >= peak,
+                "{}: bound {bound} below decoded page peak {peak}",
+                column.column_path()
+            );
+            assert!(
+                !shrinks || bound < column.uncompressed_size() as u64 / 2,
+                "{}: bound {bound} should stay far below the chunk's {} uncompressed bytes",
+                column.column_path(),
+                column.uncompressed_size()
+            );
+        }
+        let (resident, decoded) = row_group_sizes(&metadata);
+        assert_eq!(decoded, group.total_byte_size() as u64);
+        assert!(
+            !shrinks || resident < decoded / 4,
+            "reader residency {resident} must not scale with the {decoded}-byte uncompressed group"
+        );
+    }
+
+    /// The reader estimate covers every decoded page the block writer emits
+    /// yet stays far below the uncompressed row group, which the merge never
+    /// materialises (charging it refused every metrics merge on gothab).
+    #[test]
+    fn main_reader_bound_covers_pages_without_charging_the_row_group() {
+        assert_bound_covers_pages(
+            BlockBuilderConfig::default().main_writer_props().unwrap(),
+            true,
+        );
+    }
+
+    /// The bound also covers dictionary pages and dictionary fallback, as
+    /// written by the postings writer. Dictionary-encoded chunks are small
+    /// here, so the bound may rightly be the whole chunk.
+    #[test]
+    fn dictionary_reader_bound_covers_pages() {
+        assert_bound_covers_pages(
+            BlockBuilderConfig::default()
+                .postings_writer_props()
+                .unwrap(),
+            false,
+        );
+    }
 }
