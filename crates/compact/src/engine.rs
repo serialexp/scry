@@ -56,6 +56,11 @@ use crate::resource::CompactResources;
 const BODY_BLOOM_WORKING_SET_MULTIPLIER: u64 = 160;
 const SIDECAR_DECODE_MULTIPLIER: u64 = 3;
 
+/// Fewest inputs a planned merge may shrink to when the whole plan does not
+/// fit the memory envelope. Merging two blocks still reduces the block
+/// count; merging one would only rewrite it.
+pub const MIN_MERGE_INPUTS: usize = 2;
+
 /// Conservative fallback per-input estimate for meta.json fetch + parse memory,
 /// used for pre-v0.24 catalog entries that don't yet have `meta_json_size_bytes`
 /// recorded. The cluster full walk backfills those sizes from its LIST
@@ -125,6 +130,28 @@ pub(crate) fn estimate_sidecar_bytes(
             }
             .into()
         })
+}
+
+/// Drop plans whose exact input set was refused as too large for this
+/// envelope within [`crate::resource::REFUSED_PLAN_RETRY`], returning how
+/// many were dropped. Such a plan would be refused again, so skipping it up
+/// front saves its footer reads and, in the multi-instance pass, its lease
+/// and partition reconcile. The caller counts them as resource failures.
+pub fn skip_recently_refused(plans: &mut Vec<PlannedMerge>, resources: &CompactResources) -> usize {
+    let before = plans.len();
+    plans.retain(|plan| !resources.plan_recently_refused(&plan_input_uuids(plan)));
+    let skipped = before - plans.len();
+    if skipped > 0 {
+        tracing::debug!(
+            skipped,
+            "skipping compaction plans recently refused as too large for the memory envelope"
+        );
+    }
+    skipped
+}
+
+fn plan_input_uuids(plan: &PlannedMerge) -> Vec<Uuid> {
+    plan.inputs.iter().map(|input| input.meta.uuid).collect()
 }
 
 /// Surface partitions the planner declined. These are operator-actionable
@@ -203,9 +230,10 @@ pub async fn compact_once(
     let plan = catalog
         .with(|c| plan_catalog(c, cfg))
         .context("plan catalog compaction")?;
-    let plans = plan.merges;
+    let mut plans = plan.merges;
     let mut report = CompactReport {
         oversized: plan.oversized.len(),
+        resource_failed: skip_recently_refused(&mut plans, &resources),
         ..Default::default()
     };
     warn_oversized(&plan.oversized);
@@ -228,7 +256,6 @@ pub async fn compact_once(
         let block_cfg = *block_cfg;
         let resources = resources.clone();
         async move {
-            let inputs = plan.inputs.len();
             let label = format!("{} {}", plan.signal, plan.date);
             let outcome = compact_partition(
                 &plan,
@@ -244,7 +271,7 @@ pub async fn compact_once(
             )
             .await
             .with_context(|| format!("compacting {label} partition"))?;
-            Ok::<_, anyhow::Error>((outcome, inputs))
+            Ok::<_, anyhow::Error>(outcome)
         }
     }))
     .buffer_unordered(parallelism)
@@ -253,7 +280,7 @@ pub async fn compact_once(
 
     for result in results {
         match result {
-            Ok((outcome, inputs)) => report.absorb(&outcome, inputs),
+            Ok(outcome) => report.absorb(&outcome),
             Err(error) if is_resource_failure(&error) => {
                 report.resource_failed += 1;
                 tracing::warn!(
@@ -297,10 +324,13 @@ pub fn is_resource_failure(error: &anyhow::Error) -> bool {
 /// is folded into the pass-level [`CompactReport`] by [`CompactReport::absorb`].
 #[derive(Debug, Clone)]
 pub enum PartitionOutcome {
-    /// The merge committed. `bytes_out` is the merged block's `byte_size`;
-    /// `reaped` / `reap_failed` count the immediate zero-grace cleanup of
-    /// pending inputs that ran after the commit (both zero with a grace).
+    /// The merge committed. `inputs` is how many planned inputs it consumed
+    /// (fewer than planned when the largest were left out to fit the memory
+    /// envelope); `bytes_out` is the merged block's `byte_size`; `reaped` /
+    /// `reap_failed` count the immediate zero-grace cleanup of pending inputs
+    /// that ran after the commit (both zero with a grace).
     Merged {
+        inputs: usize,
         bytes_out: u64,
         reaped: usize,
         reap_failed: usize,
@@ -311,9 +341,10 @@ pub enum PartitionOutcome {
 }
 
 impl CompactReport {
-    pub fn absorb(&mut self, outcome: &PartitionOutcome, inputs: usize) {
+    pub fn absorb(&mut self, outcome: &PartitionOutcome) {
         match outcome {
             PartitionOutcome::Merged {
+                inputs,
                 bytes_out,
                 reaped,
                 reap_failed,
@@ -358,7 +389,6 @@ pub async fn compact_partition<C: CatalogHandle>(
     sink: &dyn BlockEventSink,
     resources: &Arc<CompactResources>,
 ) -> Result<PartitionOutcome> {
-    let input_uuids: Vec<Uuid> = plan.inputs.iter().map(|e| e.meta.uuid).collect();
     tracing::info!(
         signal = %plan.signal,
         date = %plan.date,
@@ -386,14 +416,39 @@ pub async fn compact_partition<C: CatalogHandle>(
         writer_id,
         block_cfg,
         fence,
+        MIN_MERGE_INPUTS,
         resources,
     )
     .await
+    .inspect_err(|error| {
+        let too_large = error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<crate::resource::ResourceError>(),
+                Some(crate::resource::ResourceError::RequestTooLarge { .. })
+            )
+        });
+        if too_large {
+            resources.record_refused_plan(&plan_input_uuids(plan));
+        }
+    })
     .with_context(|| format!("merging {} {} blocks", plan.inputs.len(), plan.signal))?
     {
         Some(m) => m,
         None => return Ok(PartitionOutcome::Aborted),
     };
+    let consumed = &plan.inputs[..merged.inputs_merged];
+    if consumed.len() < plan.inputs.len() {
+        tracing::info!(
+            signal = %plan.signal,
+            date = %plan.date,
+            input_level = plan.input_level,
+            planned = plan.inputs.len(),
+            merged = consumed.len(),
+            "merged the smallest inputs that fit the compaction memory envelope"
+        );
+    }
+    let input_uuids: Vec<Uuid> = consumed.iter().map(|e| e.meta.uuid).collect();
+    let merged = merged.meta;
 
     // meta.json is the logical commit point. Once it exists, catalog
     // publication is mandatory idempotent completion work even if lease renewal
@@ -425,6 +480,7 @@ pub async fn compact_partition<C: CatalogHandle>(
     }
 
     Ok(PartitionOutcome::Merged {
+        inputs: consumed.len(),
         bytes_out: merged.byte_size,
         reaped: reap_report.reaped,
         reap_failed: reap_report.reap_failed,

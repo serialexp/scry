@@ -4283,3 +4283,38 @@ custom CAs, disabled certificate or hostname verification, redirects, proxy use,
 private, loopback, link-local, multicast, metadata, or otherwise non-public resolved
 addresses. Operators cannot add hostname or CIDR exceptions. DNS is resolved and every
 A/AAAA result validated before a validated public address is pinned for the connection.
+
+## D-079: A merge that cannot fit the compaction envelope shrinks to the smallest inputs that fit
+
+**Date:** 2026-12-13
+**Status:** accepted; implemented in `scry-compact` (`merge_blocks` `min_inputs`,
+`MIN_MERGE_INPUTS`, `CompactResources::record_refused_plan`).
+
+D-070 makes a merge that cannot be admitted an ordinary deferred resource failure.
+On its own that let a partition stall permanently: the planner proposes the same
+`fanout` smallest blocks every pass, and if their estimate exceeds the
+non-DataFusion budget the identical plan is refused forever while ingest keeps
+adding blocks. On gothab this refused ~99% of metrics merges for over a week.
+
+A planned merge now opens its inputs' footers (they arrive smallest first),
+costs every prefix, and merges the longest prefix whose estimate fits the
+envelope, down to two inputs (`MIN_MERGE_INPUTS`; merging one block would only
+rewrite it). Only the merged inputs are superseded; the larger ones stay live for
+a later merge. The output still lands at `input_level + 1`, so a level can hold
+blocks merged from fewer than `fanout` inputs; level remains a merge-generation
+tier, not an exact size class, and the ancestry cap is only ever lower for such a
+block. Callers that need all-or-nothing pass `min_inputs = inputs.len()`.
+
+If even the minimum does not fit, admission still refuses it with the permanent
+`RequestTooLarge`. The process then remembers that exact input set for
+`REFUSED_PLAN_RETRY` (15 minutes, bounded in count), and passes skip it before
+reading footers or, in the lease-guarded pass, acquiring the lease and LISTing
+the partition. It is still counted as a resource failure in the pass report. The
+retry window lets an estimate that later shrinks (for example after a full walk
+backfills `meta.json` sizes) be costed again without a restart.
+
+The estimate a merge reserves models what the streaming reader holds: each input's
+fetched compressed column chunks plus one decoded page per column (block writers
+pin the page and mini-batch limits this relies on), not the whole uncompressed row
+group. The ignored `crates/compact/tests/merge_memory.rs` harness measures the
+estimate against jemalloc's allocation peak.

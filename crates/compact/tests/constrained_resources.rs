@@ -413,6 +413,27 @@ async fn oversized_uncompressed_postings_row_group_fails_preflight() {
     assert_eq!(catalog.lock().unwrap().list_blocks().unwrap().len(), 2);
     assert_eq!(resources.telemetry().weighted_running_bytes, 0);
     assert_eq!(resources.telemetry().admissions, 0);
+    let rejected = resources.telemetry().rejected;
+
+    // The refusal is permanent for this envelope, so the next pass skips the
+    // identical plan before reading its footers or requesting admission.
+    let again = compact_once(
+        store.clone(),
+        &catalog,
+        BUCKET,
+        &compact_cfg(),
+        &block_cfg(),
+        resources.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.merges, 0);
+    assert_eq!(again.resource_failed, 1, "still reported as deferred");
+    assert_eq!(
+        resources.telemetry().rejected,
+        rejected,
+        "admission not retried"
+    );
 }
 
 #[tokio::test]
@@ -584,5 +605,122 @@ async fn body_bloom_limit_is_controlled_resource_failure_without_committed_outpu
         "failed merge must not commit meta.json"
     );
     assert_eq!(catalog.lock().unwrap().list_blocks().unwrap().len(), 2);
+    assert_eq!(resources.telemetry().weighted_running_bytes, 0);
+}
+
+/// A planned merge whose full input set never fits the envelope must not be
+/// refused forever: it merges the smallest inputs that fit, supersedes only
+/// those, and leaves the larger inputs live for a later merge.
+#[tokio::test]
+async fn oversized_plan_merges_the_smallest_inputs_that_fit() {
+    const BLOCKS: u64 = 8;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let tmp = TempDir::new().unwrap();
+    let catalog = Catalog::open(&tmp.path().join("catalog.sqlite"), BUCKET).unwrap();
+    let writer = Uuid::now_v7();
+    for block in 0..BLOCKS {
+        // Strictly growing sizes make the planner's smallest-first order exact.
+        let mut builder = MetricsBlockBuilder::new(writer, block_cfg());
+        for series in 0..(block + 1) * 2_000 {
+            let fp = (block * 100_000 + series + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            builder.observe_series(
+                fp,
+                1,
+                vec![
+                    (b"__name__".to_vec(), b"requests_total".to_vec()),
+                    (b"pod".to_vec(), format!("pod-{series}").into_bytes()),
+                ],
+            );
+            builder.append_sample(fp, 1_000_000 + block * 100_000 + series, series as f64);
+        }
+        let meta = builder
+            .finish_and_upload(store.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        catalog.insert_block(&meta).unwrap();
+    }
+    let catalog = Arc::new(std::sync::Mutex::new(catalog));
+    let policy = CompactConfig {
+        fanout: BLOCKS as usize,
+        max_level: 1,
+        grace: Duration::ZERO,
+        signal_filter: Some("metrics".into()),
+        parallelism: 1,
+    };
+    let plan = scry_compact::plan_catalog(&catalog.lock().unwrap(), &policy)
+        .unwrap()
+        .merges
+        .pop()
+        .unwrap();
+    assert_eq!(plan.inputs.len(), BLOCKS as usize);
+
+    // Cost each prefix under an envelope that admits everything, then size the
+    // budget so the four smallest fit and a fifth does not.
+    let roomy = CompactResources::new(ResourceConfig::from_envelope(4096 * MIB)).unwrap();
+    let mut totals = Vec::new();
+    for prefix in 1..=plan.inputs.len() {
+        let estimate =
+            scry_compact::estimate_merge(&store, "metrics", &plan.inputs[..prefix], prefix, &roomy)
+                .await
+                .unwrap();
+        assert_eq!(estimate.inputs, prefix);
+        totals.push(estimate.total());
+    }
+    assert!(
+        totals.windows(2).all(|pair| pair[0] < pair[1]),
+        "{totals:?}"
+    );
+    let budget = totals[3].div_ceil(MIB) * MIB;
+    assert!(totals[4] > budget, "a fifth input must not fit: {totals:?}");
+
+    let mut config = ResourceConfig::from_envelope(4096 * MIB);
+    config.non_datafusion_memory_bytes = budget;
+    let resources = CompactResources::new(config).unwrap();
+    let fitted = scry_compact::estimate_merge(
+        &store,
+        "metrics",
+        &plan.inputs,
+        scry_compact::MIN_MERGE_INPUTS,
+        &resources,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fitted.inputs, 4, "{fitted}");
+
+    let report = compact_once(
+        store.clone(),
+        &catalog,
+        BUCKET,
+        &policy,
+        &block_cfg(),
+        resources.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.merges, 1, "{report:?}");
+    assert_eq!(report.blocks_in, 4, "{report:?}");
+    assert_eq!(report.resource_failed, 0, "{report:?}");
+    assert_eq!(report.reaped, 4, "{report:?}");
+
+    let live = catalog.lock().unwrap().list_blocks().unwrap();
+    let merged: Vec<_> = live.iter().filter(|entry| entry.level == 1).collect();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(
+        merged[0].meta.row_count,
+        (1..=4).map(|block| block * 2_000).sum::<u64>()
+    );
+    let mut left: Vec<_> = live
+        .iter()
+        .filter(|entry| entry.level == 0)
+        .map(|entry| entry.meta.uuid)
+        .collect();
+    let mut largest: Vec<_> = plan.inputs[4..]
+        .iter()
+        .map(|entry| entry.meta.uuid)
+        .collect();
+    left.sort();
+    largest.sort();
+    assert_eq!(left, largest, "the four largest inputs stay live");
     assert_eq!(resources.telemetry().weighted_running_bytes, 0);
 }

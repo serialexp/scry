@@ -20,6 +20,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const MIB: u64 = 1024 * 1024;
 pub(crate) const MAX_MERGE_METADATA_BYTES: u64 = 16 * MIB;
 
+/// How long a plan refused as too large for the envelope is skipped before it
+/// is costed again. Its estimate can still shrink without the input set
+/// changing (for example once a full walk backfills `meta.json` sizes).
+pub const REFUSED_PLAN_RETRY: Duration = Duration::from_secs(15 * 60);
+
+/// Refused plans remembered at once. Each is at most `fanout` UUIDs; on
+/// overflow expired entries are dropped first, then all of them.
+const MAX_REFUSED_PLANS: usize = 4096;
+
 /// Resolved limits used to construct a process-wide compaction envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceConfig {
@@ -304,6 +313,16 @@ pub struct CompactResources {
     admissions: AtomicU64,
     rejected: AtomicU64,
     wait_micros: AtomicU64,
+    /// Input sets (sorted) whose merge was refused with
+    /// [`ResourceError::RequestTooLarge`], and when.
+    refused_plans: Mutex<std::collections::HashMap<Vec<uuid::Uuid>, Instant>>,
+}
+
+/// The order-independent identity of a plan's input set.
+fn plan_key(inputs: &[uuid::Uuid]) -> Vec<uuid::Uuid> {
+    let mut key = inputs.to_vec();
+    key.sort_unstable();
+    key
 }
 
 impl CompactResources {
@@ -375,7 +394,36 @@ impl CompactResources {
             admissions: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             wait_micros: AtomicU64::new(0),
+            refused_plans: Mutex::new(std::collections::HashMap::new()),
         }))
+    }
+
+    /// Whether merging exactly `inputs` was refused as too large for this
+    /// envelope within the last [`REFUSED_PLAN_RETRY`]. Callers skip such a
+    /// plan before paying for its lease and partition reconcile.
+    pub fn plan_recently_refused(&self, inputs: &[uuid::Uuid]) -> bool {
+        let refused = self
+            .refused_plans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        refused
+            .get(&plan_key(inputs))
+            .is_some_and(|at| at.elapsed() < REFUSED_PLAN_RETRY)
+    }
+
+    /// Remember that merging exactly `inputs` was refused as too large.
+    pub fn record_refused_plan(&self, inputs: &[uuid::Uuid]) {
+        let mut refused = self
+            .refused_plans
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if refused.len() >= MAX_REFUSED_PLANS {
+            refused.retain(|_, at| at.elapsed() < REFUSED_PLAN_RETRY);
+            if refused.len() >= MAX_REFUSED_PLANS {
+                refused.clear();
+            }
+        }
+        refused.insert(plan_key(inputs), Instant::now());
     }
 
     pub fn runtime_env(&self) -> Arc<RuntimeEnv> {
@@ -397,13 +445,22 @@ impl CompactResources {
         }
     }
 
+    /// Whether a request of `estimated_bytes` could ever be admitted under
+    /// this envelope. A request that does not fit is refused by [`Self::admit`]
+    /// with the permanent [`ResourceError::RequestTooLarge`]; one that fits
+    /// may still wait for capacity held by concurrent merges.
+    pub fn fits(&self, estimated_bytes: u64) -> bool {
+        let units = bytes_to_units(estimated_bytes).max(1);
+        let capacity = bytes_to_capacity_units(self.config.non_datafusion_memory_bytes);
+        units <= capacity && units <= u32::MAX as u64
+    }
+
     pub async fn admit(
         self: &Arc<Self>,
         estimated_bytes: u64,
     ) -> Result<ResourcePermit, ResourceError> {
         let units = bytes_to_units(estimated_bytes).max(1);
-        let capacity = bytes_to_capacity_units(self.config.non_datafusion_memory_bytes);
-        if units > capacity || units > u32::MAX as u64 {
+        if !self.fits(estimated_bytes) {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             return Err(ResourceError::RequestTooLarge {
                 requested_bytes: estimated_bytes,
@@ -609,6 +666,51 @@ mod tests {
             Err(ResourceError::RequestTooLarge { .. })
         ));
         assert_eq!(resources.telemetry().rejected, 1);
+    }
+
+    #[test]
+    fn fits_matches_admission_capacity() {
+        let resources = CompactResources::new(config()).unwrap();
+        assert!(resources.fits(8 * MIB));
+        assert!(!resources.fits(8 * MIB + 1));
+    }
+
+    #[test]
+    fn refused_plans_are_remembered_by_input_set() {
+        let resources = CompactResources::new(config()).unwrap();
+        let (a, b, c) = (
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+        );
+        assert!(!resources.plan_recently_refused(&[a, b]));
+        resources.record_refused_plan(&[a, b]);
+        assert!(resources.plan_recently_refused(&[a, b]));
+        assert!(
+            resources.plan_recently_refused(&[b, a]),
+            "order-independent"
+        );
+        assert!(
+            !resources.plan_recently_refused(&[a, b, c]),
+            "a new input set is costed again"
+        );
+        assert!(!resources.plan_recently_refused(&[a]));
+    }
+
+    #[test]
+    fn refused_plan_memory_is_bounded() {
+        let resources = CompactResources::new(config()).unwrap();
+        let first = [uuid::Uuid::now_v7()];
+        resources.record_refused_plan(&first);
+        for _ in 0..MAX_REFUSED_PLANS {
+            resources.record_refused_plan(&[uuid::Uuid::now_v7()]);
+        }
+        let held = resources.refused_plans.lock().unwrap().len();
+        assert!(held <= MAX_REFUSED_PLANS, "{held}");
+        assert!(
+            !resources.plan_recently_refused(&first),
+            "overflow forgets old plans"
+        );
     }
 
     #[tokio::test]

@@ -301,13 +301,18 @@ work is tracked below.
       selection and cache-key construction, so execution and identity remain
       identical while repeated dashboard requests can hit.
 
+## Workspace clippy (pre-existing, found 2026-12-13, clippy 0.1.99)
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings` fails on committed code
+      the newer toolchain now lints: `double_must_use` from the `#[async_trait]`
+      expansion at `crates/status/src/lib.rs:35`, and `manual_range_contains` at
+      `crates/query/tests/end_to_end.rs:323`.
+
 ## Compaction backlog follow-ups (found 2026-12-12, gothab investigation)
 
-- [ ] Compaction admission rejects ~99% of planned merges on gothab (compactd:
-      1,003,655 `RequestTooLarge` vs 16,248 merges in 8.6 days); the planner keeps
+- [x] Compaction admission rejected ~99% of planned merges on gothab (compactd:
+      1,003,655 `RequestTooLarge` vs 16,248 merges in 8.6 days); the planner kept
       re-proposing the same `fanout` smallest inputs, so these partitions never
-      progress. The planner has no notion of the admission estimate. (The
-      deployment limit was raised to 8Gi as a stopgap.)
+      progressed. A merge now shrinks to the smallest inputs that fit (D-079).
 - [x] `main_read` charged every input its largest row group's full *uncompressed*
       size, 12–62× the measured peak. It now charges the compressed chunks plus
       one decoded page per column (page limits pinned in `scry_block`), measured
@@ -317,8 +322,8 @@ work is tracked below.
 - [x] `compactd`'s "compaction pass completed" log omitted `resource_failed`.
 - [x] `compact_partition`'s immediate zero-grace reap counted into a throwaway
       `CompactReport`, so `reaped` / `blocks.reclaimed` undercounted.
-- [ ] A resource-rejected plan still pays lease acquisition plus a partition LIST
-      (`reconcile_partition`) before admission runs; a permanent `RequestTooLarge`
-      could be detected before that.
+- [x] A resource-rejected plan paid lease acquisition plus a partition LIST
+      (`reconcile_partition`) every pass; a permanently refused input set is now
+      skipped for `REFUSED_PLAN_RETRY` before the lease (D-079).
 - [x] `scry get --remote ... --show` printed no rows; `--show` is now honoured on
       the remote path too.

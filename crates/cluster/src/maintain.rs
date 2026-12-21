@@ -122,9 +122,11 @@ where
     let plan = catalog
         .with(|c| plan_catalog(c, cfg))
         .context("plan catalog compaction")?;
-    let plans = plan.merges;
+    let mut plans = plan.merges;
     let mut report = CompactReport {
         oversized: plan.oversized.len(),
+        // Before any lease or partition LIST: these would be refused again.
+        resource_failed: scry_compact::skip_recently_refused(&mut plans, &resources),
         ..Default::default()
     };
     scry_compact::warn_oversized(&plan.oversized);
@@ -229,10 +231,7 @@ where
             .await;
             guard.release().await;
             match outcome {
-                Ok(o) => PartitionResult::Done {
-                    outcome: o,
-                    inputs: plan.inputs.len(),
-                },
+                Ok(o) => PartitionResult::Done(o),
                 Err(error) => {
                     let resource_failure = scry_compact::is_resource_failure(&error);
                     tracing::warn!(
@@ -261,9 +260,7 @@ where
             p.tick();
         }
         match result {
-            PartitionResult::Done { outcome, inputs } => {
-                report.absorb(&outcome, inputs);
-            }
+            PartitionResult::Done(outcome) => report.absorb(&outcome),
             PartitionResult::LeaseHeld => report.lease_held += 1,
             PartitionResult::LeaseUnavailable => report.lease_unavailable += 1,
             PartitionResult::Failed => report.partition_failed += 1,
@@ -282,10 +279,7 @@ where
 /// Per-partition result, accumulated into [`CompactReport`] after the
 /// concurrent partition stream completes.
 enum PartitionResult {
-    Done {
-        outcome: PartitionOutcome,
-        inputs: usize,
-    },
+    Done(PartitionOutcome),
     LeaseHeld,
     LeaseUnavailable,
     Failed,

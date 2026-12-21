@@ -355,11 +355,13 @@ async fn lease_holder_reconciles_prior_committed_output_before_remerging_inputs(
         Uuid::now_v7(),
         &test_cfg(),
         &scry_block::AlwaysValid,
+        source_plan.inputs.len(),
         &resources,
     )
     .await
     .unwrap()
-    .expect("prior holder committed output meta.json");
+    .expect("prior holder committed output meta.json")
+    .meta;
 
     let (stale_catalog, _stale_tmp) = open_catalog();
     for meta in &inputs {
@@ -1547,4 +1549,95 @@ async fn a_failed_listing_fails_every_convergence_pass() {
     probe.fail_lists_after(None);
     let walk = full_walk(store.as_ref(), &catalog, BUCKET).await.unwrap();
     assert_eq!(walk.inserted, 1);
+}
+
+/// Counts lease acquisitions while delegating to a [`LocalLeaseProvider`].
+#[derive(Default)]
+struct CountingLeases {
+    inner: LocalLeaseProvider,
+    acquisitions: std::sync::atomic::AtomicUsize,
+}
+
+impl LeaseProvider for CountingLeases {
+    type Guard = <LocalLeaseProvider as LeaseProvider>::Guard;
+
+    async fn try_acquire(&self, key: &str, ttl: Duration) -> anyhow::Result<Option<Self::Guard>> {
+        self.acquisitions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.try_acquire(key, ttl).await
+    }
+}
+
+/// A plan refused as permanently too large for the envelope is skipped on
+/// the next pass before its lease and partition reconcile are paid for.
+#[tokio::test]
+async fn refused_plan_skips_lease_and_reconcile_on_the_next_pass() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = Uuid::now_v7();
+    let (catalog, _tmp) = open_catalog();
+    for (i, fp) in [0xA001u64, 0xB001].into_iter().enumerate() {
+        let mut meta = build_logs_block(&store, writer, fp, NOW + i as u64 * 100, 20).await;
+        // A catalog-recorded meta.json far beyond the envelope: even the
+        // two-input minimum can never be admitted.
+        meta.meta_json_size_bytes = Some(4 * 1024 * 1024 * 1024);
+        catalog.insert_block(&meta).unwrap();
+    }
+    let catalog = Arc::new(Mutex::new(catalog));
+    let cfg = CompactConfig {
+        fanout: 2,
+        max_level: 3,
+        grace: Duration::ZERO,
+        signal_filter: Some("logs".into()),
+        parallelism: 1,
+    };
+    let resources = scry_compact::CompactResources::new(
+        scry_compact::ResourceConfig::from_envelope(512 * 1024 * 1024),
+    )
+    .unwrap();
+    let leases = CountingLeases::default();
+    let block_cfg = test_cfg();
+    let pass = || {
+        run_compaction_pass(
+            &leases,
+            store.clone(),
+            catalog.as_ref(),
+            BUCKET,
+            &cfg,
+            &block_cfg,
+            &NoopSink,
+            Duration::from_secs(30),
+            None,
+            resources.clone(),
+        )
+    };
+
+    let first = pass().await.unwrap();
+    assert_eq!((first.merges, first.resource_failed), (0, 1), "{first:?}");
+    assert_eq!(
+        leases
+            .acquisitions
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let rejected = resources.telemetry().rejected;
+
+    let second = pass().await.unwrap();
+    assert_eq!(
+        (second.merges, second.resource_failed),
+        (0, 1),
+        "{second:?}"
+    );
+    assert_eq!(
+        leases
+            .acquisitions
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no lease for a plan already refused"
+    );
+    assert_eq!(
+        resources.telemetry().rejected,
+        rejected,
+        "admission not retried"
+    );
+    assert_eq!(catalog.lock().unwrap().list_blocks().unwrap().len(), 2);
 }
