@@ -1,17 +1,19 @@
 
 ## Notification delivery follow-ups
 
-- Before sustained monitor-linked delivery, replace per-send HTTP client construction
-  with bounded reusable policy-pinned pools and cap DNS answer collection.
 - Make the 10,000 notification-target quota a durable cluster-wide reservation rather
   than a projection-local soft limit; clustered mutation serialization alone cannot
   make a stale local count authoritative.
 - Define retained-secret garbage collection from revision/intent dependencies so old
   replacements and deleted targets cannot eventually make key rotation exceed its
   bounded secret-head scan.
-- Add transport-level DNS/TLS/redirect/proxy/rebinding tests and clustered mutation,
-  lease-takeover, crash-after-send, secret replacement/clear, deletion replay, and cold
-  projection rebuild fault-injection coverage before monitor-linked delivery ships.
+- Test that an ambient `HTTPS_PROXY` is ignored, and delivery takeover between two
+  alertd processes on a real Valkey (`scripts/smoke-alerts.sh` runs one instance).
+- Decide whether silences are needed before notifications are used in production
+  (docs/design/alert-evaluation.md, open questions).
+- The web UI's top bar is wider than a phone screen, so Fleet, the connection picker
+  and Log out are off screen.
+- The monitor editor allows intervals of 1-9 s, which the service rejects (minimum 10).
 
 ## Error monitoring follow-ups (found 2026-09-26)
 

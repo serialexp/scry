@@ -1,18 +1,18 @@
 # Alert and monitor evaluation — Design
 
-Status: partial — first scalar alerting vertical slice implemented; delivery, issue monitors, snapshots, and full qualification outstanding
+Status: partial — scalar monitors with notification delivery implemented; issue monitors, silences, snapshots, and full qualification outstanding
 Owner: Bart
-Last updated: 2026-09-26
+Last updated: 2026-12-22
 
 ## Implementation status
 
 This document consumes generic queries and, in a later slice, issue transitions. It
-produces durable alert state; once delivery is implemented, delivery-bearing
-transitions also produce durable intents governed by
+produces durable alert state, and transitions into and out of Firing also produce
+durable intents governed by
 [Notification delivery](notification-delivery.md). The first ungrouped scalar slice
 now has a separate alert domain/role, immutable rule revisions and state heads,
 `alerts.sqlite`, bounded query-wire evaluation, local/Valkey lease modes, a private
-control API, secure webui proxy, and browser CRUD/state views. Delivery,
+control API, secure webui proxy, and browser CRUD/state views. Silences,
 issue-transition monitors, snapshots, richer history/status, and full clustered
 qualification remain outstanding.
 
@@ -447,8 +447,7 @@ validation, and side-effect-free test evaluation. Mutations use UUID
 replay, delete persists a command tombstone, and updates/deletes also require
 `If-Match`. The webui proxies these routes only to an allowlisted alertd and adds
 CSRF/origin defense; see [error-monitoring-ui.md](error-monitoring-ui.md). Transition
-history, groups, silences, manual reconciliation/status, and destination/delivery
-routes remain outstanding.
+history, groups, silences, and manual reconciliation/status routes remain outstanding.
 
 The target fleet role `alert` reports rules enabled, due/running/queued, oldest due age,
 evaluation outcomes/resource rejections, state counts/staleness, transitions,
@@ -484,7 +483,8 @@ Still open for later slices:
 
 - Which concrete no-data/error policy choices should the rule editor suggest while
   still persisting the operator's explicit selection?
-- Are silences required before the first notifier rollout?
+- Are silences required before the first notifier rollout? Delivery now works without
+  them; the only way to mute a monitor is to disable it or deselect its targets.
 - What grouped-result identity and cardinality limits apply when grouped monitors
   are introduced?
 

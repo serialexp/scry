@@ -4215,7 +4215,7 @@ changes below alter durable formats and semantics.
 ## D-077: Notification targets own formatting, encrypted secrets, and firing/resolved delivery
 
 **Date:** 2026-09-22
-**Status:** accepted; notification-target administration/test-send implemented, monitor delivery outstanding
+**Status:** accepted; implemented
 
 The next alerting slice adds **notification targets** as a separate section of the
 Alerts UI. “Notification target” is the product/API term; targets are not split into
@@ -4245,11 +4245,10 @@ network-policy contracts.
 ## D-078: Notification delivery uses JSON templates, explicit key rotation, fixed retries and HMAC, and public-only HTTPS
 
 **Date:** 2026-09-22
-**Status:** accepted; target/template/encryption/HMAC/test-send policy implemented, retry worker outstanding
+**Status:** accepted; implemented
 
 D-077 remains the notification-target ownership decision. This follow-up resolves
-its implementation-blocking delivery choices. Its target-administration and test-send
-policy is implemented; monitor-linked delivery and retry processing remain outstanding.
+its implementation-blocking delivery choices.
 
 Custom templates produce JSON only. A template is a bounded JSON value whose string
 leaves may contain bounded placeholders; placeholder substitution is JSON-aware and

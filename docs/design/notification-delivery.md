@@ -1,8 +1,8 @@
 # Notification delivery — Design
 
-Status: partial — notification-target CRUD, encrypted secrets, preview/test-send, and browser UI implemented; monitor intents and delivery worker outstanding
+Status: partial — targets, monitor-linked delivery, retries, and browser UI implemented; secret GC, fleet metrics, and the durable target quota outstanding
 Owner: Bart
-Last updated: 2026-09-26
+Last updated: 2026-12-22
 
 ## Implementation status
 
@@ -13,9 +13,9 @@ from the completed first alerting slice; D-077 and D-078 select the following ta
 and delivery contracts. The notification-target foundation now implements immutable
 CRUD, XChaCha-encrypted logical secrets and CLI rotation, redacted projection/API
 views, JSON templates and built-ins, mandatory HMAC, public-HTTPS admission, durable
-preview/test-send, and the separate browser UI section. Monitor-linked intents, the
-alert outbox and projection, retry worker, external transition delivery, and delivery
-status remain outstanding.
+preview/test-send, and the separate browser UI section. Monitors select targets,
+transitions commit their intents, and every alertd delivers them; see
+[As implemented](#as-implemented) for where that differs from the design below.
 
 ### Done
 
@@ -47,6 +47,20 @@ status remain outstanding.
   - An undecryptable stored secret is an internal error (500), not a client 400.
   - The reserved-header list is enforced by record validation, so the API and
     projection loads agree. Stored targets that violate it are quarantined on load.
+- [x] **Phase 1 — durable outbox (2026-12-22).** A transition object carries one
+  rendered intent per notified target, so it commits with the state head or not at all.
+  `alerts.sqlite` folds intents and immutable attempt results.
+- [x] **Phase 2 — webhook worker (2026-12-22).** Pooled, address-pinned clients;
+  lease-guarded attempts; the D-078 schedule; 16 concurrent deliveries, two per target.
+  The control API and the Deliveries UI list deliveries and their attempts.
+- [x] **Phase 3 — built-in formats.** Generic JSON, Slack-compatible, and Cross
+  Notifier formats render monitor transitions.
+- [x] **Phase 4 — verification (2026-12-22).** `crates/scry-alertd/src/delivery_tests.rs`
+  covers the schedule, crash after send, takeover, secret replacement, disabled and
+  deleted targets, expiry, fairness, and cold rebuild; `transport.rs` tests cover TLS,
+  redirects, rebinding, and non-public addresses; `scripts/smoke-alerts.sh` runs the
+  real binaries. Not covered: that an ambient proxy variable is ignored, and two alertd
+  processes sharing a real Valkey.
 
 ### Outstanding
 - [ ] **Secret GC.** Rotation only counts orphaned secret heads: logical secrets with
@@ -55,18 +69,38 @@ status remain outstanding.
   retention-ordered sweep is needed (see the dependency graph below). Until then,
   orphaned ciphertext under a retired key stays in the bucket and cannot be
   decrypted.
-- [ ] **Phase 1 — durable outbox.** Atomically commit one Firing or Resolved intent per
-  selected target and project at-least-once delivery state with bounded retries.
-- [ ] **Phase 2 — webhook worker.** Add bounded pooled HTTP delivery, response
-  classification, idempotency, built-in/custom per-target templates, and observability.
-- [ ] **Phase 3 — built-in formats.** Ship useful built-in target formats such as
-  generic JSON and Slack-compatible payloads through the same target contract; do not
-  introduce independently reusable formatting resources.
+- [ ] **Durable target quota.** The 10,000-target limit is checked against the local
+  projection, so concurrent instances can exceed it slightly.
+- [ ] **Fleet metrics.** Delivery counts and ages are in the control API only, not in
+  the fleet status heartbeat.
 - [ ] **Defer — failed-delivery workflow and manual retry.** Retain visible
   **Delivery failed** history, but defer dedicated management and manual retry controls.
-- [ ] **Phase 4 — verification.** Crash-after-send, Retry-After, encryption-key
-  rotation, malformed templates, rate limits, SSRF, redaction, and multi-instance
-  tests.
+## As implemented
+
+- **Intents** live inside the transition object. Their key is recorded in the state
+  head, and discovery walks that chain back at most seven days, so a lost projection
+  recovers its deliveries from object storage. A lost transition object ends the walk;
+  what was reached is still delivered.
+- **Attempts** are create-only objects. There is no mutable outbox head to claim: the
+  lease `lease/alert/deliver/<event-id>` excludes other workers, who re-read the
+  results after acquiring it.
+- **Order.** Notifications of one alert to one target are sent in order. A Resolved
+  waits until its Firing was accepted or failed for good, so a late retry can never
+  reopen an alarm that was already closed.
+- **Who gets Resolved.** Everyone told about the Firing, even if the monitor's selection
+  changed since. Disabling or deleting a monitor sends no Resolved.
+- **Duplicates.** A worker that dies between sending and recording causes a repeat with
+  the same event ID. So does an object store that stays unwritable for longer than the
+  result write is retried (about eight seconds).
+- **Endings without an attempt.** A deleted target, an expired horizon, or an unreadable
+  record ends the delivery as failed with that reason. A disabled target pauses it until
+  the horizon. An unreadable target or secret counts as a failed attempt and is retried.
+- **Selection.** A monitor names at most seven targets. Saving rejects a newly added
+  target that does not exist, but accepts one it already named that was deleted since.
+- **Limits not built.** There is no limit per receiving host across targets, and no
+  circuit breaker beyond the retry schedule.
+- **API.** `GET /v1/notification-deliveries` (one of `monitor`, `target`, `status`),
+  `/summary`, and `/{event_id}`.
 
 ## Why this exists
 
@@ -202,9 +236,8 @@ explicit proxies are unsupported. Resolve all A/AAAA answers and reject every
 loopback, private, link-local, multicast, cloud-metadata, or otherwise non-public
 address before pinning one validated public address for the connection. There are no
 hostname or CIDR exceptions in startup configuration or API input. No ambient cookies,
-proxy/cloud credentials, or browser headers are attached. Phase 0 test-send constructs
-a policy-pinned client per request under a small concurrency bound; the delivery worker
-must add bounded reusable client pools before it handles sustained delivery volume.
+proxy/cloud credentials, or browser headers are attached. Test-send and the delivery
+worker share a bounded cache of clients, each pinned to its validated addresses.
 
 The reserved custom-header names are `scry_alert::RESERVED_HEADERS`, matched
 case-insensitively and enforced by `NotificationTarget::validate()`:
