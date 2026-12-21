@@ -1196,6 +1196,7 @@ fn sign(secret: &[u8], timestamp: u64, event_id: &str, body: &[u8]) -> String {
     out
 }
 
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait WebhookTransport: Send + Sync {
     async fn send(

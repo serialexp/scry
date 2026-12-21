@@ -22,6 +22,7 @@ use crate::QueryTarget;
 /// Implementations classify every failure as [`Observation::Error`]; the
 /// evaluator never sees transport errors. Injected so tests can drive the
 /// evaluator without a queryd.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait ScalarExecutor: Send + Sync {
     async fn execute(
