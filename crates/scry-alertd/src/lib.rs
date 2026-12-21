@@ -9,8 +9,10 @@ use std::{path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
@@ -489,6 +491,16 @@ pub async fn serve_control_with_reconciliation_for_test(
     }
 }
 
+async fn require_auth_and_admit(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    authenticate(&state, request.headers())?;
+    let _permit = admit_control(&state)?;
+    Ok(next.run(request).await)
+}
+
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/monitors", get(list_monitors).post(create_monitor))
@@ -499,7 +511,11 @@ fn router(state: AppState) -> Router {
         .route("/v1/monitors/validate", post(validate_monitor_request))
         .route("/v1/monitors/test", post(test_monitor_request))
         .merge(targets::routes())
-        .layer(DefaultBodyLimit::max(MAX_CONTROL_REQUEST_BODY_BYTES))
+        .route_layer(DefaultBodyLimit::max(MAX_CONTROL_REQUEST_BODY_BYTES))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth_and_admit,
+        ))
         .with_state(state)
 }
 
@@ -535,11 +551,8 @@ impl From<MonitorSummary> for MonitorSummaryDto {
 
 async fn list_monitors(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(page): Query<PageQuery>,
 ) -> Result<Json<MonitorList>, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let after = page.after.as_deref().map(parse_id).transpose()?;
     let limit = page.limit.unwrap_or(100).clamp(1, 500);
     let rows = state.db.lock().await.list_monitors(after, limit)?;
@@ -554,11 +567,8 @@ async fn list_monitors(
 
 async fn get_monitor(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<MonitorSummaryDto>, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let id = parse_id(&id)?;
     state
         .db
@@ -575,8 +585,6 @@ async fn create_monitor(
     headers: HeaderMap,
     Json(monitor): Json<Monitor>,
 ) -> Result<(StatusCode, Json<MonitorSummaryDto>), ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let command_id = require_idempotency(&headers)?;
     if monitor.revision != 1 {
         return Err(ApiError::BadRequest(
@@ -594,8 +602,6 @@ async fn update_monitor(
     Path(id): Path<String>,
     Json(monitor): Json<Monitor>,
 ) -> Result<Json<MonitorSummaryDto>, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let command_id = require_idempotency(&headers)?;
     let id = parse_id(&id)?;
     if id != monitor.id {
@@ -630,8 +636,6 @@ async fn delete_monitor(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let command_id = require_idempotency(&headers)?;
     let id = parse_id(&id)?;
     let expected = expected_revision(&headers)?;
@@ -681,11 +685,8 @@ async fn delete_monitor(
 
 async fn validate_monitor_request(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(monitor): Json<Monitor>,
 ) -> Result<StatusCode, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     validate_monitor(&monitor).map_err(|error| ApiError::BadRequest(error.to_string()))?;
     require_known_target(&state, &monitor)?;
     Ok(StatusCode::NO_CONTENT)
@@ -701,11 +702,8 @@ struct TestEvaluation {
 
 async fn test_monitor_request(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(monitor): Json<Monitor>,
 ) -> Result<Json<TestEvaluation>, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     validate_monitor(&monitor).map_err(|error| ApiError::BadRequest(error.to_string()))?;
     let target = require_known_target(&state, &monitor)?;
     let now = chrono::Utc::now()
@@ -850,10 +848,11 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
-fn admit_control(state: &AppState) -> Result<tokio::sync::SemaphorePermit<'_>, ApiError> {
+fn admit_control(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
     state
         .permits
-        .try_acquire()
+        .clone()
+        .try_acquire_owned()
         .map_err(|_| ApiError::Overloaded)
 }
 
@@ -996,5 +995,61 @@ mod tests {
             "must exceed ingestd's default --block-max-age-secs"
         );
         assert!(Args::try_parse_from(["alert", "--evaluation-delay", "3601", "serve"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn middleware_enforces_auth_and_admission_before_json_body_extraction() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let deployment_uuid = Uuid::parse_str("018f1f8e-7b2c-7a91-8123-0123456789ab").unwrap();
+        let deployment = deployment_uuid.to_string();
+        let state = AppState {
+            token: Arc::from("0123456789abcdef0123456789abcdef"),
+            store,
+            db: Arc::new(Mutex::new(
+                AlertsDb::open_in_memory(deployment_uuid).unwrap(),
+            )),
+            permits: Arc::new(Semaphore::new(1)),
+            target_mutations: Arc::new(Semaphore::new(1)),
+            test_sends: Arc::new(Semaphore::new(1)),
+            query_targets: Arc::new(Vec::new()),
+            deployment_id: deployment.to_owned(),
+            keyring: Arc::new(
+                targets::parse_keyring("test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", None)
+                    .unwrap(),
+            ),
+            transport: Arc::new(targets::SecureWebhookTransport),
+            leases: Leases::local(),
+            _local_lock: Arc::new(None),
+        };
+        let app = router(state.clone());
+
+        // Malformed JSON without Authorization must fail with 401 before Json<T> runs.
+        let unauth_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/monitors")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{not valid json"))
+            .unwrap();
+        let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // With all control permits held, malformed JSON with valid auth must fail with 503
+        // before Json<T> runs.
+        let _held = state.permits.clone().try_acquire_owned().unwrap();
+        let overloaded_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/monitors")
+            .header(
+                header::AUTHORIZATION,
+                "Bearer 0123456789abcdef0123456789abcdef",
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{not valid json"))
+            .unwrap();
+        let overloaded_resp = app.oneshot(overloaded_req).await.unwrap();
+        assert_eq!(overloaded_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

@@ -32,9 +32,7 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{
-    admit_control, authenticate, leases::Lease, require_idempotency, ApiError, AppState, PageQuery,
-};
+use crate::{leases::Lease, require_idempotency, ApiError, AppState, PageQuery};
 
 pub const CURRENT_KEY_ENV: &str = "SCRY_ALERTD_TARGET_KEY_CURRENT";
 pub const PREVIOUS_KEY_ENV: &str = "SCRY_ALERTD_TARGET_KEY_PREVIOUS";
@@ -407,11 +405,8 @@ fn validate_headers(headers: &[TargetHeader]) -> Result<(), ApiError> {
 
 async fn list(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(page): Query<PageQuery>,
 ) -> Result<Json<TargetList>, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let after = page.after.as_deref().map(target_id).transpose()?;
     let limit = page.limit.unwrap_or(100).clamp(1, 500);
     let rows = state
@@ -427,11 +422,8 @@ async fn list(
 }
 async fn get(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<TargetView>, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let id = target_id(&id)?;
     let target = AlertStore::new(state.store.as_ref())
         .read_target(id)
@@ -440,13 +432,7 @@ async fn get(
         .value;
     Ok(Json(TargetView::from_target(&target)))
 }
-async fn validate(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(write): Json<TargetWrite>,
-) -> Result<StatusCode, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
+async fn validate(Json(write): Json<TargetWrite>) -> Result<StatusCode, ApiError> {
     validate_write(&write, false)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -456,8 +442,6 @@ async fn create(
     headers: HeaderMap,
     Json(write): Json<TargetWrite>,
 ) -> Result<(StatusCode, Json<TargetView>), ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let command = require_idempotency(&headers)?;
     let view = persist(&state, None, 0, command, write, TargetMutationKind::Create).await?;
     Ok((StatusCode::CREATED, Json(view)))
@@ -468,8 +452,6 @@ async fn update(
     Path(id): Path<String>,
     Json(write): Json<TargetWrite>,
 ) -> Result<Json<TargetView>, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let command = require_idempotency(&headers)?;
     let id = target_id(&id)?;
     let expected = expected_revision(&headers)?;
@@ -752,8 +734,6 @@ async fn delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let command = require_idempotency(&headers)?;
     let id = target_id(&id)?;
     let expected = expected_revision(&headers)?;
@@ -914,8 +894,6 @@ async fn preview(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Preview>, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let target = checked_target(&state, &headers, &id).await?;
     let body = render(&target, "preview")?;
     Ok(Json(Preview {
@@ -930,8 +908,6 @@ async fn test_send(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<TestResult>, ApiError> {
-    authenticate(&state, &headers)?;
-    let _permit = admit_control(&state)?;
     let command = require_idempotency(&headers)?;
     let target = checked_target(&state, &headers, &id).await?;
     if target.secret_generation == 0 {
@@ -943,10 +919,8 @@ async fn test_send(
         "test-{}",
         command_uuid(command, b"notification-target-test")
     );
-    if let Some(existing) = read_test_result(state.store.as_ref(), &event_id).await? {
-        return Ok(Json(existing));
-    }
     let body = render(&target, &event_id)?;
+    let body_sha256 = sha256_hex(&body);
     let intent = stage_test_intent(
         state.store.as_ref(),
         TestIntent {
@@ -954,16 +928,19 @@ async fn test_send(
             event_id: event_id.clone(),
             target_id: target.id.to_string(),
             target_revision: target.revision,
-            body_sha256: sha256_hex(&body),
+            body_sha256: body_sha256.clone(),
             created_at_unix_nano: now(),
         },
     )
     .await?;
     if intent.target_id != target.id.to_string()
         || intent.target_revision != target.revision
-        || intent.body_sha256 != sha256_hex(&body)
+        || intent.body_sha256 != body_sha256
     {
         return Err(ApiError::Conflict);
+    }
+    if let Some(existing) = read_test_result(state.store.as_ref(), &event_id).await? {
+        return Ok(Json(existing));
     }
     let lease_key = format!("lease/alert/deliver/{event_id}");
     let lease_ttl = Duration::from_millis(u64::from(target.timeout_millis) + 30_000);
@@ -1230,6 +1207,43 @@ pub trait WebhookTransport: Send + Sync {
         signature: &str,
     ) -> Result<u16, &'static str>;
 }
+/// Validate and resolve a webhook URL's target addresses.
+///
+/// IPv4 and IPv6 literals are validated directly without brackets or DNS lookup.
+/// Domain names are resolved via DNS, every returned address is checked against
+/// `require_public`, and all validated addresses are returned for pinning via
+/// `reqwest::ClientBuilder::resolve_to_addrs`.
+async fn resolve_public_webhook_addrs(
+    parsed: &Url,
+    port: u16,
+) -> Result<(Option<String>, Vec<SocketAddr>), &'static str> {
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            require_public(IpAddr::V4(ip)).map_err(|_| "network_policy")?;
+            Ok((None, vec![SocketAddr::new(IpAddr::V4(ip), port)]))
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            require_public(IpAddr::V6(ip)).map_err(|_| "network_policy")?;
+            Ok((None, vec![SocketAddr::new(IpAddr::V6(ip), port)]))
+        }
+        Some(url::Host::Domain(domain)) => {
+            let addresses = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|_| "dns")?
+                .map(|addr| SocketAddr::new(addr.ip(), port))
+                .collect::<Vec<_>>();
+            if addresses.is_empty() {
+                return Err("dns");
+            }
+            for address in &addresses {
+                require_public(address.ip()).map_err(|_| "network_policy")?;
+            }
+            Ok((Some(domain.to_owned()), addresses))
+        }
+        None => Err("invalid_url"),
+    }
+}
+
 pub struct SecureWebhookTransport;
 #[async_trait]
 impl WebhookTransport for SecureWebhookTransport {
@@ -1245,27 +1259,17 @@ impl WebhookTransport for SecureWebhookTransport {
             return Err("unsupported_target");
         };
         let parsed = Url::parse(url).map_err(|_| "invalid_url")?;
-        let host = parsed.host_str().ok_or("invalid_url")?.to_owned();
         let port = parsed.port_or_known_default().ok_or("invalid_url")?;
-        let addresses = tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|_| "dns")?
-            .collect::<Vec<_>>();
-        if addresses.is_empty() {
-            return Err("dns");
-        };
-        for address in &addresses {
-            require_public(address.ip()).map_err(|_| "network_policy")?;
-        }
-        let pinned = SocketAddr::new(addresses[0].ip(), port);
-        let client = reqwest::Client::builder()
+        let (resolve_host, addresses) = resolve_public_webhook_addrs(&parsed, port).await?;
+        let mut builder = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .pool_max_idle_per_host(2)
-            .resolve(&host, pinned)
-            .build()
-            .map_err(|_| "client")?;
+            .pool_max_idle_per_host(2);
+        if let Some(domain) = resolve_host {
+            builder = builder.resolve_to_addrs(&domain, &addresses);
+        }
+        let client = builder.build().map_err(|_| "client")?;
         let mut request = client
             .post(url)
             .timeout(Duration::from_millis(target.timeout_millis.into()))
@@ -2187,6 +2191,86 @@ mod tests {
                 .value
                 .generation,
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn test_send_rejects_idempotency_replay_against_different_target_after_result_cached() {
+        let (state, target_a, transport) = test_send_state().await;
+        let mut target_b = target_a.clone();
+        target_b.id = NotificationTargetId::new();
+        target_b.logical_secret_id = LogicalSecretId::new();
+        commit_secret(
+            &state,
+            target_b.id,
+            target_b.logical_secret_id,
+            target_b.secret_generation,
+            b"secret-b",
+        )
+        .await
+        .unwrap();
+        AlertStore::new(state.store.as_ref())
+            .create_target_revision(&target_b, &Uuid::new_v4().to_string(), None)
+            .await
+            .unwrap();
+
+        let command = Uuid::new_v4().to_string();
+        let first = test_send(
+            State(state.clone()),
+            test_send_headers(&command),
+            Path(target_a.id.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.0.outcome, "accepted");
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+
+        // Same idempotency key against target_a replays the cached result.
+        let replay = test_send(
+            State(state.clone()),
+            test_send_headers(&command),
+            Path(target_a.id.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.0.event_id, first.0.event_id);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+
+        // Same idempotency key against target_b must return 409 Conflict instead
+        // of returning target_a's cached TestResult.
+        let err = test_send(
+            State(state.clone()),
+            test_send_headers(&command),
+            Path(target_b.id.to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_and_message().0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn resolve_public_webhook_addrs_handles_ipv6_literals_without_brackets() {
+        // Public global-unicast IPv6 literal succeeds without hitting DNS.
+        let public_v6 = Url::parse("https://[2606:4700:4700::1111]:8443/hook").unwrap();
+        let (domain, addrs) = resolve_public_webhook_addrs(&public_v6, 8443)
+            .await
+            .unwrap();
+        assert_eq!(domain, None);
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::new(
+                "2606:4700:4700::1111".parse::<IpAddr>().unwrap(),
+                8443
+            )]
+        );
+
+        // Loopback IPv6 literal is rejected by network_policy, not DNS.
+        let loopback_v6 = Url::parse("https://[::1]/hook").unwrap();
+        assert_eq!(
+            resolve_public_webhook_addrs(&loopback_v6, 443)
+                .await
+                .unwrap_err(),
+            "network_policy"
         );
     }
 }
