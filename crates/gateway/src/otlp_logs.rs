@@ -407,10 +407,30 @@ pub fn map_logs(request: ExportLogsServiceRequest) -> LogsMapping {
                     span_id,
                 };
                 raw.clear();
+                let failed_work_estimate = || {
+                    let scope_attr_count = scope_logs
+                        .scope
+                        .as_ref()
+                        .map_or(0usize, |s| s.attributes.len());
+                    64usize
+                        .saturating_add(resource_attributes.len().saturating_mul(64))
+                        .saturating_add(scope_attr_count.saturating_mul(64))
+                        .saturating_add(record.attributes.len().saturating_mul(64))
+                        .saturating_add(record.severity_text.len())
+                        .saturating_add(record.event_name.len())
+                };
                 if let Err(error) =
                     encode_log_record_v2_from_source_into(&input, limits, &mut scratch, &mut raw)
                 {
                     increment_reason(&mut reasons, classify_encode_error(error));
+                    let failed_work = failed_work_estimate().max(raw.len());
+                    encoded_work = match encoded_work.checked_add(failed_work) {
+                        Some(work) if work <= encode_work_limit => work,
+                        _ => {
+                            work_exhausted = true;
+                            encode_work_limit
+                        }
+                    };
                     continue;
                 }
                 encoded_work = match encoded_work.checked_add(raw.len()) {
@@ -923,5 +943,29 @@ mod tests {
                 values: vec![kv("", Value::BoolValue(true))],
             })));
         assert_eq!(map_logs(nested_empty).reasons[Reject::MapKey as usize], 1);
+    }
+
+    #[test]
+    fn repeated_failing_encodes_still_exhaust_work_budget() {
+        // Build a request where the first two records fail canonical encoding
+        // (duplicate map keys). Failing encodes must still charge the encode
+        // work budget so once exhausted, later valid records are rejected with
+        // Reject::Bounds instead of performing unbounded work.
+        let mut request = sample_request(3);
+        let records = &mut request.resource_logs[0].scope_logs[0].log_records;
+        let dup_attrs: Vec<KeyValue> = (0..16).map(|_| kv("dup", Value::IntValue(1))).collect();
+        records[0].attributes = dup_attrs.clone();
+        records[1].attributes = dup_attrs;
+        // records[2] is valid, but should be rejected once work budget is exhausted.
+        let mapped = map_logs(request);
+        assert_eq!(mapped.canonical.record_count, 0);
+        assert!(mapped.batch.streams.is_empty());
+        assert_eq!(mapped.rejected, 3);
+        assert!(mapped.reasons[Reject::MapKey as usize] >= 1);
+        assert!(mapped.reasons[Reject::Bounds as usize] >= 1);
+        assert_eq!(
+            mapped.reasons[Reject::MapKey as usize] + mapped.reasons[Reject::Bounds as usize],
+            3
+        );
     }
 }

@@ -416,7 +416,9 @@ fn refs_to_labels(symbols: &[String], refs: &[u32]) -> Result<Vec<v1::Label>, Ma
     if !refs.len().is_multiple_of(2) {
         return err("label symbol references must be name/value pairs");
     }
-    refs.chunks_exact(2)
+    refs.as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             Ok(v1::Label {
                 name: symbol(symbols, pair[0])?.into(),
@@ -547,7 +549,7 @@ fn exemplar(
     })
 }
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len())
@@ -979,5 +981,16 @@ mod structured_tests {
             panic!()
         };
         assert_eq!(point.start_unix_nano, 10_000_000);
+    }
+
+    #[test]
+    fn decode_hex_rejects_even_length_non_ascii_without_panicking() {
+        // Multi-byte UTF-8 with even byte length (16 bytes) used to panic on
+        // byte-indexed slicing `s[i..i + 2]` inside a codepoint.
+        assert_eq!(decode_hex("éééééééé"), None);
+        assert_eq!(
+            decode_hex("0123456789abcdef"),
+            Some(vec![0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef])
+        );
     }
 }
