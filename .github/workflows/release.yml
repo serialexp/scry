@@ -81,6 +81,13 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           key: cli-${{ matrix.target }}
+      - name: Install bun
+        uses: oven-sh/setup-bun@v2
+      - name: Build web UI assets
+        working-directory: desktop
+        run: |
+          bun install --frozen-lockfile
+          bun run build
       - name: Install cross
         if: matrix.cross
         uses: taiki-e/install-action@v2

@@ -11,3 +11,5 @@ docker/garage/.env
 deploy/
 docker-bake.hcl
 depot.json
+desktop/node_modules/
+desktop/dist/

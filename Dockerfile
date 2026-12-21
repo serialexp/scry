@@ -20,6 +20,16 @@
 # glibc matches the distroless base. The `:nonroot` tag runs as UID 65532, so
 # the image ships a non-root default user with no extra Dockerfile plumbing.
 
+# ── webui ──────────────────────────────────────────────────────────────
+# Build the browser SPA so `scry-webui` embeds the real `desktop/dist` assets
+# into the `scry` binary at compile time via `rust-embed`.
+FROM oven/bun:1-slim AS webui
+WORKDIR /src/desktop
+COPY desktop/package.json desktop/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY desktop ./
+RUN bun run build
+
 # ── builder ────────────────────────────────────────────────────────────
 FROM rust:1.95-bookworm AS builder
 WORKDIR /src
@@ -28,6 +38,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY proto ./proto
+COPY --from=webui /src/desktop/dist ./desktop/dist
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
