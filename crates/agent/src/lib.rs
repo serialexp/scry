@@ -15,7 +15,8 @@ use clap::Parser;
 use scry_proto::{
     build,
     constants::{
-        Signal, COMPRESSION_ZSTD, SIGNAL_BIT_LOGS, SIGNAL_BIT_METRICS, SIGNAL_BIT_PROFILES,
+        Signal, ACK_ACCEPTED, ACK_THROTTLED, COMPRESSION_ZSTD, SIGNAL_BIT_LOGS, SIGNAL_BIT_METRICS,
+        SIGNAL_BIT_PROFILES,
     },
     generated::{
         LogEntry, LogStream, LogsBatch, MetricSample, MetricsBatch, ProfileBlob, ProfilesBatch,
@@ -453,7 +454,14 @@ pub async fn run(args: Args) -> Result<()> {
                         profile_backpressure_drops: profile_stats.backpressure_drops.load(std::sync::atomic::Ordering::Relaxed),
                         profile_targets: profile_target_registry.read().await.len(),
                     }).to_string();
-                    if let Err(e) = conn.send_agent_status(status_sequence, &snapshot).await {
+                    let sent = tokio::time::timeout(
+                        INGEST_IO_TIMEOUT,
+                        conn.send_agent_status(status_sequence, &snapshot),
+                    )
+                    .await
+                    .context("agent status send timed out")
+                    .and_then(|result| result);
+                    if let Err(e) = sent {
                         runtime_stats.status_send_failures += 1;
                         warn!(error = %e, "agent status report failed");
                     }
@@ -1046,11 +1054,10 @@ async fn flush_profile(
     Ok(())
 }
 
-/// Send a built batch frame, reconnecting with capped exponential backoff if the
-/// ingest server has gone away. Returns `Ok(true)` once shipped, `Ok(false)` if
-/// `shutdown` fired mid-reconnect (the caller drops the in-flight batch —
-/// at-most-once, like logs). `send_batch_stamped` re-stamps the live session id
-/// on each attempt.
+/// Send a built batch frame and wait for its server `BatchAck`, retrying
+/// throttled batches and reconnecting with capped exponential backoff if the
+/// ingest server has gone away. Returns `Ok(true)` once accepted, `Ok(false)` if
+/// the server permanently rejected the batch or `shutdown` fired mid-retry.
 async fn ship_frame(
     conn: &mut Client,
     frame: &mut scry_proto::Frame,
@@ -1059,12 +1066,50 @@ async fn ship_frame(
 ) -> Result<bool> {
     let mut backoff = Duration::from_millis(200);
     loop {
-        match tokio::time::timeout(INGEST_IO_TIMEOUT, conn.send_batch_stamped(frame))
+        match tokio::time::timeout(INGEST_IO_TIMEOUT, conn.send_batch_confirmed(frame))
             .await
             .context("ingest batch send timed out")
             .and_then(|result| result)
         {
-            Ok(()) => return Ok(true),
+            Ok(ack) if ack.status == ACK_ACCEPTED => return Ok(true),
+            Ok(ack) if ack.status == ACK_THROTTLED => {
+                warn!(
+                    batch_id = ack.batch_id,
+                    retry_after_ms = ack.retry_after_ms,
+                    msg = %ack.message,
+                    "ingest throttled batch; retrying"
+                );
+                if *shutdown.borrow() {
+                    warn!("shutdown during throttle retry; dropping in-flight batch");
+                    return Ok(false);
+                }
+                let delay = if ack.retry_after_ms > 0 {
+                    Duration::from_millis((ack.retry_after_ms as u64).clamp(100, 30_000))
+                } else {
+                    let d = backoff;
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                    d
+                };
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            return Ok(false);
+                        }
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                continue;
+            }
+            Ok(ack) => {
+                warn!(
+                    batch_id = ack.batch_id,
+                    status = ack.status,
+                    reason_code = ack.reason_code,
+                    msg = %ack.message,
+                    "ingest rejected batch; dropping"
+                );
+                return Ok(false);
+            }
             Err(e) => {
                 warn!(error = %e, "batch send failed; reconnecting to ingest server");
             }
@@ -1513,5 +1558,117 @@ mod tests {
             other => panic!("expected literal bearer, got {other:?}"),
         }
         assert!(resolve_bearer(None).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ship_frame_retries_throttled_ack_and_drops_rejected_ack() {
+        use scry_proto::constants::{ACK_REJECTED, PROTOCOL_VERSION_V0, REJECT_BAD_SCHEMA};
+        use scry_proto::framing::{read_frame, write_frame};
+        use scry_proto::generated::{Frame, FrameMsg};
+        use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (rd, wr) = sock.into_split();
+            let mut rd = BufReader::new(rd);
+            let mut wr = BufWriter::new(wr);
+
+            let hello = read_frame::<Frame, _>(&mut rd).await.unwrap();
+            assert!(matches!(hello.msg, FrameMsg::Hello(_)));
+            write_frame(
+                &mut wr,
+                &build::hello_ack(build::HelloAckArgs {
+                    protocol_version: PROTOCOL_VERSION_V0,
+                    writer_id: "test-writer",
+                    session_id: 77,
+                    capabilities: 0,
+                    suggested_batch_bytes: 1024 * 1024,
+                    max_batch_bytes: 4 * 1024 * 1024,
+                    max_inflight_batches: 16,
+                }),
+            )
+            .await
+            .unwrap();
+            wr.flush().await.unwrap();
+
+            // Batch 1 attempt 1 -> ACK_THROTTLED
+            let FrameMsg::Batch(b1_a) = read_frame::<Frame, _>(&mut rd).await.unwrap().msg else {
+                panic!("expected first batch");
+            };
+            write_frame(
+                &mut wr,
+                &build::batch_ack(77, b1_a.batch_id, ACK_THROTTLED, 100, 0, "busy"),
+            )
+            .await
+            .unwrap();
+            wr.flush().await.unwrap();
+
+            // Batch 1 attempt 2 (retried!) -> ACK_ACCEPTED
+            let FrameMsg::Batch(b1_b) = read_frame::<Frame, _>(&mut rd).await.unwrap().msg else {
+                panic!("expected retried batch");
+            };
+            assert_eq!(b1_a.batch_id, b1_b.batch_id);
+            write_frame(
+                &mut wr,
+                &build::batch_ack(77, b1_b.batch_id, ACK_ACCEPTED, 0, 0, ""),
+            )
+            .await
+            .unwrap();
+            wr.flush().await.unwrap();
+
+            // Batch 2 -> ACK_REJECTED
+            let FrameMsg::Batch(b2) = read_frame::<Frame, _>(&mut rd).await.unwrap().msg else {
+                panic!("expected second batch");
+            };
+            write_frame(
+                &mut wr,
+                &build::batch_ack(77, b2.batch_id, ACK_REJECTED, 0, REJECT_BAD_SCHEMA, "bad"),
+            )
+            .await
+            .unwrap();
+            wr.flush().await.unwrap();
+        });
+
+        let mut conn = Client::connect(&addr, [1; 16], "host", SIGNAL_BIT_LOGS, vec![])
+            .await
+            .unwrap();
+        let mut stats = AgentRuntimeStats::default();
+        let (_tx, mut rx) = watch::channel(false);
+
+        let mut f1 = build::batch(build::BatchArgs {
+            session_id: 0,
+            batch_id: 1,
+            signal: Signal::Logs.as_u8(),
+            ts_min_unix_nano: 1,
+            ts_max_unix_nano: 1,
+            record_count: 1,
+            compression: COMPRESSION_ZSTD,
+            uncompressed_size: 4,
+            payload: vec![1, 2, 3, 4],
+        });
+        assert!(ship_frame(&mut conn, &mut f1, &mut stats, &mut rx)
+            .await
+            .unwrap());
+
+        let mut f2 = build::batch(build::BatchArgs {
+            session_id: 0,
+            batch_id: 2,
+            signal: Signal::Logs.as_u8(),
+            ts_min_unix_nano: 2,
+            ts_max_unix_nano: 2,
+            record_count: 1,
+            compression: COMPRESSION_ZSTD,
+            uncompressed_size: 4,
+            payload: vec![5, 6, 7, 8],
+        });
+        assert!(!ship_frame(&mut conn, &mut f2, &mut stats, &mut rx)
+            .await
+            .unwrap());
+
+        server.await.unwrap();
     }
 }

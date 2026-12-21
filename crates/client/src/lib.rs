@@ -413,7 +413,9 @@ impl Client {
         write_frame(&mut self.wr, &build::goodbye(GOODBYE_NORMAL, reason)).await?;
         self.wr.flush().await?;
         self.wr.shutdown().await?;
-        while self.ack_rx.recv().await.is_some() {}
+        while self.ack_rx.recv().await.is_some() {
+            self.inflight = self.inflight.saturating_sub(1);
+        }
         let _ = (&mut self.reader).await;
         info!(unacked = self.inflight, "ingest session closed");
         Ok(())
