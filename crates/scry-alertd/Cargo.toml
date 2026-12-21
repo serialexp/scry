@@ -31,8 +31,10 @@ tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+rcgen = "0.14.12"
 reqwest = { workspace = true }
 tempfile = "3"
+tokio-rustls = "0.26"
 tower = { version = "0.5", features = ["util"] }
 
 [dependencies.hmac]

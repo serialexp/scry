@@ -1,11 +1,10 @@
 use std::{
     collections::HashSet,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     str::FromStr,
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
@@ -17,13 +16,12 @@ use hmac::{Hmac, Mac};
 use object_store::{path::Path as ObjectPath, ObjectStore};
 use scry_alert::{
     canonical_json, is_reserved_header, sha256_hex, AlertStore, AlertStoreError,
-    BuiltInTargetFormat, CompiledJsonTemplate, LogicalSecretId, NotificationTarget,
-    NotificationTargetId, NotificationTargetKind, NotificationTargetProjection, SecretBinding,
-    SecretGenerationRecord, SecretHead, SecretKey, SecretKeyring, TargetFormat, TargetHeader,
-    TargetMutationKind, TargetMutationReceipt, TargetTombstone, TemplateValues,
+    BuiltInTargetFormat, CompiledJsonTemplate, DeliveryOutcome, LogicalSecretId,
+    NotificationTarget, NotificationTargetId, NotificationTargetKind, NotificationTargetProjection,
+    SecretBinding, SecretGenerationRecord, SecretHead, SecretKey, SecretKeyring, TargetFormat,
+    TargetHeader, TargetMutationKind, TargetMutationReceipt, TargetTombstone, TemplateValues,
     ALERT_RECORD_SCHEMA_VERSION, MAX_ENDPOINT_BYTES, MAX_HEADERS, MAX_HEADER_BYTES,
-    MAX_SECRET_BYTES, MAX_TARGET_NAME_BYTES, MAX_TIMEOUT_MILLIS, SIGNATURE_HEADER,
-    SIGNATURE_TIMESTAMP_HEADER,
+    MAX_SECRET_BYTES, MAX_TARGET_NAME_BYTES, MAX_TIMEOUT_MILLIS,
 };
 use scry_cluster::{LeaseGuard, LeaseProvider};
 use serde::{Deserialize, Serialize};
@@ -32,7 +30,12 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{leases::Lease, require_idempotency, ApiError, AppState, PageQuery};
+use crate::{
+    leases::Lease,
+    require_idempotency,
+    transport::{is_public, WebhookRequest},
+    ApiError, AppState, PageQuery,
+};
 
 pub const CURRENT_KEY_ENV: &str = "SCRY_ALERTD_TARGET_KEY_CURRENT";
 pub const PREVIOUS_KEY_ENV: &str = "SCRY_ALERTD_TARGET_KEY_PREVIOUS";
@@ -372,7 +375,11 @@ fn validate_url(value: &str) -> Result<(), ApiError> {
     }
     if let Some(host) = url.host_str() {
         if let Ok(ip) = IpAddr::from_str(host.trim_matches(['[', ']'])) {
-            require_public(ip)?;
+            if !is_public(ip) {
+                return Err(ApiError::BadRequest(
+                    "webhook endpoint is not a public address".into(),
+                ));
+            }
         }
     }
     Ok(())
@@ -796,9 +803,9 @@ async fn delete(
 }
 
 fn render(target: &NotificationTarget, event_id: &str) -> Result<Vec<u8>, ApiError> {
-    render_values(
-        &target.format,
-        TemplateValues {
+    target
+        .format
+        .render(TemplateValues {
             event_id,
             notification_id: event_id,
             transition: "test",
@@ -806,72 +813,10 @@ fn render(target: &NotificationTarget, event_id: &str) -> Result<Vec<u8>, ApiErr
             status: "firing",
             value: "",
             scry_url: "",
-        },
-    )
+        })
+        .map_err(|error| ApiError::BadRequest(error.to_string()))
 }
 
-fn render_values(format: &TargetFormat, values: TemplateValues<'_>) -> Result<Vec<u8>, ApiError> {
-    let value = match format {
-        TargetFormat::BuiltIn {
-            format: BuiltInTargetFormat::GenericJson,
-        } => serde_json::json!({
-            "schema_version": 1,
-            "event_id": values.event_id,
-            "transition": values.transition,
-            "monitor_name": values.monitor_name,
-            "status": values.status,
-            "value": if values.value.is_empty() { None } else { Some(values.value) },
-            "scry_url": values.scry_url,
-        }),
-        TargetFormat::BuiltIn {
-            format: BuiltInTargetFormat::Slack,
-        } => serde_json::json!({
-            "text": format!("Scry {}: {}", values.transition, values.monitor_name),
-            "blocks": [{
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": format!("*{}* — {}", values.monitor_name, values.status),
-                },
-            }],
-            "event_id": values.event_id,
-        }),
-        TargetFormat::BuiltIn {
-            format: BuiltInTargetFormat::CrossNotifier,
-        } => {
-            let resolved = values.transition.eq_ignore_ascii_case("resolved");
-            let mut message = if resolved {
-                "Alert resolved".to_owned()
-            } else {
-                format!("Alert status: {}", values.status)
-            };
-            if !values.value.is_empty() {
-                use std::fmt::Write;
-                write!(message, "\nValue: {}", values.value).expect("String write");
-            }
-            if !values.scry_url.is_empty() {
-                use std::fmt::Write;
-                write!(message, "\n{}", values.scry_url).expect("String write");
-            }
-            serde_json::json!({
-                "id": values.notification_id,
-                "source": "scry",
-                "title": values.monitor_name,
-                "message": message,
-                "status": if resolved { "success" } else { "error" },
-                "lifecycle": if resolved { "resolved" } else { "ongoing" },
-                "duration": if resolved { 0 } else { 5 },
-                "storeOnExpire": true,
-            })
-        }
-        TargetFormat::CustomJson { template } => {
-            return template
-                .render(values)
-                .map_err(|e| ApiError::BadRequest(e.to_string()))
-        }
-    };
-    canonical_json(&value).map_err(|e| ApiError::BadRequest(e.to_string()))
-}
 async fn checked_target(
     state: &AppState,
     headers: &HeaderMap,
@@ -990,56 +935,52 @@ async fn send_under_lease(
         .fence()
         .check()
         .map_err(|error| ApiError::Unavailable(error.to_string()))?;
-    let secret = read_secret(state, target).await?;
-    let event_id = event_id.to_owned();
-    let timestamp = chrono::Utc::now().timestamp().max(0) as u64;
-    let signature = sign(&secret, timestamp, &event_id, body);
-    let started = Instant::now();
-    let result = tokio::time::timeout(
-        Duration::from_millis(target.timeout_millis.into()),
-        state
-            .transport
-            .send(target, &event_id, timestamp, body, &signature),
+    let secret = read_secret(
+        state.store.as_ref(),
+        &state.deployment_id,
+        &state.keyring,
+        target,
     )
-    .await
-    .unwrap_or(Err("timeout"));
-    let duration = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    let response = match result {
-        Ok(status) if (200..300).contains(&status) => TestResult {
-            event_id: event_id.clone(),
-            outcome: "accepted".into(),
-            http_status: Some(status),
-            error_class: None,
-            duration_ms: duration,
-        },
-        Ok(status) if matches!(status, 408 | 425 | 429 | 500..=599) => TestResult {
-            event_id: event_id.clone(),
-            outcome: "retryable_failure".into(),
-            http_status: Some(status),
-            error_class: Some("http_status".into()),
-            duration_ms: duration,
-        },
-        Ok(status) => TestResult {
-            event_id: event_id.clone(),
-            outcome: "permanent_failure".into(),
-            http_status: Some(status),
-            error_class: Some("http_status".into()),
-            duration_ms: duration,
-        },
-        Err(class) => TestResult {
-            event_id: event_id.clone(),
-            outcome: "retryable_failure".into(),
-            http_status: None,
-            error_class: Some(class.into()),
-            duration_ms: duration,
-        },
+    .await?;
+    let timestamp = chrono::Utc::now().timestamp().max(0) as u64;
+    let signature = sign(&secret, timestamp, event_id, body);
+    let started = Instant::now();
+    let result = state
+        .transport
+        .send(WebhookRequest {
+            target,
+            event_id,
+            timestamp,
+            body,
+            signature: &signature,
+        })
+        .await;
+    let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let (outcome, http_status, error_class) = match result {
+        Ok(response) => {
+            let outcome = DeliveryOutcome::from_http_status(response.status);
+            let failed = outcome != DeliveryOutcome::Accepted;
+            (
+                outcome,
+                Some(response.status),
+                failed.then_some("http_status"),
+            )
+        }
+        Err(class) => (DeliveryOutcome::RetryableFailure, None, Some(class)),
+    };
+    let response = TestResult {
+        event_id: event_id.to_owned(),
+        outcome: outcome.as_str().into(),
+        http_status,
+        error_class: error_class.map(Into::into),
+        duration_ms,
     };
     lease
         .fence()
         .check()
         .map_err(|error| ApiError::Unavailable(error.to_string()))?;
     AlertStore::new(state.store.as_ref())
-        .create_record(&test_record_key(&event_id, "result"), &response)
+        .create_record(&test_record_key(event_id, "result"), &response)
         .await
         .map_err(ApiError::Store)?;
     Ok(response)
@@ -1079,6 +1020,24 @@ async fn read_test_result(
         .read_record(&test_record_key(event_id, "result"))
         .await
         .map_err(ApiError::Store)
+}
+
+/// Why a target's signing secret is unusable.
+#[derive(Debug, thiserror::Error)]
+pub enum SecretError {
+    #[error(transparent)]
+    Store(#[from] AlertStoreError),
+    #[error("notification target secret cannot be decrypted")]
+    Undecryptable,
+}
+
+impl From<SecretError> for ApiError {
+    fn from(error: SecretError) -> Self {
+        match error {
+            SecretError::Store(error) => Self::Store(error),
+            SecretError::Undecryptable => undecryptable_secret(),
+        }
+    }
 }
 
 fn undecryptable_secret() -> ApiError {
@@ -1140,50 +1099,51 @@ async fn resolve_secret_lineage(
     Err(corrupt("secret rotation lineage exceeds its bound"))
 }
 
-async fn read_secret(
-    state: &AppState,
+/// The latest rotation of the signing secret `target` references.
+pub async fn read_secret(
+    store: &dyn ObjectStore,
+    deployment_id: &str,
+    keyring: &SecretKeyring,
     target: &NotificationTarget,
-) -> Result<Zeroizing<Vec<u8>>, ApiError> {
-    let store = AlertStore::new(state.store.as_ref());
-    let committed = store
-        .read_secret_generation(
-            target.id,
-            target.logical_secret_id,
-            target.secret_generation,
-        )
-        .await
-        .map_err(ApiError::Store)?
-        .value;
-    let record = if let Some(head) = store
+) -> Result<Zeroizing<Vec<u8>>, SecretError> {
+    let store = AlertStore::new(store);
+    let head = store
         .read_secret_head(target.id, target.logical_secret_id)
-        .await
-        .map_err(ApiError::Store)?
-    {
-        resolve_secret_lineage(
-            &store,
-            &state.deployment_id,
-            target.id,
-            target.logical_secret_id,
-            target.secret_generation,
-            &head.value,
-        )
-        .await
-        .map_err(ApiError::Store)?
-    } else {
-        committed
+        .await?;
+    let record = match head {
+        Some(head) => {
+            resolve_secret_lineage(
+                &store,
+                deployment_id,
+                target.id,
+                target.logical_secret_id,
+                target.secret_generation,
+                &head.value,
+            )
+            .await?
+        }
+        None => {
+            store
+                .read_secret_generation(
+                    target.id,
+                    target.logical_secret_id,
+                    target.secret_generation,
+                )
+                .await?
+                .value
+        }
     };
     let binding = SecretBinding {
-        deployment_id: &state.deployment_id,
+        deployment_id,
         target_id: target.id,
         logical_secret_id: target.logical_secret_id,
         generation: record.generation,
     };
-    state
-        .keyring
+    keyring
         .decrypt(&binding, &record.envelope)
-        .map_err(|_| undecryptable_secret())
+        .map_err(|_| SecretError::Undecryptable)
 }
-fn sign(secret: &[u8], timestamp: u64, event_id: &str, body: &[u8]) -> String {
+pub fn sign(secret: &[u8], timestamp: u64, event_id: &str, body: &[u8]) -> String {
     use std::fmt::Write as _;
 
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts arbitrary key lengths");
@@ -1200,151 +1160,6 @@ fn sign(secret: &[u8], timestamp: u64, event_id: &str, body: &[u8]) -> String {
     out
 }
 
-#[allow(clippy::double_must_use)]
-#[async_trait]
-pub trait WebhookTransport: Send + Sync {
-    async fn send(
-        &self,
-        target: &NotificationTarget,
-        event_id: &str,
-        timestamp: u64,
-        body: &[u8],
-        signature: &str,
-    ) -> Result<u16, &'static str>;
-}
-/// Validate and resolve a webhook URL's target addresses.
-///
-/// IPv4 and IPv6 literals are validated directly without brackets or DNS lookup.
-/// Domain names are resolved via DNS, every returned address is checked against
-/// `require_public`, and all validated addresses are returned for pinning via
-/// `reqwest::ClientBuilder::resolve_to_addrs`.
-async fn resolve_public_webhook_addrs(
-    parsed: &Url,
-    port: u16,
-) -> Result<(Option<String>, Vec<SocketAddr>), &'static str> {
-    match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => {
-            require_public(IpAddr::V4(ip)).map_err(|_| "network_policy")?;
-            Ok((None, vec![SocketAddr::new(IpAddr::V4(ip), port)]))
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            require_public(IpAddr::V6(ip)).map_err(|_| "network_policy")?;
-            Ok((None, vec![SocketAddr::new(IpAddr::V6(ip), port)]))
-        }
-        Some(url::Host::Domain(domain)) => {
-            let addresses = tokio::net::lookup_host((domain, port))
-                .await
-                .map_err(|_| "dns")?
-                .map(|addr| SocketAddr::new(addr.ip(), port))
-                .collect::<Vec<_>>();
-            if addresses.is_empty() {
-                return Err("dns");
-            }
-            for address in &addresses {
-                require_public(address.ip()).map_err(|_| "network_policy")?;
-            }
-            Ok((Some(domain.to_owned()), addresses))
-        }
-        None => Err("invalid_url"),
-    }
-}
-
-pub struct SecureWebhookTransport;
-#[async_trait]
-impl WebhookTransport for SecureWebhookTransport {
-    async fn send(
-        &self,
-        target: &NotificationTarget,
-        event_id: &str,
-        timestamp: u64,
-        body: &[u8],
-        signature: &str,
-    ) -> Result<u16, &'static str> {
-        let NotificationTargetKind::GenericWebhook { url, headers } = &target.kind else {
-            return Err("unsupported_target");
-        };
-        let parsed = Url::parse(url).map_err(|_| "invalid_url")?;
-        let port = parsed.port_or_known_default().ok_or("invalid_url")?;
-        let (resolve_host, addresses) = resolve_public_webhook_addrs(&parsed, port).await?;
-        let mut builder = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .pool_max_idle_per_host(2);
-        if let Some(domain) = resolve_host {
-            builder = builder.resolve_to_addrs(&domain, &addresses);
-        }
-        let client = builder.build().map_err(|_| "client")?;
-        let mut request = client
-            .post(url)
-            .timeout(Duration::from_millis(target.timeout_millis.into()))
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("idempotency-key", event_id)
-            .header(SIGNATURE_TIMESTAMP_HEADER, timestamp)
-            .header(SIGNATURE_HEADER, signature);
-        for item in headers {
-            request = request.header(&item.name, &item.value);
-        }
-        request
-            .body(body.to_vec())
-            .send()
-            .await
-            .map(|r| r.status().as_u16())
-            .map_err(|e| {
-                if e.is_timeout() {
-                    "timeout"
-                } else if e.is_connect() {
-                    "connect"
-                } else {
-                    "transport"
-                }
-            })
-    }
-}
-
-fn require_public(ip: IpAddr) -> Result<(), ApiError> {
-    let public = match ip {
-        IpAddr::V4(v) => {
-            let o = v.octets();
-            !(v.is_private()
-                || v.is_loopback()
-                || v.is_link_local()
-                || v.is_multicast()
-                || v.is_broadcast()
-                || v.is_documentation()
-                || v.is_unspecified()
-                || o[0] == 0
-                || o[0] >= 224
-                || o[0] == 100 && (64..=127).contains(&o[1])
-                || o[0] == 192 && o[1] == 0 && o[2] == 0
-                || o[0] == 198 && (o[1] == 18 || o[1] == 19))
-        }
-        IpAddr::V6(v) => {
-            let value = u128::from_be_bytes(v.octets());
-            let in_prefix = |network: u128, bits: u32| {
-                let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
-                value & mask == network & mask
-            };
-            // Use an explicit stable allow/exclude policy rather than the unstable
-            // `Ipv6Addr::is_global`. Start with global unicast and reject IANA
-            // special-purpose ranges which can otherwise expose local infrastructure.
-            in_prefix(0x2000_0000_0000_0000_0000_0000_0000_0000, 3)
-                && !in_prefix(0x2001_0000_0000_0000_0000_0000_0000_0000, 23)
-                && !in_prefix(0x2001_0db8_0000_0000_0000_0000_0000_0000, 32)
-                && !in_prefix(0x2002_0000_0000_0000_0000_0000_0000_0000, 16)
-                && !in_prefix(0x3fff_0000_0000_0000_0000_0000_0000_0000, 20)
-                && !in_prefix(0x5f00_0000_0000_0000_0000_0000_0000_0000, 16)
-                && !in_prefix(0x2620_004f_8000_0000_0000_0000_0000_0000, 48)
-        }
-    };
-    if public {
-        Ok(())
-    } else {
-        Err(ApiError::BadRequest(
-            "webhook endpoint resolves to a non-public address".into(),
-        ))
-    }
-}
 fn map_missing(error: scry_alert::AlertStoreError) -> ApiError {
     match error {
         scry_alert::AlertStoreError::Missing { .. } => ApiError::NotFound,
@@ -1574,10 +1389,12 @@ mod tests {
         Arc,
     };
 
+    use async_trait::async_trait;
     use object_store::PutPayload;
     use scry_alert::AlertsDb;
 
     use super::*;
+    use crate::transport::{WebhookResponse, WebhookTransport};
 
     struct RecordingTransport {
         calls: AtomicUsize,
@@ -1586,18 +1403,14 @@ mod tests {
 
     #[async_trait]
     impl WebhookTransport for RecordingTransport {
-        async fn send(
-            &self,
-            _target: &NotificationTarget,
-            _event_id: &str,
-            timestamp: u64,
-            _body: &[u8],
-            _signature: &str,
-        ) -> Result<u16, &'static str> {
+        async fn send(&self, request: WebhookRequest<'_>) -> Result<WebhookResponse, &'static str> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.timestamp.store(timestamp, Ordering::SeqCst);
+            self.timestamp.store(request.timestamp, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(50)).await;
-            Ok(204)
+            Ok(WebhookResponse {
+                status: 204,
+                retry_after: None,
+            })
         }
     }
 
@@ -1800,93 +1613,10 @@ mod tests {
     }
 
     #[test]
-    fn keyring_and_network_validation() {
+    fn keyring_entries_need_an_id() {
         let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         assert!(parse_keyring(&format!("new:{key}"), Some(&format!("old:{key}"))).is_ok());
         assert!(parse_keyring(key, None).is_err());
-        let cases = [
-            ("127.0.0.1", false),
-            ("10.0.0.1", false),
-            ("169.254.169.254", false),
-            ("8.8.8.8", true),
-            ("::1", false),
-            ("fc00::1", false),
-            ("fe80::1", false),
-            ("ff00::1", false),
-            ("2001:db8::1", false),
-            ("2001::1", false),
-            ("2002::1", false),
-            ("64:ff9b:1::1", false),
-            ("100::1", false),
-            ("2001:2::1", false),
-            ("2001:10::1", false),
-            ("2001:20::1", false),
-            ("3fff::1", false),
-            ("2606:4700:4700::1111", true),
-        ];
-        for (ip, expected) in cases {
-            assert_eq!(
-                require_public(ip.parse().unwrap()).is_ok(),
-                expected,
-                "{ip}"
-            );
-        }
-    }
-    #[test]
-    fn cross_notifier_format_matches_its_notification_contract() {
-        let format = TargetFormat::BuiltIn {
-            format: BuiltInTargetFormat::CrossNotifier,
-        };
-        let firing: serde_json::Value = serde_json::from_slice(
-            &render_values(
-                &format,
-                TemplateValues {
-                    event_id: "delivery-1",
-                    notification_id: "monitor-1-group-default",
-                    transition: "firing",
-                    monitor_name: "API errors",
-                    status: "firing",
-                    value: "17",
-                    scry_url: "https://scry.example/alerts/monitor-1",
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            firing,
-            serde_json::json!({
-                "id": "monitor-1-group-default",
-                "source": "scry",
-                "title": "API errors",
-                "message": "Alert status: firing\nValue: 17\nhttps://scry.example/alerts/monitor-1",
-                "status": "error",
-                "lifecycle": "ongoing",
-                "duration": 5,
-                "storeOnExpire": true,
-            })
-        );
-
-        let resolved: serde_json::Value = serde_json::from_slice(
-            &render_values(
-                &format,
-                TemplateValues {
-                    event_id: "delivery-2",
-                    notification_id: "monitor-1-group-default",
-                    transition: "resolved",
-                    monitor_name: "API errors",
-                    status: "inactive",
-                    value: "",
-                    scry_url: "",
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(resolved["id"], "monitor-1-group-default");
-        assert_eq!(resolved["lifecycle"], "resolved");
-        assert_eq!(resolved["status"], "success");
-        assert_eq!(resolved["duration"], 0);
     }
 
     #[test]
@@ -2251,31 +1981,5 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.status_and_message().0, StatusCode::CONFLICT);
-    }
-
-    #[tokio::test]
-    async fn resolve_public_webhook_addrs_handles_ipv6_literals_without_brackets() {
-        // Public global-unicast IPv6 literal succeeds without hitting DNS.
-        let public_v6 = Url::parse("https://[2606:4700:4700::1111]:8443/hook").unwrap();
-        let (domain, addrs) = resolve_public_webhook_addrs(&public_v6, 8443)
-            .await
-            .unwrap();
-        assert_eq!(domain, None);
-        assert_eq!(
-            addrs,
-            vec![SocketAddr::new(
-                "2606:4700:4700::1111".parse::<IpAddr>().unwrap(),
-                8443
-            )]
-        );
-
-        // Loopback IPv6 literal is rejected by network_policy, not DNS.
-        let loopback_v6 = Url::parse("https://[::1]/hook").unwrap();
-        assert_eq!(
-            resolve_public_webhook_addrs(&loopback_v6, 443)
-                .await
-                .unwrap_err(),
-            "network_policy"
-        );
     }
 }

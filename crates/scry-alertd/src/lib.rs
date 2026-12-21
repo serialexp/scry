@@ -4,6 +4,7 @@ mod projection;
 mod scheduler;
 mod singleton;
 mod targets;
+mod transport;
 
 use std::{path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 
@@ -202,7 +203,7 @@ pub async fn run(args: Args) -> Result<()> {
                 query_targets: query_targets.clone(),
                 deployment_id: manifest.deployment_id.clone(),
                 keyring,
-                transport: Arc::new(targets::SecureWebhookTransport),
+                transport: Arc::new(transport::SecureWebhookTransport::default()),
                 leases: leases.clone(),
                 _local_lock: Arc::new(local_lock),
             };
@@ -421,7 +422,7 @@ struct AppState {
     query_targets: Arc<Vec<QueryTarget>>,
     deployment_id: String,
     keyring: Arc<scry_alert::SecretKeyring>,
-    transport: Arc<dyn targets::WebhookTransport>,
+    transport: Arc<dyn transport::WebhookTransport>,
     leases: Leases,
     _local_lock: Arc<Option<singleton::SingletonLock>>,
 }
@@ -450,7 +451,7 @@ fn control_state_for_test(
         query_targets: Arc::new(query_targets),
         deployment_id,
         keyring: Arc::new(keyring),
-        transport: Arc::new(targets::SecureWebhookTransport),
+        transport: Arc::new(transport::SecureWebhookTransport::default()),
         leases: Leases::local(),
         _local_lock: Arc::new(None),
     })
@@ -1063,7 +1064,7 @@ mod tests {
                 targets::parse_keyring("test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", None)
                     .unwrap(),
             ),
-            transport: Arc::new(targets::SecureWebhookTransport),
+            transport: Arc::new(transport::SecureWebhookTransport::default()),
             leases: Leases::local(),
             _local_lock: Arc::new(None),
         };
