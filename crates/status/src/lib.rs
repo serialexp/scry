@@ -4,7 +4,7 @@ use std::{
     borrow::Cow,
     future::Future,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -12,7 +12,12 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Semaphore,
 };
+
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 use tracing::{info, warn};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -32,6 +37,7 @@ pub trait LocalStatus: Send + Sync + 'static {
     fn snapshot(&self) -> StatusSnapshot;
 }
 
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait FleetSource: Send + Sync + 'static {
     fn source(&self) -> &'static str {
@@ -90,19 +96,32 @@ where
         fleet,
         self_id,
     });
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((socket, _)) => {
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        warn!("status connection limit reached; rejecting client");
+                        drop(socket);
+                        continue;
+                    };
                     let state = state.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(error) = handle_http(socket, state).await {
                             tracing::debug!(%error, "status connection ended with error");
                         }
                     });
                 }
-                Err(error) => warn!(%error, "status accept failed"),
+                Err(error) => {
+                    warn!(%error, "status accept failed");
+                    tokio::select! {
+                        _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                        _ = &mut shutdown => break,
+                    }
+                }
             },
             _ = &mut shutdown => break,
         }
@@ -114,16 +133,21 @@ async fn handle_http(mut socket: TcpStream, state: Arc<StatusState>) -> Result<(
     const MAX_REQUEST_BYTES: usize = 8 * 1024;
     let mut request = Vec::with_capacity(256);
     let mut chunk = [0_u8; 1024];
-    while request.len() < MAX_REQUEST_BYTES && find_subslice(&request, b"\r\n\r\n").is_none() {
-        let read = socket
-            .read(&mut chunk)
-            .await
-            .context("reading HTTP request")?;
-        if read == 0 {
-            break;
+    tokio::time::timeout(CONNECTION_IO_TIMEOUT, async {
+        while request.len() < MAX_REQUEST_BYTES && find_subslice(&request, b"\r\n\r\n").is_none() {
+            let read = socket
+                .read(&mut chunk)
+                .await
+                .context("reading HTTP request")?;
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
         }
-        request.extend_from_slice(&chunk[..read]);
-    }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("reading HTTP request timed out")??;
     let (method, path) = parse_request_line(&request);
     let (status, content_type, body): (&str, &str, Cow<'static, str>) = match (method, path) {
         (Some("GET"), Some("/")) => (
@@ -131,11 +155,12 @@ async fn handle_http(mut socket: TcpStream, state: Arc<StatusState>) -> Result<(
             "text/html; charset=utf-8",
             Cow::Borrowed(FLEET_HTML),
         ),
-        (Some("GET"), Some("/stats.json")) => (
-            "200 OK",
-            "application/json",
-            Cow::Owned(state.stats_json().await),
-        ),
+        (Some("GET"), Some("/stats.json")) => {
+            let body = tokio::time::timeout(CONNECTION_IO_TIMEOUT, state.stats_json())
+                .await
+                .context("building /stats.json timed out")?;
+            ("200 OK", "application/json", Cow::Owned(body))
+        }
         (Some("GET"), Some(_)) => (
             "404 Not Found",
             "text/plain; charset=utf-8",
@@ -153,9 +178,9 @@ async fn handle_http(mut socket: TcpStream, state: Arc<StatusState>) -> Result<(
         ),
     };
     let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}", body.len());
-    socket
-        .write_all(response.as_bytes())
+    tokio::time::timeout(CONNECTION_IO_TIMEOUT, socket.write_all(response.as_bytes()))
         .await
+        .context("writing HTTP response timed out")?
         .context("writing HTTP response")?;
     let _ = socket.shutdown().await;
     Ok(())
