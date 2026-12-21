@@ -297,22 +297,26 @@ impl WorkerAuthenticator {
 
         let replay_key = (hello.coordinator_id, hello.nonce);
         let mut replay = self.replay.lock().expect("worker replay mutex poisoned");
-        replay.seen.retain(|_, expiry| *expiry >= now_unix_ms);
-        let live = replay.seen.clone();
-        replay.order.retain(|key| live.contains_key(key));
-        if replay.seen.contains_key(&replay_key) {
+        let ReplayState { seen, order } = &mut *replay;
+        seen.retain(|_, expiry| *expiry >= now_unix_ms);
+        order.retain(|key| seen.contains_key(key));
+        if seen.contains_key(&replay_key) {
             return Err(AuthError::Replay);
         }
-        while replay.order.len() >= self.replay_capacity {
-            if let Some(oldest) = replay.order.pop_front() {
-                replay.seen.remove(&oldest);
+        while order.len() >= self.replay_capacity {
+            if let Some(oldest) = order.pop_front() {
+                seen.remove(&oldest);
             }
         }
-        replay.order.push_back(replay_key);
-        replay.seen.insert(
-            replay_key,
-            now_unix_ms.saturating_add(self.maximum_clock_skew_ms),
-        );
+        order.push_back(replay_key);
+        // Keep the nonce until `hello.timestamp_unix_ms + skew` (not `now + skew`)
+        // so a client with a fast clock (`timestamp = now + skew`) cannot replay
+        // the same ClientHello after `now + skew` while `abs_diff <= skew` still holds.
+        let expiry = hello
+            .timestamp_unix_ms
+            .saturating_add(self.maximum_clock_skew_ms)
+            .max(now_unix_ms.saturating_add(self.maximum_clock_skew_ms));
+        seen.insert(replay_key, expiry);
         drop(replay);
 
         let mut worker_nonce = [0; NONCE_BYTES];
@@ -1172,7 +1176,7 @@ mod tests {
         );
         assert!(!admission.release([9; 16], first.token));
         assert!(admission.release([1; 16], first.token));
-        assert!(admission.release([1; 16], first.token) == false);
+        assert!(!admission.release([1; 16], first.token));
         assert_eq!(admission.available_slots(), 1);
         assert_eq!(admission.available_memory_units(), 4);
     }
@@ -1248,5 +1252,24 @@ mod tests {
             WorkerAdmission::new(Semaphore::MAX_PERMITS + 1, 1, 1, 1),
             Err(ReservationDecline::Invalid)
         ));
+    }
+
+    #[test]
+    fn fast_clock_client_cannot_replay_after_server_now_plus_skew() {
+        let auth = WorkerAuthenticator::new([2; 16], "test", key(), None, 100, 8).unwrap();
+        let mut fast = hello();
+        fast.timestamp_unix_ms = 1_100;
+        sign_client_hello(&key(), &mut fast);
+
+        // First handshake arrives while server clock is 1_000 (client is +100ms ahead).
+        auth.authenticate(&fast, 1_000).unwrap();
+
+        // At server time 1_150, |1_150 - 1_100| = 50 <= 100, so the timestamp is still
+        // within skew even though 1_150 > initial_now + skew (1_100). Replay must still
+        // be rejected until timestamp + skew (1_200) has passed.
+        assert_eq!(auth.authenticate(&fast, 1_150), Err(AuthError::Replay));
+        assert_eq!(auth.authenticate(&fast, 1_200), Err(AuthError::Replay));
+        // Once server time passes 1_200, timestamp is rejected as Stale.
+        assert_eq!(auth.authenticate(&fast, 1_201), Err(AuthError::Stale));
     }
 }
