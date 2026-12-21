@@ -334,10 +334,17 @@ async fn reconnect_restamps_new_session_id() {
         "batch 1 stamped with session 111"
     );
 
-    // The server has now closed connection #1. Give the client's reader task a
-    // moment to observe EOF and drop its ack channel, then confirm the next
-    // send is detected as a lost connection rather than silently swallowed.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The server now closes connection #1. Wait until the client's reader task
+    // has observed EOF and dropped its ack channel (a timeout only guards
+    // against hanging), then confirm the next send is detected as a lost
+    // connection rather than silently swallowed.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !client.connection_closed() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client must observe the server closing connection #1");
     let mut f2 = test_batch(2);
     assert!(
         client.send_batch_stamped(&mut f2).await.is_err(),

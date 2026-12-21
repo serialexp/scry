@@ -295,6 +295,15 @@ impl Client {
         self.session_id
     }
 
+    /// Whether the reader task has observed the server ending this session
+    /// (EOF, `Goodbye`, or an `Error` frame). Once true, the next send fails
+    /// and the caller should [`Client::reconnect`]. A `false` result is no
+    /// liveness guarantee: a close the reader has not yet seen still lets one
+    /// send through into the half-open socket.
+    pub fn connection_closed(&self) -> bool {
+        self.reader.is_finished()
+    }
+
     pub fn supports_agent_status(&self) -> bool {
         self.capabilities & CAP_AGENT_STATUS != 0
     }
