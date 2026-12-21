@@ -95,14 +95,26 @@ impl SigV4Signer {
             .context("building SigV4 signing params")?
             .into();
 
-        // Snapshot the request's headers + body for the signable view. The body
-        // is always in-memory here (serialized JSON / NDJSON, or empty), so
-        // `Body::as_bytes` returns `Some`.
-        let body = req
-            .body()
-            .and_then(|b| b.as_bytes())
-            .unwrap_or(&[])
-            .to_vec();
+        // Strip any prior SigV4 headers so re-signing a retried request never
+        // signs over stale `authorization`/`x-amz-*` headers.
+        for stale in [
+            "authorization",
+            "x-amz-date",
+            "x-amz-security-token",
+            "x-amz-content-sha256",
+        ] {
+            req.headers_mut().remove(stale);
+        }
+
+        // Snapshot the request's headers + body for the signable view. Fail
+        // explicitly on streaming bodies instead of silently signing `&[]`.
+        let body = match req.body() {
+            None => Vec::new(),
+            Some(b) => b
+                .as_bytes()
+                .context("cannot SigV4-sign a streaming HTTP request body")?
+                .to_vec(),
+        };
         let headers: Vec<(String, String)> = req
             .headers()
             .iter()
@@ -225,6 +237,63 @@ mod tests {
         assert!(
             auth.contains("/eu-west-1/aoss/aws4_request"),
             "scope: {auth}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resigning_strips_stale_sigv4_headers_and_streaming_body_errors() {
+        let creds_a = Credentials::new(
+            "AKIDOLD",
+            "oldsecret",
+            Some("old-token".into()),
+            None,
+            "test",
+        );
+        let signer_a = SigV4Signer::new(
+            SharedCredentialsProvider::new(creds_a),
+            "us-east-1".to_string(),
+            "es".to_string(),
+        );
+        let creds_b = Credentials::new("AKIDNEW", "newsecret", None, None, "test");
+        let signer_b = SigV4Signer::new(
+            SharedCredentialsProvider::new(creds_b),
+            "us-east-1".to_string(),
+            "es".to_string(),
+        );
+
+        let client = reqwest::Client::new();
+        let mut req = client
+            .post("https://search-foo.us-east-1.es.amazonaws.com/_bulk")
+            .body("{\"body\":\"hi\"}\n")
+            .build()
+            .unwrap();
+        signer_a.sign(&mut req).await.unwrap();
+        assert!(req.headers().contains_key("x-amz-security-token"));
+
+        signer_b.sign(&mut req).await.unwrap();
+        assert!(!req.headers().contains_key("x-amz-security-token"));
+        let auth = req
+            .headers()
+            .get("authorization")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(auth.contains("Credential=AKIDNEW/"), "credential: {auth}");
+        assert!(
+            !auth.contains("x-amz-security-token"),
+            "stale header signed: {auth}"
+        );
+
+        let file = tokio::fs::File::open("/dev/null").await.unwrap();
+        let mut streaming_req = client
+            .post("https://search-foo.us-east-1.es.amazonaws.com/_bulk")
+            .body(reqwest::Body::from(file))
+            .build()
+            .unwrap();
+        let err = signer_b.sign(&mut streaming_req).await.unwrap_err();
+        assert!(
+            err.to_string().contains("streaming"),
+            "unexpected error: {err:#}"
         );
     }
 }
