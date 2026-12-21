@@ -63,9 +63,23 @@ pub struct Args {
 /// Reconcile + list (one-shot), or run as a periodic reconciler sidecar
 /// (`--interval`).
 pub async fn run(args: Args) -> Result<()> {
-    let cfg = ObjStoreConfig::from_env()
-        .context("loading SCRY_OBJSTORE_* env (try `source docker/seaweedfs/.env`)")?;
-    let bucket = cfg.bucket.clone();
+    let cfg = if args.no_reconcile {
+        ObjStoreConfig::from_env().ok()
+    } else {
+        Some(
+            ObjStoreConfig::from_env()
+                .context("loading SCRY_OBJSTORE_* env (try `source docker/seaweedfs/.env`)")?,
+        )
+    };
+    let bucket = cfg
+        .as_ref()
+        .map(|c| c.bucket.clone())
+        .or_else(|| {
+            std::env::var("SCRY_OBJSTORE_BUCKET")
+                .ok()
+                .filter(|b| !b.trim().is_empty())
+        })
+        .unwrap_or_else(|| "local".to_string());
 
     let catalog = Catalog::open(&args.catalog, &bucket)
         .with_context(|| format!("opening catalog at {}", args.catalog.display()))?;
@@ -75,7 +89,10 @@ pub async fn run(args: Args) -> Result<()> {
     // newly-flushed blocks. Never returns; the one-shot listing below is the
     // non-`--interval` path.
     if let Some(secs) = args.interval {
-        let store = open_objstore(&cfg).await?;
+        let cfg = cfg
+            .as_ref()
+            .expect("--interval conflicts with --no-reconcile");
+        let store = open_objstore(cfg).await?;
         let period = Duration::from_secs(secs.max(1));
         tracing::info!(
             interval_secs = secs,
@@ -114,7 +131,8 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     if !args.no_reconcile {
-        let store = open_objstore(&cfg).await?;
+        let cfg = cfg.as_ref().expect("cfg loaded when reconciling");
+        let store = open_objstore(cfg).await?;
         let report = catalog.reconcile_from_bucket(store.as_ref()).await?;
         eprintln!(
             "reconcile: seen={} inserted={} already_present={} failed={} unapplied={}",

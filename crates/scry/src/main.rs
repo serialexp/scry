@@ -78,6 +78,7 @@ async fn main() -> Result<()> {
     // Single tracing init for the whole binary (was duplicated in every
     // per-role main). RUST_LOG selects filters; default INFO.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
