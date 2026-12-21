@@ -35,7 +35,7 @@ use scry_tail::{dial_subscribe_with_capabilities, TailFrame};
 use scry_valkey::{discover_tail_endpoints, ValkeyClient};
 use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tracing::{debug, info, warn};
 
 /// Bound on records buffered from all upstreams toward one client. Full ⇒ the
@@ -43,6 +43,28 @@ use tracing::{debug, info, warn};
 /// memory unbounded (best-effort — the ingester tap already drops on its side).
 const RELAY_CHANNEL_CAP: usize = 8192;
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+const WRITE_DEADLINE: Duration = Duration::from_secs(15);
+
+/// RAII guard that aborts every tracked upstream task on drop, ensuring
+/// cancellation or shutdown never leaks upstream ingester connections.
+struct UpstreamsGuard(HashMap<String, tokio::task::JoinHandle<()>>);
+
+impl Drop for UpstreamsGuard {
+    fn drop(&mut self) {
+        for (_, h) in self.0.drain() {
+            h.abort();
+        }
+    }
+}
+
+/// RAII guard that aborts a single spawned helper task on drop.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Accept tail-client connections on `listen` and serve each until it hangs up
 /// or `shutdown` fires. `valkey` is cloned per connection for discovery; `None`
@@ -59,12 +81,17 @@ pub async fn serve_tail_relay(
         .with_context(|| format!("binding tail-relay listener on {listen}"))?;
     info!(%listen, max_connections = max_connections.max(1), "live-tail front-door ready");
     let permits = Arc::new(Semaphore::new(max_connections.max(1)));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
 
     tokio::pin!(shutdown);
     loop {
+        while tasks.try_join_next().is_some() {}
         tokio::select! {
             _ = &mut shutdown => {
                 info!("tail-relay shutting down");
+                let _ = shutdown_tx.send(true);
+                tasks.abort_all();
                 return Ok(());
             }
             accepted = listener.accept() => {
@@ -75,14 +102,15 @@ pub async fn serve_tail_relay(
                 let permit = match permits.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
-                        tokio::spawn(reject_overloaded_tail(stream));
+                        tasks.spawn(reject_overloaded_tail(stream));
                         continue;
                     }
                 };
                 let valkey = valkey.clone();
-                tokio::spawn(async move {
+                let conn_shutdown = shutdown_rx.clone();
+                tasks.spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = serve_conn(stream, peer, valkey, rediscover).await {
+                    if let Err(e) = serve_conn(stream, peer, valkey, rediscover, conn_shutdown).await {
                         warn!(%peer, error = %format!("{e:#}"), "tail-relay connection ended with error");
                     }
                 });
@@ -94,15 +122,18 @@ pub async fn serve_tail_relay(
 async fn reject_overloaded_tail(stream: TcpStream) {
     let (_rd, wr) = stream.into_split();
     let mut wr = BufWriter::new(wr);
-    let _ = write_frame(
-        &mut wr,
-        &build::error(
-            scry_proto::constants::ERR_OVERLOADED,
-            "tail relay is saturated; retry",
-        ),
-    )
+    let _ = tokio::time::timeout(HANDSHAKE_DEADLINE, async {
+        let _ = write_frame(
+            &mut wr,
+            &build::error(
+                scry_proto::constants::ERR_OVERLOADED,
+                "tail relay is saturated; retry",
+            ),
+        )
+        .await;
+        let _ = wr.flush().await;
+    })
     .await;
-    let _ = wr.flush().await;
 }
 
 /// One tail-client connection: handshake, read the `Subscribe`, then either
@@ -112,6 +143,7 @@ async fn serve_conn(
     peer: SocketAddr,
     valkey: Option<ValkeyClient>,
     rediscover: Duration,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     stream.set_nodelay(true).ok();
     let (rd, wr) = stream.into_split();
@@ -150,24 +182,30 @@ async fn serve_conn(
         let _ = wr.flush().await;
         return Ok(());
     }
-    write_frame(
-        &mut wr,
-        &build::hello_ack(build::HelloAckArgs {
-            protocol_version: PROTOCOL_VERSION_V0,
-            writer_id: "scry-queryd-tail",
-            session_id: 1,
-            capabilities: CAP_STRUCTURED_METRICS_TAIL,
-            suggested_batch_bytes: 0,
-            max_batch_bytes: 0,
-            max_inflight_batches: 0,
-        }),
-    )
-    .await?;
-    wr.flush().await?;
+    tokio::time::timeout(HANDSHAKE_DEADLINE, async {
+        write_frame(
+            &mut wr,
+            &build::hello_ack(build::HelloAckArgs {
+                protocol_version: PROTOCOL_VERSION_V0,
+                writer_id: "scry-queryd-tail",
+                session_id: 1,
+                capabilities: CAP_STRUCTURED_METRICS_TAIL,
+                suggested_batch_bytes: 0,
+                max_batch_bytes: 0,
+                max_inflight_batches: 0,
+            }),
+        )
+        .await?;
+        wr.flush().await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("timed out writing HelloAck")??;
 
     // ── Expect a Subscribe. ──
-    let sub = match read_frame::<Frame, _>(&mut rd)
+    let sub = match tokio::time::timeout(HANDSHAKE_DEADLINE, read_frame::<Frame, _>(&mut rd))
         .await
+        .context("timed out reading Subscribe")?
         .context("reading Subscribe")?
         .msg
     {
@@ -238,13 +276,14 @@ async fn serve_conn(
     info!(%peer, matchers = specs.len(), "tail relay: fanning in from discovered ingesters");
     relay(
         peer,
-        &mut rd,
+        rd,
         &mut wr,
         valkey,
         Arc::new(specs),
         rediscover,
         signal,
         upstream_capabilities,
+        shutdown,
     )
     .await
 }
@@ -252,9 +291,10 @@ async fn serve_conn(
 /// The fan-in loop: rediscover ingesters on a tick, keep one upstream
 /// `dial_subscribe` per live address, and forward every record downstream until
 /// the client hangs up.
+#[allow(clippy::too_many_arguments)]
 async fn relay<R, W>(
     peer: SocketAddr,
-    rd: &mut R,
+    mut rd: R,
     wr: &mut W,
     valkey: ValkeyClient,
     matchers: Arc<Vec<String>>,
@@ -263,21 +303,42 @@ async fn relay<R, W>(
     // and the reply frame type follows from it.
     signal: u8,
     upstream_capabilities: u32,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<()>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let (tx, mut rx) = mpsc::channel::<TailFrame>(RELAY_CHANNEL_CAP);
-    // addr → upstream task. We keep a `tx` clone alive here, so `rx` never
-    // closes while the client is connected even with zero upstreams.
-    let mut upstreams: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    // addr → upstream task. Wrapped in UpstreamsGuard so every upstream is
+    // aborted even on task cancellation or shutdown.
+    let mut upstreams = UpstreamsGuard(HashMap::new());
+
+    // Dedicated client-reader task so `read_frame` is never polled inside
+    // `tokio::select!` (where dropping it mid-frame would desync the stream).
+    let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let _reader_guard = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            match read_frame::<Frame, _>(&mut rd).await {
+                Ok(f) if matches!(f.msg, FrameMsg::Goodbye(_)) => break,
+                Ok(_) => {}      // ignore any other frame on a tail conn
+                Err(_) => break, // EOF / framing error → hangup
+            }
+        }
+        let _ = closed_tx.send(());
+    }));
 
     let mut tick = tokio::time::interval(rediscover.max(Duration::from_millis(250)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let result = loop {
+    loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
         tokio::select! {
+            _ = shutdown.changed() => {
+                return Ok(());
+            }
             // Downstream: record → frame → client.
             rec = rx.recv() => {
                 match rec {
@@ -310,11 +371,17 @@ where
                                 m.point,
                             ),
                         };
-                        if write_frame(wr, &frame).await.is_err() || wr.flush().await.is_err() {
-                            break Ok(()); // client gone
+                        let write_ok = tokio::time::timeout(WRITE_DEADLINE, async {
+                            write_frame(wr, &frame).await?;
+                            wr.flush().await?;
+                            Ok::<(), anyhow::Error>(())
+                        })
+                        .await;
+                        if !matches!(write_ok, Ok(Ok(()))) {
+                            return Ok(()); // client gone or stalled
                         }
                     }
-                    None => break Ok(()), // unreachable while `tx` held, but safe
+                    None => return Ok(()), // unreachable while `tx` held, but safe
                 }
             }
             // Periodic rediscovery: reconcile the upstream set.
@@ -322,7 +389,7 @@ where
                 match discover_tail_endpoints(&valkey).await {
                     Ok(addrs) => reconcile(
                         &addrs,
-                        &mut upstreams,
+                        &mut upstreams.0,
                         &tx,
                         &matchers,
                         signal,
@@ -331,22 +398,12 @@ where
                     Err(e) => warn!(%peer, error = %e, "tail rediscovery failed; keeping current upstreams"),
                 }
             }
-            // Watch the client read half so a hangup/Goodbye tears us down.
-            r = read_frame::<Frame, _>(rd) => {
-                match r {
-                    Ok(f) if matches!(f.msg, FrameMsg::Goodbye(_)) => break Ok(()),
-                    Ok(_) => {} // ignore any other frame on a tail conn
-                    Err(_) => break Ok(()), // EOF / framing error → hangup
-                }
+            // Watch the cancel-safe oneshot from the dedicated client reader task.
+            _ = &mut closed_rx => {
+                return Ok(());
             }
         }
-    };
-
-    // Tear down every upstream (their socket close deregisters at each ingester).
-    for (_, h) in upstreams {
-        h.abort();
     }
-    result
 }
 
 /// Bring the live upstream set in line with the discovered addresses: prune
