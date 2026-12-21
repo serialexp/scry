@@ -23,8 +23,7 @@ use tracing::{info, warn};
 use crate::{
     metrics::{GatewayMetrics, SinkKind, SinkReporter},
     sink::{
-        spawn_required_sink, DeliveryUnavailable, Fanout, RequiredDelivery, SinkHandle,
-        DELIVERY_TIMEOUT,
+        spawn_required_sink, DeliveryError, Fanout, RequiredDelivery, SinkHandle, DELIVERY_TIMEOUT,
     },
 };
 
@@ -75,35 +74,39 @@ impl ScrySink {
 
     /// Drain the queue until it closes, shipping each item upstream.
     async fn run(mut self, mut rx: mpsc::Receiver<RequiredDelivery>) {
-        while let Some(RequiredDelivery { item, mut receipt }) = rx.recv().await {
+        while let Some(RequiredDelivery { item, receipt }) = rx.recv().await {
             if receipt.is_closed() {
                 continue;
             }
             let gateway_signal = item.signal();
-            let result = tokio::select! {
-                result = timeout(DELIVERY_TIMEOUT, self.send(&item, gateway_signal)) => {
-                    match result {
-                        Ok(result) => result,
-                        Err(error) => {
-                            self.client = None;
-                            Err(error.into())
-                        }
-                    }
-                }
-                () = receipt.closed() => {
-                    // A cancelled send may have written part or all of a frame.
+            // Do not cancel an in-flight `send()` when a single inbound HTTP
+            // caller disconnects: cancelling mid-write forces tearing down the
+            // shared upstream TCP session for every other client. Items whose
+            // callers disconnected while queued are already skipped above, and
+            // `DELIVERY_TIMEOUT` bounds every in-flight send.
+            let outcome = match timeout(DELIVERY_TIMEOUT, self.send(&item, gateway_signal)).await {
+                Ok(result) => result,
+                Err(error) => {
                     self.client = None;
-                    Err(anyhow::anyhow!("inbound stopped waiting for delivery"))
+                    Err(SendFailure::Unavailable(error.into()))
                 }
             };
-            let result = result.map_err(|e| {
-                self.reporter.failed(gateway_signal);
-                warn!(error = %e, signal = gateway_signal.name(), "scry sink could not confirm delivery");
-                DeliveryUnavailable
-            });
-            if result.is_ok() {
-                self.reporter.delivered(gateway_signal);
-            }
+            let result = match outcome {
+                Ok(()) => {
+                    self.reporter.delivered(gateway_signal);
+                    Ok(())
+                }
+                Err(SendFailure::Rejected(e)) => {
+                    self.reporter.failed(gateway_signal);
+                    warn!(error = %e, signal = gateway_signal.name(), "scry sink rejected invalid batch");
+                    Err(DeliveryError::Rejected(e.to_string()))
+                }
+                Err(SendFailure::Unavailable(e)) => {
+                    self.reporter.failed(gateway_signal);
+                    warn!(error = %e, signal = gateway_signal.name(), "scry sink could not confirm delivery");
+                    Err(DeliveryError::Unavailable)
+                }
+            };
             let _ = receipt.send(result);
         }
         info!("scry sink worker exiting (queue closed)");
@@ -113,15 +116,20 @@ impl ScrySink {
         &mut self,
         item: &Fanout,
         gateway_signal: crate::metrics::GatewaySignal,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), SendFailure> {
         // Lazy connect comes before capability-dependent encoding. HelloAck can
         // change after any reconnect, so retaining the logical fan-out item is
         // what prevents an SL2 payload from being sent to a downgraded peer.
         self.reporter.attempt(gateway_signal);
         if self.client.is_none() {
-            self.client = Some(self.connect().await.inspect_err(|_| {
-                self.reporter.attempt_failed(gateway_signal);
-            })?);
+            self.client = Some(
+                self.connect()
+                    .await
+                    .inspect_err(|_| {
+                        self.reporter.attempt_failed(gateway_signal);
+                    })
+                    .map_err(SendFailure::Unavailable)?,
+            );
         }
 
         let batch_id = self.batch_id;
@@ -133,7 +141,7 @@ impl ScrySink {
             client.supports_structured_metrics(),
             batch_id,
         )?
-        .ok_or_else(|| anyhow::anyhow!("empty batch"))?;
+        .ok_or_else(|| SendFailure::Rejected(anyhow::anyhow!("empty batch")))?;
         if let Ok(ack) = self
             .client
             .as_mut()
@@ -153,7 +161,7 @@ impl ScrySink {
         if let Err(e) = self.client.as_mut().unwrap().reconnect().await {
             self.reporter.attempt_failed(gateway_signal);
             self.client = None;
-            return Err(e);
+            return Err(SendFailure::Unavailable(e));
         }
         info!("reconnected to upstream ingest server");
         let client = self.client.as_ref().unwrap();
@@ -163,34 +171,42 @@ impl ScrySink {
             client.supports_structured_metrics(),
             batch_id,
         )?
-        .ok_or_else(|| anyhow::anyhow!("empty batch"))?;
+        .ok_or_else(|| SendFailure::Rejected(anyhow::anyhow!("empty batch")))?;
         let resend = self
             .client
             .as_mut()
             .unwrap()
             .send_batch_confirmed(&mut frame)
             .await;
-        if resend.is_err() {
-            self.reporter.attempt_failed(gateway_signal);
-            self.client = None;
+        match resend {
+            Ok(ack) => self.check_ack(ack, gateway_signal),
+            Err(e) => {
+                self.reporter.attempt_failed(gateway_signal);
+                self.client = None;
+                Err(SendFailure::Unavailable(e))
+            }
         }
-        self.check_ack(resend?, gateway_signal)
     }
 
     fn check_ack(
         &self,
         ack: scry_proto::generated::BatchAck,
         signal: crate::metrics::GatewaySignal,
-    ) -> anyhow::Result<()> {
-        if ack.status != ACK_ACCEPTED {
-            self.reporter.attempt_failed(signal);
-            anyhow::bail!(
-                "upstream did not accept batch (status {}, reason {})",
-                ack.status,
-                ack.reason_code
-            );
+    ) -> Result<(), SendFailure> {
+        if ack.status == ACK_ACCEPTED {
+            return Ok(());
         }
-        Ok(())
+        self.reporter.attempt_failed(signal);
+        let err = anyhow::anyhow!(
+            "upstream did not accept batch (status {}, reason {})",
+            ack.status,
+            ack.reason_code
+        );
+        if ack.status == scry_proto::constants::ACK_REJECTED {
+            Err(SendFailure::Rejected(err))
+        } else {
+            Err(SendFailure::Unavailable(err))
+        }
     }
 
     /// Open a fresh session to the upstream ingest server.
@@ -238,18 +254,34 @@ impl EncodedBatch<'_> {
     }
 }
 
+#[derive(Debug)]
+enum SendFailure {
+    Unavailable(anyhow::Error),
+    Rejected(anyhow::Error),
+}
+
+impl std::fmt::Display for SendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(e) | Self::Rejected(e) => std::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
 /// Encode a fanned-out item under the current session's negotiated capabilities.
 fn encode_item(
     item: &Fanout,
     supports_logs_v2: bool,
     supports_structured_metrics: bool,
     batch_id: u64,
-) -> anyhow::Result<Option<scry_proto::Frame>> {
+) -> Result<Option<scry_proto::Frame>, SendFailure> {
     let encoded = match item {
         Fanout::Logs(b) => match &b.canonical {
             Some(canonical) => {
                 if !supports_logs_v2 {
-                    anyhow::bail!("upstream did not negotiate logs v2; refusing lossy downgrade")
+                    return Err(SendFailure::Unavailable(anyhow::anyhow!(
+                        "upstream did not negotiate logs v2; refusing lossy downgrade"
+                    )));
                 }
                 Some(EncodedBatch {
                     signal: Signal::Logs,
@@ -260,23 +292,28 @@ fn encode_item(
                     requires_structured_metrics: false,
                 })
             }
-            None => encode_logs(&b.projection),
+            None => encode_logs(&b.projection).map_err(SendFailure::Rejected)?,
         },
-        Fanout::Metrics(b) => encode_metrics(b),
+        Fanout::Metrics(b) => encode_metrics(b).map_err(SendFailure::Rejected)?,
         Fanout::StructuredMetrics(b) => encode_structured_metrics(b),
-        Fanout::Traces(b) => encode_traces(b),
-        Fanout::Profiles(b) => encode_profiles(b),
+        Fanout::Traces(b) => encode_traces(b).map_err(SendFailure::Rejected)?,
+        Fanout::Profiles(b) => encode_profiles(b).map_err(SendFailure::Rejected)?,
     };
     let Some(encoded) = encoded else {
         return Ok(None);
     };
     if encoded.requires_structured_metrics && !supports_structured_metrics {
-        anyhow::bail!("upstream does not negotiate structured metrics v2");
+        return Err(SendFailure::Unavailable(anyhow::anyhow!(
+            "upstream does not negotiate structured metrics v2"
+        )));
     }
-    encoded.into_frame(batch_id).map(Some)
+    encoded
+        .into_frame(batch_id)
+        .map(Some)
+        .map_err(SendFailure::Rejected)
 }
 
-fn encode_logs(b: &LogsBatch) -> Option<EncodedBatch<'_>> {
+fn encode_logs(b: &LogsBatch) -> anyhow::Result<Option<EncodedBatch<'_>>> {
     let mut record_count = 0u32;
     let mut ts_min = u64::MAX;
     let mut ts_max = 0u64;
@@ -288,19 +325,17 @@ fn encode_logs(b: &LogsBatch) -> Option<EncodedBatch<'_>> {
         }
     }
     if record_count == 0 {
-        return None;
+        return Ok(None);
     }
-    Some(EncodedBatch {
+    let payload = scry_proto::validate::encode_logs_batch_checked(b)?;
+    Ok(Some(EncodedBatch {
         signal: Signal::Logs,
         record_count,
         ts_min,
         ts_max,
-        payload: Cow::Owned(
-            b.encode()
-                .expect("LogsBatch encode is infallible for well-formed inputs"),
-        ),
+        payload: Cow::Owned(payload),
         requires_structured_metrics: false,
-    })
+    }))
 }
 
 fn point_timestamp(point: &scry_proto::generated::MetricPointV2) -> u64 {
@@ -337,9 +372,9 @@ fn encode_structured_metrics(b: &MetricsBatchV2) -> Option<EncodedBatch<'_>> {
     })
 }
 
-fn encode_metrics(b: &MetricsBatch) -> Option<EncodedBatch<'_>> {
+fn encode_metrics(b: &MetricsBatch) -> anyhow::Result<Option<EncodedBatch<'_>>> {
     if b.samples.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut ts_min = u64::MAX;
     let mut ts_max = 0u64;
@@ -347,22 +382,20 @@ fn encode_metrics(b: &MetricsBatch) -> Option<EncodedBatch<'_>> {
         ts_min = ts_min.min(s.ts_unix_nano);
         ts_max = ts_max.max(s.ts_unix_nano);
     }
-    Some(EncodedBatch {
+    let payload = scry_proto::validate::encode_metrics_batch_checked(b)?;
+    Ok(Some(EncodedBatch {
         signal: Signal::Metrics,
         record_count: b.samples.len() as u32,
         ts_min,
         ts_max,
-        payload: Cow::Owned(
-            b.encode()
-                .expect("MetricsBatch encode is infallible for well-formed inputs"),
-        ),
+        payload: Cow::Owned(payload),
         requires_structured_metrics: false,
-    })
+    }))
 }
 
-fn encode_traces(b: &TracesBatch) -> Option<EncodedBatch<'_>> {
+fn encode_traces(b: &TracesBatch) -> anyhow::Result<Option<EncodedBatch<'_>>> {
     if b.spans.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut ts_min = u64::MAX;
     let mut ts_max = 0u64;
@@ -370,22 +403,20 @@ fn encode_traces(b: &TracesBatch) -> Option<EncodedBatch<'_>> {
         ts_min = ts_min.min(s.start_unix_nano);
         ts_max = ts_max.max(s.end_unix_nano);
     }
-    Some(EncodedBatch {
+    let payload = scry_proto::validate::encode_traces_batch_checked(b)?;
+    Ok(Some(EncodedBatch {
         signal: Signal::Traces,
         record_count: b.spans.len() as u32,
         ts_min,
         ts_max,
-        payload: Cow::Owned(
-            b.encode()
-                .expect("TracesBatch encode is infallible for well-formed inputs"),
-        ),
+        payload: Cow::Owned(payload),
         requires_structured_metrics: false,
-    })
+    }))
 }
 
-fn encode_profiles(b: &ProfilesBatch) -> Option<EncodedBatch<'_>> {
+fn encode_profiles(b: &ProfilesBatch) -> anyhow::Result<Option<EncodedBatch<'_>>> {
     if b.samples.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut ts_min = u64::MAX;
     let mut ts_max = 0u64;
@@ -393,17 +424,15 @@ fn encode_profiles(b: &ProfilesBatch) -> Option<EncodedBatch<'_>> {
         ts_min = ts_min.min(s.ts_unix_nano);
         ts_max = ts_max.max(s.ts_unix_nano.saturating_add(s.duration_nano));
     }
-    Some(EncodedBatch {
+    let payload = scry_proto::validate::encode_profiles_batch_checked(b)?;
+    Ok(Some(EncodedBatch {
         signal: Signal::Profiles,
         record_count: b.samples.len() as u32,
         ts_min,
         ts_max,
-        payload: Cow::Owned(
-            b.encode()
-                .expect("ProfilesBatch encode is infallible for well-formed inputs"),
-        ),
+        payload: Cow::Owned(payload),
         requires_structured_metrics: false,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -804,6 +833,94 @@ mod tests {
         let error = sink.send(&item, GatewaySignal::Logs).await.unwrap_err();
         assert!(error.to_string().contains("refusing lossy downgrade"));
         drop(sink);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upstream_ack_rejected_maps_to_rejected_and_disconnect_keeps_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let (first_batch_arrived_tx, first_batch_arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_first_ack_tx, release_first_ack_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (_, mut rd, mut wr) = handshake(&listener, 9, CAP_LOGS_V2).await;
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+            // First batch: wait until caller drops its receipt, then ACK_ACCEPTED.
+            let frame1 = read_frame::<Frame, _>(&mut rd).await.unwrap();
+            let FrameMsg::Batch(b1) = frame1.msg else {
+                panic!("expected first batch");
+            };
+            let _ = first_batch_arrived_tx.send(());
+            let _ = release_first_ack_rx.await;
+            let ack1 = scry_proto::build::batch_ack(
+                9,
+                b1.batch_id,
+                scry_proto::constants::ACK_ACCEPTED,
+                0,
+                0,
+                "",
+            );
+            write_frame(&mut wr, &ack1).await.unwrap();
+            wr.flush().await.unwrap();
+
+            // Second batch on the SAME TCP connection: respond with ACK_REJECTED.
+            let frame2 = read_frame::<Frame, _>(&mut rd).await.unwrap();
+            let FrameMsg::Batch(b2) = frame2.msg else {
+                panic!("expected second batch");
+            };
+            let ack2 = scry_proto::build::batch_ack(
+                9,
+                b2.batch_id,
+                scry_proto::constants::ACK_REJECTED,
+                u32::from(scry_proto::constants::REJECT_BAD_SCHEMA),
+                0,
+                "bad schema",
+            );
+            write_frame(&mut wr, &ack2).await.unwrap();
+            wr.flush().await.unwrap();
+        });
+
+        let sink = ScrySink::spawn(
+            ScryConnect {
+                addr,
+                agent_id: [4; 16],
+                hostname: "sink-test".into(),
+                signals: scry_proto::constants::SIGNAL_BIT_LOGS,
+                resource_attrs: vec![],
+            },
+            4,
+            None,
+        );
+        let state = crate::AppState::new(vec![sink]);
+
+        // Start a first offer and cancel (drop) the future once the batch reached upstream.
+        let state1 = state.clone();
+        let first_handle = tokio::spawn(async move {
+            let _ = state1.offer_logs(projected_logs()).await;
+        });
+        first_batch_arrived_rx.await.unwrap();
+        first_handle.abort();
+        let _ = first_handle.await;
+        let _ = release_first_ack_tx.send(());
+
+        // Second offer must reuse the same connection and map ACK_REJECTED to 400 (not 503).
+        let err = state.offer_logs(projected_logs()).await.unwrap_err();
+        assert!(
+            !err.is::<crate::sink::DeliveryUnavailable>(),
+            "ACK_REJECTED must not map to DeliveryUnavailable/503: {err:#}"
+        );
+        let (status, _) = crate::sink::http_delivery_error(err);
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "client disconnect must not tear down the shared upstream TCP connection"
+        );
+        drop(state);
         server.await.unwrap();
     }
 }

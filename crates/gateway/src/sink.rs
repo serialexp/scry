@@ -54,9 +54,15 @@ pub(crate) fn http_delivery_error(error: anyhow::Error) -> (axum::http::StatusCo
     (axum::http::StatusCode::BAD_REQUEST, "invalid batch".into())
 }
 
+#[derive(Debug)]
+pub(crate) enum DeliveryError {
+    Unavailable,
+    Rejected(String),
+}
+
 pub(crate) struct RequiredDelivery {
     pub item: Fanout,
-    pub receipt: oneshot::Sender<Result<(), DeliveryUnavailable>>,
+    pub receipt: oneshot::Sender<Result<(), DeliveryError>>,
 }
 
 enum SinkQueue {
@@ -310,10 +316,17 @@ impl AppState {
                     },
                     signal,
                 )?;
-                timeout(DELIVERY_TIMEOUT, result)
+                match timeout(DELIVERY_TIMEOUT, result)
                     .await
                     .map_err(|_| DeliveryUnavailable)?
-                    .map_err(|_| DeliveryUnavailable)??;
+                    .map_err(|_| DeliveryUnavailable)?
+                {
+                    Ok(()) => {}
+                    Err(DeliveryError::Unavailable) => return Err(DeliveryUnavailable.into()),
+                    Err(DeliveryError::Rejected(reason)) => {
+                        return Err(anyhow::anyhow!("upstream rejected batch: {reason}"));
+                    }
+                }
             }
         }
         // Offer to independent destinations only after Scry accepted the batch.
