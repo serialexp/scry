@@ -1,3 +1,22 @@
+# Paused — scry 0.24.3 release via Gothab Actions (blocked on secrets)
+
+Release/CI moved to `.gothab/workflows/` (255129b, 74bd1df). Gothab CI run
+68dd225d is green: rust, desktop and s3-compat all pass. The Release workflow
+cannot start: Gothab refuses it with `missing required secret(s):
+DOCKERHUB_TOKEN, DOCKERHUB_USERNAME`. Bart has to set those (the serialexp
+namespace or the scry repo). Agents must not handle the values.
+
+Once they exist:
+
+1. Optionally dispatch a dry run:
+   `gt api -X POST /repos/serialexp/scry/actions/dispatches -b '{"workflow_path":".gothab/workflows/release.yml","ref":"main"}'`
+2. Re-run Release on main. just-release 0.20.0 then opens or updates the
+   0.24.3 PR, reusing the stale `release/2026-09-22` branch.
+3. Merge the PR. Check `serialexp/scry:v0.24.3` and the release assets.
+4. Bump `defaultScryImage` in `~/Projects/gothab/deploy/pulumi/config.ts`.
+   Check the Pulumi.prod.yaml image overrides and `scryAlertImage` first, then
+   apply. Re-check scry-compact merge refusals and the blocks/h trend.
+
 # Current task — runaway catalog full-walk (D-066), then per-phase query timing
 
 ## Problem
