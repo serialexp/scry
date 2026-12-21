@@ -14,11 +14,12 @@ use scry_block::{
 use scry_proto::{
     build,
     constants::{
-        Signal, ACK_ACCEPTED, ACK_REJECTED, DEFAULT_MAX_BATCH_BYTES, DEFAULT_MAX_INFLIGHT_BATCHES,
-        DEFAULT_SUGGESTED_BATCH_BYTES, ERR_BAD_MATCHER, ERR_HELLO_REQUIRED, ERR_PROTOCOL_VERSION,
-        ERR_SESSION_MISMATCH, GOODBYE_NORMAL, PROTOCOL_VERSION_V0, REJECT_BAD_SCHEMA,
-        REJECT_BATCH_TOO_LARGE, REJECT_SIGNAL_NOT_ANNOUNCED, SIGNAL_BIT_LOGS, SIGNAL_BIT_METRICS,
-        SIGNAL_BIT_PROFILES, SIGNAL_BIT_TRACES,
+        Signal, ACK_ACCEPTED, ACK_REJECTED, ACK_THROTTLED, DEFAULT_MAX_BATCH_BYTES,
+        DEFAULT_MAX_INFLIGHT_BATCHES, DEFAULT_SUGGESTED_BATCH_BYTES, ERR_BAD_MATCHER,
+        ERR_HELLO_REQUIRED, ERR_PROTOCOL_VERSION, ERR_SESSION_MISMATCH, GOODBYE_NORMAL,
+        PROTOCOL_VERSION_V0, REJECT_BAD_SCHEMA, REJECT_BATCH_TOO_LARGE,
+        REJECT_SIGNAL_NOT_ANNOUNCED, SIGNAL_BIT_LOGS, SIGNAL_BIT_METRICS, SIGNAL_BIT_PROFILES,
+        SIGNAL_BIT_TRACES,
     },
     framing::{read_frame, write_frame, FrameError},
     generated::{FrameMsg, HelloOutput, LiveRecord},
@@ -35,8 +36,17 @@ use std::{
 use tokio::{
     io::{AsyncWriteExt, BufReader, BufWriter},
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{watch, Semaphore},
+    task::JoinSet,
 };
+
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const COMMIT_FAILURE_RETRY_AFTER_MS: u32 = 500;
+
+enum BatchError {
+    Decode(anyhow::Error),
+    Commit(anyhow::Error),
+}
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -298,58 +308,83 @@ impl Server {
         let next_session_id = Arc::new(AtomicU64::new(1));
         let config = Arc::new(self.config);
         let connection_permits = Arc::new(Semaphore::new(self.max_connections));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut conn_tasks: JoinSet<()> = JoinSet::new();
 
-        let accept_loop = async {
-            loop {
-                let (sock, peer) = listener.accept().await?;
-                let permit = match connection_permits.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        tokio::spawn(reject_overloaded_ingest(sock));
-                        continue;
-                    }
-                };
-                let session_id = next_session_id.fetch_add(1, Ordering::Relaxed);
-                let config = config.clone();
-                let dummy_pipeline = self.dummy_pipeline.clone();
-                let metrics_pipeline = self.metrics_pipeline.clone();
-                let logs_pipeline = self.logs_pipeline.clone();
-                let traces_pipeline = self.traces_pipeline.clone();
-                let profiles_pipeline = self.profiles_pipeline.clone();
-                let metrics = self.metrics.clone();
-                let tail = self.tail.clone();
-                let live_ring = self.live_ring.clone();
-                let remote_status = self.remote_status.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Err(e) = handle(
-                        sock,
-                        peer,
-                        config,
-                        session_id,
-                        dummy_pipeline,
-                        metrics_pipeline,
-                        logs_pipeline,
-                        traces_pipeline,
-                        profiles_pipeline,
-                        metrics,
-                        tail,
-                        live_ring,
-                        remote_status,
-                    )
-                    .await
-                    {
-                        warn!(peer = %peer, error = %e, "connection ended with error");
-                    }
-                });
+        {
+            let accept_loop = async {
+                loop {
+                    while conn_tasks.try_join_next().is_some() {}
+                    let (sock, peer) = listener.accept().await?;
+                    let permit = match connection_permits.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            tokio::spawn(reject_overloaded_ingest(sock));
+                            continue;
+                        }
+                    };
+                    let session_id = next_session_id.fetch_add(1, Ordering::Relaxed);
+                    let config = config.clone();
+                    let dummy_pipeline = self.dummy_pipeline.clone();
+                    let metrics_pipeline = self.metrics_pipeline.clone();
+                    let logs_pipeline = self.logs_pipeline.clone();
+                    let traces_pipeline = self.traces_pipeline.clone();
+                    let profiles_pipeline = self.profiles_pipeline.clone();
+                    let metrics = self.metrics.clone();
+                    let tail = self.tail.clone();
+                    let live_ring = self.live_ring.clone();
+                    let remote_status = self.remote_status.clone();
+                    let conn_shutdown = shutdown_rx.clone();
+                    conn_tasks.spawn(async move {
+                        let _permit = permit;
+                        if let Err(e) = handle(
+                            sock,
+                            peer,
+                            config,
+                            session_id,
+                            dummy_pipeline,
+                            metrics_pipeline,
+                            logs_pipeline,
+                            traces_pipeline,
+                            profiles_pipeline,
+                            metrics,
+                            tail,
+                            live_ring,
+                            remote_status,
+                            conn_shutdown,
+                        )
+                        .await
+                        {
+                            warn!(peer = %peer, error = %e, "connection ended with error");
+                        }
+                    });
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), anyhow::Error>(())
+            };
+
+            tokio::select! {
+                r = accept_loop => { r?; }
+                _ = shutdown    => { info!("shutdown signalled; draining connections before flush"); }
             }
-            #[allow(unreachable_code)]
-            Ok::<(), anyhow::Error>(())
-        };
+        }
 
-        tokio::select! {
-            r = accept_loop => { r?; }
-            _ = shutdown    => { info!("shutdown signalled; flushing"); }
+        // Stop accepting new connections and signal active connection tasks to
+        // finish their current batch and exit before we seal/flush shards.
+        drop(listener);
+        let _ = shutdown_tx.send(true);
+        let drain_result = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+            while conn_tasks.join_next().await.is_some() {}
+        })
+        .await;
+        if drain_result.is_err() {
+            warn!(
+                remaining = conn_tasks.len(),
+                timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                "ingest connections did not finish within shutdown drain timeout; aborting"
+            );
+            conn_tasks.abort_all();
+            while conn_tasks.join_next().await.is_some() {}
         }
 
         // Stop the time-based flush tickers before the final drain so
@@ -480,6 +515,7 @@ async fn reject_overloaded_ingest(sock: TcpStream) {
     let _ = wr.flush().await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle(
     sock: TcpStream,
     peer: SocketAddr,
@@ -494,6 +530,7 @@ async fn handle(
     tail: Arc<SubscriptionRegistry>,
     live_ring: Option<Arc<LiveRing>>,
     remote_status: Option<Arc<dyn RemoteStatusRelay>>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     // Pin this connection to one shard per signal (by session id). All of
     // this connection's batches for a signal funnel through the same
@@ -649,7 +686,19 @@ async fn handle(
     let mut logs_v2_stamp_scratch = scry_proto::LogsV2StampScratch::default();
 
     loop {
-        let frame = match read_frame::<scry_proto::Frame, _>(&mut rd).await {
+        if *shutdown_rx.borrow() {
+            info!(%peer, session_id, "closing ingest connection for shutdown");
+            break;
+        }
+        let read_res = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                info!(%peer, session_id, "closing ingest connection for shutdown");
+                break;
+            }
+            res = read_frame::<scry_proto::Frame, _>(&mut rd) => res,
+        };
+        let frame = match read_res {
             Ok(f) => f,
             Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 info!(%peer, session_id, "peer closed");
@@ -871,7 +920,7 @@ async fn handle(
                 // validate-and-count. Wire decode never materialises a
                 // typed `*Batch` / per-record allocation — see
                 // `scry_proto::streaming` and CLAUDE.md § Performance.
-                let decode_result: Result<u64> = match signal {
+                let decode_result: std::result::Result<u64, BatchError> = match signal {
                     Signal::Dummy => {
                         if let Some(pipe) = dummy_pipeline.as_ref() {
                             if dummy_scratch.is_none() {
@@ -888,13 +937,13 @@ async fn handle(
                                         Ok(_seg) => Ok(n as u64),
                                         Err(e) => {
                                             scratch.reset();
-                                            Err(e)
+                                            Err(BatchError::Commit(e))
                                         }
                                     }
                                 }
                                 Err(e) => {
                                     scratch.reset();
-                                    Err(e)
+                                    Err(BatchError::Decode(e))
                                 }
                             }
                         } else {
@@ -904,7 +953,7 @@ async fn handle(
                                 &mut counter,
                             )
                             .map(|_| counter.0)
-                            .map_err(|e| anyhow::anyhow!("DummyBatch: {e}"))
+                            .map_err(|e| BatchError::Decode(anyhow::anyhow!("DummyBatch: {e}")))
                         }
                     }
                     Signal::Metrics => {
@@ -968,13 +1017,13 @@ async fn handle(
                                         Ok(_seg) => Ok(n as u64),
                                         Err(e) => {
                                             scratch.reset();
-                                            Err(e)
+                                            Err(BatchError::Commit(e))
                                         }
                                     }
                                 }
                                 Err(e) => {
                                     scratch.reset();
-                                    Err(e)
+                                    Err(BatchError::Decode(e))
                                 }
                             }
                         } else {
@@ -1010,7 +1059,9 @@ async fn handle(
                                     &mut counter,
                                 )
                                 .map(|_| counter.0)
-                                .map_err(|e| anyhow::anyhow!("MetricsBatchV2: {e}"))
+                                .map_err(|e| {
+                                    BatchError::Decode(anyhow::anyhow!("MetricsBatchV2: {e}"))
+                                })
                             } else {
                                 // Scalar live tail remains available for legacy points.
                                 let mut counter = CountMetricsAppender::default();
@@ -1033,7 +1084,9 @@ async fn handle(
                                 };
                                 decoded
                                     .map(|(_series, samples)| samples as u64)
-                                    .map_err(|e| anyhow::anyhow!("MetricsBatch: {e}"))
+                                    .map_err(|e| {
+                                        BatchError::Decode(anyhow::anyhow!("MetricsBatch: {e}"))
+                                    })
                             }
                         }
                     }
@@ -1137,13 +1190,13 @@ async fn handle(
                                         }
                                         Err(e) => {
                                             scratch.reset();
-                                            Err(e)
+                                            Err(BatchError::Commit(e))
                                         }
                                     }
                                 }
                                 Err(e) => {
                                     scratch.reset();
-                                    Err(e)
+                                    Err(BatchError::Decode(e))
                                 }
                             }
                         } else if logs_v2 {
@@ -1168,7 +1221,9 @@ async fn handle(
                                         }
                                         Ok(records as u64)
                                     }
-                                    Err(e) => Err(anyhow::anyhow!("LogsBatchV2: {e}")),
+                                    Err(e) => {
+                                        Err(BatchError::Decode(anyhow::anyhow!("LogsBatchV2: {e}")))
+                                    }
                                 }
                             } else {
                                 let mut counter = CountLogsV2Appender;
@@ -1178,7 +1233,9 @@ async fn handle(
                                     &mut counter,
                                 )
                                 .map(|records| records as u64)
-                                .map_err(|e| anyhow::anyhow!("LogsBatchV2: {e}"))
+                                .map_err(|e| {
+                                    BatchError::Decode(anyhow::anyhow!("LogsBatchV2: {e}"))
+                                })
                             }
                         } else {
                             // No logs pipeline: validation is the commit point.
@@ -1211,7 +1268,9 @@ async fn handle(
                                         }
                                         Ok(entries as u64)
                                     }
-                                    Err(e) => Err(anyhow::anyhow!("LogsBatch: {e}")),
+                                    Err(e) => {
+                                        Err(BatchError::Decode(anyhow::anyhow!("LogsBatch: {e}")))
+                                    }
                                 }
                             } else {
                                 let decoded = if tail.subscriber_count() > 0 {
@@ -1231,9 +1290,9 @@ async fn handle(
                                         &mut counter,
                                     )
                                 };
-                                decoded
-                                    .map(|entries| entries as u64)
-                                    .map_err(|e| anyhow::anyhow!("LogsBatch: {e}"))
+                                decoded.map(|entries| entries as u64).map_err(|e| {
+                                    BatchError::Decode(anyhow::anyhow!("LogsBatch: {e}"))
+                                })
                             }
                         }
                     }
@@ -1253,13 +1312,13 @@ async fn handle(
                                         Ok(_seg) => Ok(n as u64),
                                         Err(e) => {
                                             scratch.reset();
-                                            Err(e)
+                                            Err(BatchError::Commit(e))
                                         }
                                     }
                                 }
                                 Err(e) => {
                                     scratch.reset();
-                                    Err(e)
+                                    Err(BatchError::Decode(e))
                                 }
                             }
                         } else {
@@ -1273,7 +1332,7 @@ async fn handle(
                                 &mut counter,
                             )
                             .map(|spans| spans as u64)
-                            .map_err(|e| anyhow::anyhow!("TracesBatch: {e}"))
+                            .map_err(|e| BatchError::Decode(anyhow::anyhow!("TracesBatch: {e}")))
                         }
                     }
                     Signal::Profiles => {
@@ -1292,13 +1351,13 @@ async fn handle(
                                         Ok(_seg) => Ok(n as u64),
                                         Err(e) => {
                                             scratch.reset();
-                                            Err(e)
+                                            Err(BatchError::Commit(e))
                                         }
                                     }
                                 }
                                 Err(e) => {
                                     scratch.reset();
-                                    Err(e)
+                                    Err(BatchError::Decode(e))
                                 }
                             }
                         } else {
@@ -1309,7 +1368,7 @@ async fn handle(
                                 &mut counter,
                             )
                             .map(|blobs| blobs as u64)
-                            .map_err(|e| anyhow::anyhow!("ProfilesBatch: {e}"))
+                            .map_err(|e| BatchError::Decode(anyhow::anyhow!("ProfilesBatch: {e}")))
                         }
                     }
                 };
@@ -1340,7 +1399,7 @@ async fn handle(
                         )
                         .await?;
                     }
-                    Err(e) => {
+                    Err(BatchError::Decode(e)) => {
                         counters.rejected.fetch_add(1, Ordering::Relaxed);
                         if let Some(m) = metrics.as_ref() {
                             m.add_rejected();
@@ -1355,6 +1414,21 @@ async fn handle(
                                 0,
                                 REJECT_BAD_SCHEMA,
                                 "payload decode failed",
+                            ),
+                        )
+                        .await?;
+                    }
+                    Err(BatchError::Commit(e)) => {
+                        warn!(%peer, batch_id = b.batch_id, error = %e, "durable batch commit failed; instructing client to retry");
+                        write_frame(
+                            &mut wr,
+                            &build::batch_ack(
+                                session_id,
+                                b.batch_id,
+                                ACK_THROTTLED,
+                                COMMIT_FAILURE_RETRY_AFTER_MS,
+                                0,
+                                "temporary storage failure; retry",
                             ),
                         )
                         .await?;
@@ -1537,8 +1611,8 @@ async fn handle(
                                             it.signal,
                                             *series_fingerprint,
                                             (*it.labels).clone(),
-                                            descriptor.clone(),
-                                            point.clone(),
+                                            (**descriptor).clone(),
+                                            (**point).clone(),
                                         ),
                                     };
                                     if write_frame(&mut wr, &frame).await.is_err()
@@ -1867,6 +1941,7 @@ mod tests {
                 SubscriptionRegistry::new(),
                 None,
                 None,
+                watch::channel(false).1,
             )
             .await
             .unwrap();
@@ -1960,6 +2035,7 @@ mod tests {
                 SubscriptionRegistry::new(),
                 Some(server_ring),
                 None,
+                watch::channel(false).1,
             )
             .await
             .unwrap();

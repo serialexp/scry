@@ -73,8 +73,8 @@ pub enum TailPayload {
     },
     StructuredMetric {
         series_fingerprint: u64,
-        descriptor: MetricDescriptorV2,
-        point: MetricPointV2,
+        descriptor: Box<MetricDescriptorV2>,
+        point: Box<MetricPointV2>,
     },
 }
 
@@ -511,8 +511,8 @@ impl<A: MetricsV2Appender> MetricsV2Appender for TappingMetricsV2Appender<'_, A>
             labels: labels.clone(),
             payload: TailPayload::StructuredMetric {
                 series_fingerprint: fingerprint,
-                descriptor: descriptor.clone(),
-                point: point.clone(),
+                descriptor: Box::new(descriptor.clone()),
+                point: Box::new(point.clone()),
             },
         });
         for sub in &self.subs {

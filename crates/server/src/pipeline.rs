@@ -669,7 +669,17 @@ impl<B: BlockBuilder> Pipeline<B> {
         self.mark_block_started();
 
         if self.builder.should_close() {
-            self.spawn_upload().await?;
+            // The batch is already durable in the WAL and merged into the open
+            // block; failing the upload/rotate trigger here must not reject an
+            // already-committed batch (the next batch, age flusher, or shutdown
+            // flush will retry rotation).
+            if let Err(e) = self.spawn_upload().await {
+                tracing::warn!(
+                    signal = B::SIGNAL,
+                    error = %e,
+                    "post-commit block rotation failed; records remain safe in WAL"
+                );
+            }
         }
         // Reap any finished upload tasks so the JoinSet doesn't grow
         // unbounded. Non-blocking.
@@ -732,7 +742,13 @@ impl<B: BlockBuilder> Pipeline<B> {
         self.builder.merge(&mut scratch);
         self.mark_block_started();
         if self.builder.should_close() {
-            self.spawn_upload().await?;
+            if let Err(e) = self.spawn_upload().await {
+                tracing::warn!(
+                    signal = B::SIGNAL,
+                    error = %e,
+                    "post-commit block rotation failed; records remain safe in WAL"
+                );
+            }
         }
         self.reap_finished();
         Ok(n)
