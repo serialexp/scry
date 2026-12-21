@@ -45,6 +45,7 @@ pub mod redaction;
 pub mod streaming;
 pub mod streaming_logs_v2;
 pub mod streaming_v2;
+pub mod validate;
 
 pub use generated::{
     AgentStatus, AgentStatusInput, AgentStatusOutput, Batch, BatchAck, BatchAckInput,
