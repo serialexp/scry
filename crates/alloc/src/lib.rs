@@ -6,17 +6,20 @@
 use std::error::Error;
 use std::fmt;
 
-use tikv_jemalloc_ctl::{Access, AsName};
+use tikv_jemalloc_ctl::{arenas, epoch, Access, AsName, Mib};
 
 pub use tikv_jemallocator::Jemalloc;
 
-const ALL_ARENAS: usize = 4096;
-const DIRTY_DECAY: &[u8] = b"arena.4096.dirty_decay_ms\0";
-const MUZZY_DECAY: &[u8] = b"arena.4096.muzzy_decay_ms\0";
+const ARENA_INITIALIZED: &[u8] = b"arena.0.initialized\0";
+const ARENA_DIRTY_DECAY: &[u8] = b"arena.0.dirty_decay_ms\0";
+const ARENA_MUZZY_DECAY: &[u8] = b"arena.0.muzzy_decay_ms\0";
+const THREAD_TCACHE_ENABLED: &[u8] = b"thread.tcache.enabled\0";
 
 /// The phase in which one jemalloc decay control failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PurgePhase {
+    /// Resolving jemalloc's arena table or MIBs before iterating arenas.
+    Setup,
     /// Reading the decay setting before triggering a purge.
     Read,
     /// Writing the setting back, or temporarily enabling immediate decay.
@@ -54,8 +57,9 @@ impl Error for DecayControlError {
 
 /// Failures observed while purging dirty and muzzy pages.
 ///
-/// Both controls are attempted even if the first fails, so callers receive the
-/// complete diagnostic from one pressure-purge attempt.
+/// Both controls are attempted across every initialized arena even if one
+/// fails, so callers receive the diagnostic from one pressure-purge attempt
+/// without skipping later arenas.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PurgeError {
     /// Dirty-page control failure, if any.
@@ -76,41 +80,114 @@ impl fmt::Display for PurgeError {
 
 impl Error for PurgeError {}
 
-/// Ask jemalloc to purge all currently unused dirty and muzzy pages.
+/// Ask jemalloc to purge all currently unused dirty and muzzy pages across
+/// every initialized arena.
 ///
-/// Jemalloc reserves arena index 4096 for all arenas. Writing each arena's
-/// current decay value back to its typed control marks existing unused pages as
-/// fully decayed. A value of `-1` disables decay, so it is temporarily changed
-/// to `0` to perform the purge and then restored. Dirty and muzzy controls are
-/// attempted independently; an error is diagnostic and does not imply that no
-/// pages were released.
+/// Note that jemalloc's `arena.<i>.{dirty,muzzy}_decay_ms` controls do **not**
+/// accept `MALLCTL_ARENAS_ALL` (`4096`): passing `4096` indexes past
+/// `arenas[MALLOCX_ARENA_LIMIT]`. Instead we advance jemalloc's stats epoch,
+/// read `arenas.narenas`, and iterate `0..narenas` over initialized arenas via
+/// safe typed MIBs. Writing each arena's current decay value back restarts its
+/// decay backlog and purges unused pages; `-1` (decay disabled) is temporarily
+/// set to `0` and restored.
 pub fn purge_all_arenas() -> Result<(), PurgeError> {
-    debug_assert_eq!(ALL_ARENAS, 4096);
+    // Flush the calling thread's tcache back into its arena first so objects
+    // dropped immediately before this purge (e.g. cache eviction) are eligible
+    // for decay. Ignore errors if tcache is compiled out.
+    flush_current_tcache();
 
-    let dirty = purge_decay(DIRTY_DECAY, "arena.4096.dirty_decay_ms").err();
-    let muzzy = purge_decay(MUZZY_DECAY, "arena.4096.muzzy_decay_ms").err();
+    let setup_err = |control: &'static str, source: tikv_jemalloc_ctl::Error| PurgeError {
+        dirty: Some(DecayControlError {
+            control,
+            phase: PurgePhase::Setup,
+            source,
+        }),
+        muzzy: None,
+    };
 
-    if dirty.is_none() && muzzy.is_none() {
+    epoch::advance().map_err(|source| setup_err("epoch", source))?;
+    let narenas = arenas::narenas::read().map_err(|source| setup_err("arenas.narenas", source))?;
+
+    let mut init_mib: Mib<[usize; 3]> = ARENA_INITIALIZED
+        .name()
+        .mib()
+        .map_err(|source| setup_err("arena.<i>.initialized", source))?;
+    let mut dirty_mib: Mib<[usize; 3]> = ARENA_DIRTY_DECAY
+        .name()
+        .mib()
+        .map_err(|source| setup_err("arena.<i>.dirty_decay_ms", source))?;
+    let mut muzzy_mib: Mib<[usize; 3]> = ARENA_MUZZY_DECAY
+        .name()
+        .mib()
+        .map_err(|source| setup_err("arena.<i>.muzzy_decay_ms", source))?;
+
+    let mut first_dirty: Option<DecayControlError> = None;
+    let mut first_muzzy: Option<DecayControlError> = None;
+
+    for arena_ind in 0..(narenas as usize) {
+        init_mib[1] = arena_ind;
+        let initialized: Result<bool, _> = init_mib.read();
+        match initialized {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(source) => {
+                if first_dirty.is_none() {
+                    first_dirty = Some(DecayControlError {
+                        control: "arena.<i>.initialized",
+                        phase: PurgePhase::Read,
+                        source,
+                    });
+                }
+                continue;
+            }
+        }
+
+        dirty_mib[1] = arena_ind;
+        if let Err(err) = purge_decay_mib(&dirty_mib, "arena.<i>.dirty_decay_ms") {
+            if first_dirty.is_none() {
+                first_dirty = Some(err);
+            }
+        }
+
+        muzzy_mib[1] = arena_ind;
+        if let Err(err) = purge_decay_mib(&muzzy_mib, "arena.<i>.muzzy_decay_ms") {
+            if first_muzzy.is_none() {
+                first_muzzy = Some(err);
+            }
+        }
+    }
+
+    if first_dirty.is_none() && first_muzzy.is_none() {
         Ok(())
     } else {
-        Err(PurgeError { dirty, muzzy })
+        Err(PurgeError {
+            dirty: first_dirty,
+            muzzy: first_muzzy,
+        })
     }
 }
 
-fn purge_decay(name: &'static [u8], display_name: &'static str) -> Result<(), DecayControlError> {
-    let control = name.name();
-    let decay_ms: isize = control.read().map_err(|source| DecayControlError {
+fn flush_current_tcache() {
+    let control = THREAD_TCACHE_ENABLED.name();
+    if matches!(control.read(), Ok(true)) && control.write(false).is_ok() {
+        let _ = control.write(true);
+    }
+}
+
+fn purge_decay_mib(
+    mib: &Mib<[usize; 3]>,
+    display_name: &'static str,
+) -> Result<(), DecayControlError> {
+    let decay_ms: isize = mib.read().map_err(|source| DecayControlError {
         control: display_name,
         phase: PurgePhase::Read,
         source,
     })?;
 
-    trigger_decay(decay_ms, |value| control.write(value)).map_err(|(phase, source)| {
-        DecayControlError {
-            control: display_name,
-            phase,
-            source,
-        }
+    trigger_decay(decay_ms, |value| mib.write(value)).map_err(|(phase, source)| DecayControlError {
+        control: display_name,
+        phase,
+        source,
     })
 }
 
@@ -135,16 +212,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pressure_purge_preserves_decay_settings() {
-        let dirty: isize = DIRTY_DECAY.name().read().expect("read dirty decay");
-        let muzzy: isize = MUZZY_DECAY.name().read().expect("read muzzy decay");
+    fn pressure_purge_preserves_decay_settings_across_arenas() {
+        // Touch allocations from worker threads so multiple arenas are initialized.
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let mut buf: Vec<u8> = vec![0xA5; 256 * 1024];
+                    std::hint::black_box(&mut buf);
+                    drop(buf);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        epoch::advance().unwrap();
+        let narenas = arenas::narenas::read().unwrap() as usize;
+        assert!(narenas > 0 && narenas < 4096);
+
+        let mut init_mib: Mib<[usize; 3]> = ARENA_INITIALIZED.name().mib().unwrap();
+        let mut dirty_mib: Mib<[usize; 3]> = ARENA_DIRTY_DECAY.name().mib().unwrap();
+        let mut muzzy_mib: Mib<[usize; 3]> = ARENA_MUZZY_DECAY.name().mib().unwrap();
+
+        let mut before = Vec::new();
+        for i in 0..narenas {
+            init_mib[1] = i;
+            let initialized: bool = init_mib.read().unwrap();
+            if initialized {
+                dirty_mib[1] = i;
+                muzzy_mib[1] = i;
+                before.push((
+                    i,
+                    Access::<isize>::read(&dirty_mib).unwrap(),
+                    Access::<isize>::read(&muzzy_mib).unwrap(),
+                ));
+            }
+        }
+        assert!(!before.is_empty());
 
         purge_all_arenas().expect("purge all jemalloc arenas");
 
-        let dirty_after: isize = DIRTY_DECAY.name().read().unwrap();
-        let muzzy_after: isize = MUZZY_DECAY.name().read().unwrap();
-        assert_eq!(dirty_after, dirty);
-        assert_eq!(muzzy_after, muzzy);
+        for (i, dirty, muzzy) in before {
+            dirty_mib[1] = i;
+            muzzy_mib[1] = i;
+            assert_eq!(Access::<isize>::read(&dirty_mib).unwrap(), dirty);
+            assert_eq!(Access::<isize>::read(&muzzy_mib).unwrap(), muzzy);
+        }
     }
 
     #[test]
