@@ -1,3 +1,8 @@
+mod delivery;
+#[cfg(test)]
+mod delivery_tests;
+mod discovery;
+mod dispatcher;
 mod evaluator;
 mod leases;
 mod projection;
@@ -193,6 +198,17 @@ pub async fn run(args: Args) -> Result<()> {
                     leases
                 }
             };
+            let transport: Arc<dyn transport::WebhookTransport> =
+                Arc::new(transport::SecureWebhookTransport::default());
+            let deliveries = Arc::new(delivery::DeliveryContext {
+                store: store.clone(),
+                db: db.clone(),
+                deployment_id: manifest.deployment_id.clone(),
+                keyring: keyring.clone(),
+                transport: transport.clone(),
+                clock: Arc::new(scheduler::unix_nanos_now),
+                worker_id: Uuid::new_v4(),
+            });
             let state = AppState {
                 token: Arc::from(token),
                 store: store.clone(),
@@ -203,7 +219,7 @@ pub async fn run(args: Args) -> Result<()> {
                 query_targets: query_targets.clone(),
                 deployment_id: manifest.deployment_id.clone(),
                 keyring,
-                transport: Arc::new(transport::SecureWebhookTransport::default()),
+                transport,
                 leases: leases.clone(),
                 _local_lock: Arc::new(local_lock),
             };
@@ -226,6 +242,7 @@ pub async fn run(args: Args) -> Result<()> {
                 &args.control_listen,
                 state,
                 context,
+                deliveries,
                 leases,
                 config,
                 shutdown,
@@ -268,12 +285,14 @@ pub async fn run(args: Args) -> Result<()> {
     }
 }
 
-/// Serve the control API, the scheduler, and periodic reconciliation until
-/// `shutdown`, then stop accepting requests and drain evaluations.
+/// Serve the control API, the scheduler, notification delivery, and periodic
+/// reconciliation until `shutdown`, then stop accepting requests and drain
+/// evaluations and deliveries.
 async fn serve(
     listen: &str,
     state: AppState,
     context: Arc<EvaluationContext>,
+    deliveries: Arc<delivery::DeliveryContext>,
     leases: Leases,
     config: SchedulerConfig,
     shutdown: watch::Receiver<bool>,
@@ -283,7 +302,11 @@ async fn serve(
         .with_context(|| format!("binding alert control API {listen}"))?;
     let (stop_tx, stop_rx) = watch::channel(false);
     let scheduler = tokio::spawn(
-        scheduler::Scheduler::new(context.clone(), leases, config).run(stop_rx.clone()),
+        scheduler::Scheduler::new(context.clone(), leases.clone(), config).run(stop_rx.clone()),
+    );
+    let discovery = tokio::spawn(discovery::run(deliveries.clone(), stop_rx.clone()));
+    let dispatcher = tokio::spawn(
+        dispatcher::Dispatcher::new(deliveries, leases, Default::default()).run(stop_rx.clone()),
     );
     let reconcile = tokio::spawn(reconcile_loop(context, RECONCILE_INTERVAL, stop_rx));
     tracing::info!(%listen, "scry alert control API ready");
@@ -292,11 +315,15 @@ async fn serve(
         .await
         .context("serving alert control API");
     let _ = stop_tx.send(true);
-    if let Err(error) = scheduler.await {
-        tracing::error!(error = %error, "alert scheduler task failed");
-    }
-    if let Err(error) = reconcile.await {
-        tracing::error!(error = %error, "alert reconciliation task failed");
+    for (name, task) in [
+        ("scheduler", scheduler),
+        ("notification dispatcher", dispatcher),
+        ("notification discovery", discovery),
+        ("reconciliation", reconcile),
+    ] {
+        if let Err(error) = task.await {
+            tracing::error!(task = name, error = %error, "alert background task failed");
+        }
     }
     served
 }
