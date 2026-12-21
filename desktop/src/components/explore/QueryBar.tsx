@@ -76,7 +76,13 @@ const QueryBar: Component = () => {
   createEffect(() => {
     void state.signal;
     void state.target;
+    void state.addr;
     void refreshLabels();
+  });
+  createEffect(() => {
+    if ((state.signal === "Logs" || state.signal === "Metrics") && refreshMs() > 0) {
+      setRefreshInterval(0);
+    }
   });
   onMount(() => void refreshLabels());
 

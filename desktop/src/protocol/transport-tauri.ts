@@ -39,15 +39,32 @@ export class TauriTransport implements Transport {
 
     // Each message is one socket read, not one frame; `FrameStream` finds the
     // boundaries. An empty buffer is the Rust side's end-of-stream marker.
+    let settled = false;
+    let streamId: number | null = null;
+    const stopRemote = () => {
+      if (streamId !== null) {
+        const id = streamId;
+        streamId = null;
+        void invoke("tail_stop", { id });
+      }
+    };
     const channel = new Channel<ArrayBuffer>((message) => {
+      if (settled) return;
       const chunk = new Uint8Array(message);
       if (chunk.length === 0) {
-        finish();
+        settled = true;
+        if (frames.pendingBytes !== 0) {
+          fail(new Error(`tail stream ended with ${frames.pendingBytes} truncated trailing bytes`));
+        } else {
+          finish();
+        }
         return;
       }
       try {
         for (const body of frames.push(chunk)) onFrame(body);
       } catch (e) {
+        settled = true;
+        stopRemote();
         fail(e);
       }
     });
@@ -57,14 +74,19 @@ export class TauriTransport implements Transport {
       request: Array.from(request),
       onFrame: channel,
     });
+    streamId = id;
 
-    // The subscription may have been aborted while `tail_start` was in flight.
-    if (signal.aborted) {
-      await invoke("tail_stop", { id });
+    // The subscription may have been aborted (or failed early) while `tail_start` was in flight.
+    if (signal.aborted || settled) {
+      stopRemote();
+      if (settled) {
+        await ended;
+      }
       return;
     }
     const stop = () => {
-      void invoke("tail_stop", { id });
+      settled = true;
+      stopRemote();
       finish();
     };
     signal.addEventListener("abort", stop, { once: true });
@@ -72,6 +94,7 @@ export class TauriTransport implements Transport {
       await ended;
     } finally {
       signal.removeEventListener("abort", stop);
+      stopRemote();
     }
   }
 }

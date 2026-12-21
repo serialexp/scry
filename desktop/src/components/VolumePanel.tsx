@@ -93,7 +93,7 @@ function toPlot(vd: VolumeData): { data: uPlot.AlignedData; opts: Partial<uPlot.
   };
 }
 
-const VolumePanel: Component = () => {
+const VolumePanelInner: Component = () => {
   let host!: HTMLDivElement;
   let plot: uPlot | null = null;
   let ro: ResizeObserver | null = null;
@@ -154,8 +154,7 @@ const VolumePanel: Component = () => {
   });
 
   return (
-    <Show when={state.signal === "Logs"}>
-      <section class="volume-panel">
+    <section class="volume-panel">
         <div class="volume-head">
           <span class="volume-title">Log volume</span>
           <Show when={volumeData()}>
@@ -189,9 +188,14 @@ const VolumePanel: Component = () => {
         <Show when={volumeStatus() === "ready"}>
           <div class="volume-hint">Drag across the chart to zoom to a range.</div>
         </Show>
-      </section>
-    </Show>
+    </section>
   );
 };
+
+const VolumePanel: Component = () => (
+  <Show when={state.signal === "Logs"}>
+    <VolumePanelInner />
+  </Show>
+);
 
 export default VolumePanel;

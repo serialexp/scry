@@ -92,7 +92,7 @@ function toPlot(mc: MetricsChartData): {
   };
 }
 
-const MetricsPanel: Component = () => {
+const MetricsPanelInner: Component = () => {
   let host!: HTMLDivElement;
   let metricInput!: HTMLInputElement;
   let plot: uPlot | null = null;
@@ -188,8 +188,7 @@ const MetricsPanel: Component = () => {
   });
 
   return (
-    <Show when={state.signal === "Metrics"}>
-      <section class="metrics-panel">
+    <section class="metrics-panel">
         <div class="metrics-controls">
           <label class="metric-field">
             <span>metric</span>
@@ -338,9 +337,14 @@ const MetricsPanel: Component = () => {
             )}</For>
           </div>
         </Show>
-      </section>
-    </Show>
+    </section>
   );
 };
+
+const MetricsPanel: Component = () => (
+  <Show when={state.signal === "Metrics"}>
+    <MetricsPanelInner />
+  </Show>
+);
 
 export default MetricsPanel;

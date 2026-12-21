@@ -26,6 +26,7 @@ const InspectorRail: Component = () => {
     <aside class="inspector">
       <Show
         when={selected()}
+        keyed
         fallback={
           <div class="inspector-empty">
             <div class="inspector-empty-title">Inspector</div>
@@ -38,8 +39,7 @@ const InspectorRail: Component = () => {
           </div>
         }
       >
-        {(sel) => {
-          const s = sel();
+        {(s) => {
           const sev = severity(s.sev);
           const ts = fmtTs(s.ts);
           const fields = [...s.labels, ...s.attrs];

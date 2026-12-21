@@ -300,6 +300,8 @@ export async function login(password: string): Promise<boolean> {
 
 /** Clear the session and drop back to the login screen. */
 export async function logout(): Promise<void> {
+  stopLive();
+  setRefreshInterval(0);
   try {
     await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
   } finally {
@@ -378,12 +380,16 @@ export { fleetStatus, fleetInstances, fleetError, fleetUpdatedAt };
 
 /** Refresh the complete fleet through the selected queryd. Safe to call from a
  * timer: failures preserve the previous snapshot while exposing the error. */
+let fleetSeq = 0;
+
 export async function refreshFleet(): Promise<void> {
+  const seq = ++fleetSeq;
   setFleetStatus("loading");
   setFleetError(null);
   try {
     const transport = await getTransport();
     const instances = await fetchFleetStatus(transport, inBrowser ? state.target : state.addr);
+    if (seq !== fleetSeq) return;
     instances.sort(
       (a, b) => a.role.localeCompare(b.role) || a.instance_id.localeCompare(b.instance_id),
     );
@@ -391,6 +397,7 @@ export async function refreshFleet(): Promise<void> {
     setFleetUpdatedAt(Date.now());
     setFleetStatus("ready");
   } catch (err) {
+    if (seq !== fleetSeq) return;
     if (err instanceof UnauthorizedError) setAuthed(false);
     setFleetError(err instanceof Error ? err.message : String(err));
     setFleetStatus("error");
@@ -476,7 +483,10 @@ function specFromForm(): QuerySpec {
 
 /** Run a pre-built spec, recording the result under `kind`. Shared by the
  *  form-driven query and the traces frames-overview / drill-in actions. */
+let runSeq = 0;
+
 async function runSpec(spec: QuerySpec, kind: "default" | "frames"): Promise<void> {
+  const seq = ++runSeq;
   setState({ status: "running", error: null });
   // A fresh result invalidates the inspector selection (it references old rows).
   setSelectedSig(null);
@@ -486,6 +496,7 @@ async function runSpec(spec: QuerySpec, kind: "default" | "frames"): Promise<voi
     // resolves against its allowlist.
     const dest = inBrowser ? state.target.trim() : state.addr.trim();
     const res = await runQuery(transport, dest, spec);
+    if (seq !== runSeq) return;
     setResultKind(kind);
     setResultTable(res.table);
     setResultTiming(res.timing ?? null);
@@ -497,6 +508,7 @@ async function runSpec(spec: QuerySpec, kind: "default" | "frames"): Promise<voi
       elapsedMs: res.elapsedMs,
     });
   } catch (e) {
+    if (seq !== runSeq) return;
     setResultTable(null);
     setResultTiming(null);
     // A 401 from the relay means our session lapsed mid-use: drop back to the
@@ -578,6 +590,7 @@ function scopeKey(scope: MetaScope, dest: string): string {
 export async function refreshLabels(force = false): Promise<void> {
   if (!signalHasLabels(state.signal)) {
     metaKey = "";
+    ++metaSeq;
     setLabelNames([]);
     setLabelValues({});
     setLabelStatus("idle");
@@ -603,6 +616,7 @@ export async function refreshLabels(force = false): Promise<void> {
     setLabelStatus("ready");
   } catch (e) {
     if (seq !== metaSeq) return;
+    if (e instanceof UnauthorizedError) setAuthed(false);
     const message =
       e instanceof Error ? e.message : String(e);
     setLabelNames([]);
@@ -620,17 +634,18 @@ export async function ensureLabelValues(name: string): Promise<void> {
   const scope = currentMetaScope();
   const dest = metaDest();
   if (inBrowser && (!authed() || dest === "")) return;
-  const keyAtStart = metaKey || scopeKey(scope, dest);
+  const seqAtStart = metaSeq;
   try {
     const transport = await getTransport();
     const values = await fetchLabelValues(transport, dest, scope, n);
-    if ((metaKey || keyAtStart) !== keyAtStart) return; // scope changed under us
+    if (seqAtStart !== metaSeq) return; // scope changed under us
     setLabelValues((prev) => ({ ...prev, [n]: values }));
   } catch (e) {
     // Leave uncached so a later interaction can retry. Surface the failure too:
     // the metrics picker loads `__name__` without opening the fields strip, and
     // silently swallowing this made a dead queryd look like "no metrics".
-    if ((metaKey || keyAtStart) !== keyAtStart) return;
+    if (seqAtStart !== metaSeq) return;
+    if (e instanceof UnauthorizedError) setAuthed(false);
     setLabelError(e instanceof Error ? e.message : String(e));
     setLabelStatus("error");
   }
@@ -644,6 +659,7 @@ export async function ensureLabelValues(name: string): Promise<void> {
 // (`labels['key']`), which metrics results don't carry yet. Counts reset
 // whenever the query is (re)run, so they always reflect the active filters.
 
+let labelValueCountsSeq = 0;
 const [labelValueCounts, setLabelValueCounts] = createSignal<
   Record<string, Record<string, number>>
 >({});
@@ -676,6 +692,7 @@ export async function ensureLabelValueCounts(name: string): Promise<void> {
   const dest = metaDest();
   if (inBrowser && (!authed() || dest === "")) return;
 
+  const countsSeq = labelValueCountsSeq;
   const sql =
     `SELECT labels['${sqlStrLit(n)}'] AS v, count(*) AS c ` +
     `FROM logs GROUP BY v ORDER BY c DESC`;
@@ -689,6 +706,7 @@ export async function ensureLabelValueCounts(name: string): Promise<void> {
       sql,
       requestId: "webui-label-counts",
     });
+    if (countsSeq !== labelValueCountsSeq) return;
     const counts: Record<string, number> = {};
     for (const r of res.table.toArray()) {
       const o = (r?.toJSON?.() ?? {}) as Record<string, unknown>;
@@ -712,6 +730,7 @@ export async function runCurrentQuery(): Promise<void> {
   }
   // Counts are matcher-dependent; invalidate so an expanded name re-fetches
   // against the new filter set.
+  ++labelValueCountsSeq;
   setLabelValueCounts({});
   await runSpec(spec, "default");
   // Decode nested structured rows independently of the scalar chart. There is

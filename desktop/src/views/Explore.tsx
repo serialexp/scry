@@ -5,7 +5,7 @@
 //! the main result pane (volume + table/reader) and a right-hand inspector
 //! rail. All behaviour reads/writes the shared store — no prop drilling.
 
-import { Show, type Component } from "solid-js";
+import { onCleanup, Show, type Component } from "solid-js";
 
 import QueryBar from "../components/explore/QueryBar";
 import FieldsStrip from "../components/explore/FieldsStrip";
@@ -13,9 +13,14 @@ import InspectorRail from "../components/explore/InspectorRail";
 import ResultsTable from "../components/ResultsTable";
 import VolumePanel from "../components/VolumePanel";
 import MetricsPanel from "../components/explore/MetricsPanel";
-import { state } from "../store";
+import { setRefreshInterval, state, stopLive } from "../store";
 
 const Explore: Component = () => {
+  onCleanup(() => {
+    stopLive();
+    setRefreshInterval(0);
+  });
+
   return (
     <div class="explore">
       <QueryBar />

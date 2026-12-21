@@ -93,17 +93,27 @@ export class HttpTransport implements Transport {
     // tail path exists separately from `query`, which buffers to completion.
     const reader = res.body.getReader();
     const frames = new FrameStream();
+    let eof = false;
     try {
       for (;;) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          eof = true;
+          break;
+        }
         if (!value) continue;
         for (const body of frames.push(value)) onFrame(body);
+      }
+      if (eof && frames.pendingBytes !== 0 && !signal.aborted) {
+        throw new Error(`tail stream ended with ${frames.pendingBytes} truncated trailing bytes`);
       }
     } catch (e) {
       if (signal.aborted) return;
       throw e;
     } finally {
+      if (!eof) {
+        await reader.cancel().catch(() => {});
+      }
       reader.releaseLock();
     }
   }
