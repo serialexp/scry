@@ -103,6 +103,7 @@ async fn stored_meta(store: &Arc<dyn ObjectStore>) -> Vec<BlockMeta> {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn canonical_v2_crosses_pipeline_schema_boundaries_restarts_and_queries() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let tmp = TempDir::new().unwrap();

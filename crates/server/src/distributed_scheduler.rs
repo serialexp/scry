@@ -341,6 +341,7 @@ impl std::error::Error for ScheduleError {}
 /// Assign every block exactly once. Remote assignments obey worker/count/byte
 /// caps; anything which cannot safely be dispatched is retained by the local
 /// coordinator. Input order does not affect the result.
+#[allow(clippy::too_many_arguments)]
 pub fn schedule_blocks(
     deployment: &str,
     signal: &str,
@@ -464,15 +465,14 @@ pub fn schedule_blocks(
             }
             let is_local = worker_id == coordinator_id;
             let state = states.get(worker_id).copied().unwrap_or_default();
-            if !is_local {
-                if state.blocks >= config.maximum_blocks_per_worker
+            if !is_local
+                && (state.blocks >= config.maximum_blocks_per_worker
                     || state.bytes.saturating_add(block.estimated_bytes)
                         > config.maximum_bytes_per_worker
                     || (!active_remote.contains(worker_id)
-                        && active_remote.len() >= config.maximum_workers_per_query)
-                {
-                    continue;
-                }
+                        && active_remote.len() >= config.maximum_workers_per_query))
+            {
+                continue;
             }
             let projected_units = div_ceil(
                 state.bytes.saturating_add(block.estimated_bytes),
@@ -583,7 +583,7 @@ fn best_locality<'a>(
 }
 
 const fn div_ceil(value: u64, divisor: u64) -> u64 {
-    value / divisor + if value % divisor == 0 { 0 } else { 1 }
+    value.div_ceil(divisor)
 }
 
 /// Return the highest-scoring rendezvous member. Adding one worker can only move
@@ -778,9 +778,11 @@ mod tests {
                 ]
             })
             .collect();
-        let mut config = SchedulerConfig::default();
-        config.bytes_per_load_cost = 1;
-        config.cold_non_affinity_cost = 0;
+        let config = SchedulerConfig {
+            bytes_per_load_cost: 1,
+            cold_non_affinity_cost: 0,
+            ..Default::default()
+        };
         let result = run(&blocks, &workers, &offers, &config);
         assert_eq!(result.assignments.len(), blocks.len());
         assert_eq!(
@@ -840,9 +842,11 @@ mod tests {
                 ]
             })
             .collect();
-        let mut config = SchedulerConfig::default();
-        config.maximum_workers_per_query = 1;
-        config.maximum_blocks_per_worker = 1;
+        let config = SchedulerConfig {
+            maximum_workers_per_query: 1,
+            maximum_blocks_per_worker: 1,
+            ..Default::default()
+        };
         let result = run(&blocks, &workers, &offers, &config);
         assert_eq!(
             result
@@ -870,8 +874,10 @@ mod tests {
         }];
         let workers = [worker("a")];
         let offers = [offer("a", "huge", LocalityClass::CompleteMain)];
-        let mut config = SchedulerConfig::default();
-        config.maximum_bytes_per_worker = 100;
+        let config = SchedulerConfig {
+            maximum_bytes_per_worker: 100,
+            ..Default::default()
+        };
         let assignment = &run(&blocks, &workers, &offers, &config).assignments[0];
         assert_eq!(assignment.worker_id, "local");
         assert_eq!(assignment.reason, AssignmentReason::LocalFallback);
@@ -879,14 +885,18 @@ mod tests {
 
     #[test]
     fn configuration_is_bounded() {
-        let mut scheduler = SchedulerConfig::default();
-        scheduler.maximum_workers_per_query = MAX_WORKERS_PER_QUERY + 1;
+        let scheduler = SchedulerConfig {
+            maximum_workers_per_query: MAX_WORKERS_PER_QUERY + 1,
+            ..Default::default()
+        };
         assert_eq!(
             scheduler.validate().unwrap_err().field,
             "maximum_workers_per_query"
         );
-        let mut policy = EligibilityPolicy::default();
-        policy.maximum_memory_pressure_per_mille = 1_001;
+        let policy = EligibilityPolicy {
+            maximum_memory_pressure_per_mille: 1_001,
+            ..Default::default()
+        };
         assert_eq!(
             policy.validate().unwrap_err().field,
             "maximum_memory_pressure_per_mille"

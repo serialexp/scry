@@ -33,6 +33,7 @@ use tokio::net::TcpStream;
 /// Valkey; the `scry query` binary supplies an impl backed by the D-053 tail
 /// registry (`scry_valkey::discover_tail_endpoints`). `None` on the service ⇒
 /// the live half is refused (per decision 3, Valkey-required).
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait LiveDiscovery: Send + Sync {
     /// Return the current set of live ingester `host:port` endpoints (the

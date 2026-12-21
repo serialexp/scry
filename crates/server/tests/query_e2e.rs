@@ -1382,10 +1382,11 @@ async fn mid_scan_superseded_input_replans_to_replacement_without_row_loss() {
     );
     assert_eq!(total_rows(&result.batches), 250);
     assert_eq!(result.server_total_rows, 250);
-    let cat = catalog.lock().unwrap();
-    assert!(cat.get_block(old_meta.uuid).unwrap().is_none());
-    assert!(cat.get_block(replacement_meta.uuid).unwrap().is_some());
-    drop(cat);
+    {
+        let cat = catalog.lock().unwrap();
+        assert!(cat.get_block(old_meta.uuid).unwrap().is_none());
+        assert!(cat.get_block(replacement_meta.uuid).unwrap().is_some());
+    }
 
     let _ = shutdown_tx.send(());
     serve.await.unwrap().unwrap();

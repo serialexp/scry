@@ -88,6 +88,7 @@ impl std::fmt::Display for RuntimeMemoryFailure {
     }
 }
 
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait QueryMemoryGuard: Send + Sync {
     /// Runtime safety check. This method must never trigger global reclamation.
