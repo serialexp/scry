@@ -23,7 +23,7 @@ serde_json = "1"
 # Only the TCP + IO bits — the rest of the query protocol lives in
 # TypeScript. Tauri drives its own tokio runtime, so async commands run
 # on it without us building one.
-tokio = { version = "1", features = ["net", "io-util"] }
+tokio = { version = "1", features = ["net", "io-util", "time"] }
 
 [features]
 # This feature is used for production builds or when a dev server is not

@@ -28,15 +28,28 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tauri::ipc::{Channel, InvokeResponseBody, Response};
 use tauri::State;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 
 /// Read buffer for a tail stream. Records are small; this only bounds how much
 /// one `read` can hand over at once.
 const TAIL_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum time to establish a TCP connection or send a request frame.
+const IO_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum total time to read a query response before failing the call.
+const QUERY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Upper bound on total buffered bytes returned for a single query response.
+/// Matches a generous multiple of the 32 MiB per-frame ceiling while preventing
+/// an unbounded remote stream from OOMing the desktop shell.
+const MAX_QUERY_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Live tails in flight, so `tail_stop` can cancel one. Aborting the task drops
 /// its socket, which the server sees as EOF and deregisters.
@@ -59,29 +72,35 @@ struct TailRegistry {
 /// round-trip — important for multi-MB Arrow payloads).
 #[tauri::command]
 async fn run_query(addr: String, request: Vec<u8>) -> Result<Response, String> {
-    let mut stream = TcpStream::connect(&addr)
+    let mut stream = timeout(IO_SETUP_TIMEOUT, TcpStream::connect(&addr))
         .await
+        .map_err(|_| format!("connect to {addr}: timed out"))?
         .map_err(|e| format!("connect to {addr}: {e}"))?;
     stream.set_nodelay(true).ok();
 
-    stream
-        .write_all(&request)
-        .await
-        .map_err(|e| format!("write request: {e}"))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| format!("flush request: {e}"))?;
+    timeout(IO_SETUP_TIMEOUT, async {
+        stream.write_all(&request).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| "write request: timed out".to_owned())?
+    .map_err(|e| format!("write request: {e}"))?;
 
     // One connection per query: the daemon writes all response frames
     // then closes its write half, so reading to EOF yields the complete
-    // response. The 32 MiB-per-frame ceiling is enforced TS-side when
-    // de-framing; here we just accumulate.
+    // response, bounded by QUERY_READ_TIMEOUT and MAX_QUERY_RESPONSE_BYTES.
     let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
+    let mut limited = stream.take((MAX_QUERY_RESPONSE_BYTES + 1) as u64);
+    timeout(QUERY_READ_TIMEOUT, limited.read_to_end(&mut buf))
         .await
+        .map_err(|_| "read response: timed out".to_owned())?
         .map_err(|e| format!("read response: {e}"))?;
+    if buf.len() > MAX_QUERY_RESPONSE_BYTES {
+        return Err(format!(
+            "query response exceeded {} byte limit",
+            MAX_QUERY_RESPONSE_BYTES
+        ));
+    }
 
     Ok(Response::new(buf))
 }
@@ -106,22 +125,26 @@ async fn tail_start(
     on_frame: Channel<InvokeResponseBody>,
     registry: State<'_, Arc<TailRegistry>>,
 ) -> Result<u32, String> {
-    let mut stream = TcpStream::connect(&addr)
+    let mut stream = timeout(IO_SETUP_TIMEOUT, TcpStream::connect(&addr))
         .await
+        .map_err(|_| format!("connect to {addr}: timed out"))?
         .map_err(|e| format!("connect to {addr}: {e}"))?;
     stream.set_nodelay(true).ok();
-    stream
-        .write_all(&request)
-        .await
-        .map_err(|e| format!("write subscribe: {e}"))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| format!("flush subscribe: {e}"))?;
+    timeout(IO_SETUP_TIMEOUT, async {
+        stream.write_all(&request).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| "write subscribe: timed out".to_owned())?
+    .map_err(|e| format!("write subscribe: {e}"))?;
 
     let registry = registry.inner().clone();
     let id = registry.next_id.fetch_add(1, Ordering::Relaxed);
     let bookkeeping = registry.clone();
+    // Hold the tasks lock across spawn + insert so a fast-exiting tail task
+    // cannot run `remove(&id)` before `insert(id, handle)` and leak a dead
+    // JoinHandle in the registry.
+    let mut tasks = registry.tasks.lock().unwrap();
     let handle = tokio::spawn(async move {
         let mut buf = vec![0u8; TAIL_CHUNK_BYTES];
         loop {
@@ -145,7 +168,7 @@ async fn tail_start(
         // handles; `tail_stop` on an already-finished id is then a no-op.
         bookkeeping.tasks.lock().unwrap().remove(&id);
     });
-    registry.tasks.lock().unwrap().insert(id, handle);
+    tasks.insert(id, handle);
     Ok(id)
 }
 
