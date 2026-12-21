@@ -952,14 +952,18 @@ async fn test_send(
     else {
         let wait_until =
             Instant::now() + Duration::from_millis(u64::from(target.timeout_millis) + 1_000);
+        let mut poll_delay = Duration::from_millis(25);
+        const MAX_POLL_DELAY: Duration = Duration::from_secs(1);
         loop {
             if let Some(existing) = read_test_result(state.store.as_ref(), &event_id).await? {
                 return Ok(Json(existing));
             }
-            if Instant::now() >= wait_until {
+            let remaining = wait_until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(ApiError::Overloaded);
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(poll_delay.min(remaining)).await;
+            poll_delay = (poll_delay * 2).min(MAX_POLL_DELAY);
         }
     };
     // Every outcome, success or error, releases the lease before returning.
