@@ -1517,3 +1517,33 @@ fn out_of_order_ancestor_insert_marks_superseded_by_and_stages() {
     assert_eq!(due[0].entry.meta.uuid, ancestor.uuid);
     assert_eq!(due[0].output_uuid, descendant.uuid);
 }
+
+#[test]
+fn compaction_inputs_populates_compacted_from_from_block_lineage() {
+    let tmp = TempDir::new().unwrap();
+    let cat = Catalog::open(&tmp.path().join("cat.sqlite"), "scry-dev").unwrap();
+    let writer = Uuid::now_v7();
+
+    let a1 = Uuid::from_u128(10);
+    let a2 = Uuid::from_u128(20);
+    let b1 = Uuid::from_u128(30);
+
+    let mut m1 = meta(Uuid::now_v7(), writer, 1_000_000_000, 10);
+    m1.level = 1;
+    m1.compacted_from = vec![a1, a2];
+    let mut m2 = meta(Uuid::now_v7(), writer, 1_000_000_000, 10);
+    m2.level = 1;
+    m2.compacted_from = vec![b1];
+
+    cat.insert_block(&m1).unwrap();
+    cat.insert_block(&m2).unwrap();
+
+    let inputs = cat.compaction_inputs(2, 3, Some("dummy")).unwrap();
+    assert_eq!(inputs.len(), 2);
+    let by_uuid: std::collections::HashMap<Uuid, Vec<Uuid>> = inputs
+        .into_iter()
+        .map(|e| (e.meta.uuid, e.meta.compacted_from))
+        .collect();
+    assert_eq!(by_uuid.get(&m1.uuid), Some(&vec![a1, a2]));
+    assert_eq!(by_uuid.get(&m2.uuid), Some(&vec![b1]));
+}

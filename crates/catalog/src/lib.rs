@@ -723,8 +723,12 @@ impl Catalog {
                AND deleted_at IS NULL AND superseded = 0
              ORDER BY byte_size, ts_min, uuid LIMIT ?6",
         )?;
+        let mut lineage = self
+            .conn
+            .prepare_cached("SELECT ancestor_uuid FROM block_lineage WHERE descendant_uuid = ?1")?;
         let mut groups = partitions.query(params![self.bucket, signal, max_level, fanout])?;
         let mut out = Vec::new();
+        let mut uuid_buf = Uuid::encode_buffer();
         while let Some(row) = groups.next()? {
             let signal = row.get_ref(0)?.as_str()?;
             let date = row.get_ref(1)?.as_str()?;
@@ -735,7 +739,24 @@ impl Catalog {
                 row_to_entry,
             )?;
             for input in selected {
-                out.push(input?);
+                let mut entry = input?;
+                let descendant: &str = entry.meta.uuid.hyphenated().encode_lower(&mut uuid_buf);
+                let ancestor_rows = lineage.query_map([descendant], |r| {
+                    let s: String = r.get(0)?;
+                    Uuid::parse_str(&s).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })
+                })?;
+                for ancestor in ancestor_rows {
+                    entry.meta.compacted_from.push(ancestor?);
+                }
+                entry.meta.compacted_from.sort_unstable();
+                entry.meta.compacted_from.dedup();
+                out.push(entry);
             }
         }
         Ok(out)
