@@ -40,12 +40,14 @@ export interface AlertMonitor {
   execution_error: ExecutionErrorPolicy;
   labels: [string, string][];
   annotations: [string, string][];
+  notification_target_ids: string[];
   created_at_unix_nano: string;
   updated_at_unix_nano: string;
 }
 
 export interface AlertInstanceState {
-  monitor_revision: string;
+  /** A number, unlike `AlertMonitor.revision`. */
+  monitor_revision: number;
   status: AlertStatus;
   since_unix_nano: string;
   last_evaluated_at_unix_nano: string;
@@ -75,7 +77,11 @@ export interface MonitorDraft {
   recoverForSeconds: string;
   noData: NoDataPolicy;
   executionError: ExecutionErrorPolicy;
+  notificationTargetIds: string[];
 }
+
+/** The service's own limit on targets per monitor. */
+export const MAX_NOTIFICATION_TARGETS = 7;
 
 export const EMPTY_DRAFT: MonitorDraft = {
   name: "",
@@ -91,6 +97,7 @@ export const EMPTY_DRAFT: MonitorDraft = {
   recoverForSeconds: "0",
   noData: "no_data",
   executionError: "error",
+  notificationTargetIds: [],
 };
 
 export class AlertApiError extends Error {
@@ -104,19 +111,23 @@ export class AlertApiError extends Error {
   }
 }
 
-type Fetch = typeof globalThis.fetch;
+export type Fetch = typeof globalThis.fetch;
+
+/** The default for API clients. Browsers reject native `fetch` when it is called
+ *  as a method of another object, which `this.fetcher(…)` would do. */
+export const browserFetch: Fetch = (input, init) => globalThis.fetch(input, init);
 
 function endpoint(path: string): string {
   return `/api/v1/alerts${path}`;
 }
 
-function targetHeaders(targetId: string): Headers {
+export function targetHeaders(targetId: string): Headers {
   const headers = new Headers();
   if (targetId) headers.set("x-scry-target", targetId);
   return headers;
 }
 
-async function responseError(response: Response): Promise<AlertApiError> {
+export async function responseError(response: Response): Promise<AlertApiError> {
   let message = `Alert API request failed (${response.status})`;
   const text = await response.text();
   if (text) {
@@ -131,7 +142,7 @@ async function responseError(response: Response): Promise<AlertApiError> {
 }
 
 export class AlertApiClient {
-  constructor(private readonly fetcher: Fetch = globalThis.fetch) {}
+  constructor(private readonly fetcher: Fetch = browserFetch) {}
 
   private async csrf(): Promise<string> {
     // Fetch per mutation. A cached nonce would outlive logout/login because this
@@ -241,6 +252,9 @@ export function monitorFromDraft(
   if (!targetId) throw new Error("Select a query target");
   if (!draft.sql.trim()) throw new Error("A restricted scalar SQL query is required");
   if (!Number.isFinite(threshold)) throw new Error("Threshold must be a finite number");
+  if (draft.notificationTargetIds.length > MAX_NOTIFICATION_TARGETS) {
+    throw new Error(`Select at most ${MAX_NOTIFICATION_TARGETS} notification targets`);
+  }
   const now = (BigInt(nowMs) * 1_000_000n).toString();
   return {
     schema_version: 1,
@@ -264,6 +278,7 @@ export function monitorFromDraft(
     execution_error: draft.executionError,
     labels: current?.labels ?? [],
     annotations: current?.annotations ?? [],
+    notification_target_ids: [...draft.notificationTargetIds],
     created_at_unix_nano: current?.created_at_unix_nano ?? now,
     updated_at_unix_nano: now,
   };
@@ -284,13 +299,14 @@ export function draftFromMonitor(monitor: AlertMonitor): MonitorDraft {
     recoverForSeconds: String(monitor.recover_for_seconds),
     noData: monitor.no_data,
     executionError: monitor.execution_error,
+    notificationTargetIds: [...monitor.notification_target_ids],
   };
 }
 
 export type DisplayAlertStatus = AlertStatus | "stale" | "unavailable";
 
 export function displayStatus(summary: MonitorSummary): DisplayAlertStatus {
-  if (summary.state && summary.state.monitor_revision !== summary.monitor.revision) return "unavailable";
+  if (summary.state && String(summary.state.monitor_revision) !== summary.monitor.revision) return "unavailable";
   if (!summary.monitor.enabled) return "disabled";
   if (!summary.state) return "unavailable";
   if (summary.state.stale) return "stale";
@@ -299,6 +315,8 @@ export function displayStatus(summary: MonitorSummary): DisplayAlertStatus {
 
 interface AlertStoreState {
   monitors: MonitorSummary[];
+  /** Query target whose monitors are loaded; null until the first success. */
+  loadedTarget: string | null;
   loading: boolean;
   saving: boolean;
   error: string | null;
@@ -308,7 +326,7 @@ interface AlertStoreState {
 
 export function createAlertStore(client = new AlertApiClient()) {
   const [alerts, setAlerts] = createStore<AlertStoreState>({
-    monitors: [], loading: false, saving: false, error: null, conflict: null, validated: false,
+    monitors: [], loadedTarget: null, loading: false, saving: false, error: null, conflict: null, validated: false,
   });
 
   let activeTarget: string | undefined;
@@ -328,7 +346,7 @@ export function createAlertStore(client = new AlertApiClient()) {
     activeTarget = targetId;
     const operationGeneration = ++generation;
     setAlerts({
-      ...(targetChanged ? { monitors: [] } : {}),
+      ...(targetChanged ? { monitors: [], loadedTarget: null } : {}),
       loading: true,
       saving: false,
       error: null,
@@ -337,7 +355,7 @@ export function createAlertStore(client = new AlertApiClient()) {
     });
     try {
       const monitors = await client.list(targetId);
-      if (isCurrent(targetId, operationGeneration)) setAlerts({ monitors, loading: false });
+      if (isCurrent(targetId, operationGeneration)) setAlerts({ monitors, loadedTarget: targetId, loading: false });
     } catch (error) {
       if (isCurrent(targetId, operationGeneration)) {
         fail(error);

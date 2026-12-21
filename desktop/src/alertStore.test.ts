@@ -6,6 +6,7 @@ import {
   EMPTY_DRAFT,
   createAlertStore,
   displayStatus,
+  draftFromMonitor,
   monitorFromDraft,
   type AlertInstanceState,
   type AlertMonitor,
@@ -29,7 +30,7 @@ function summary(status: AlertInstanceState["status"] = "inactive", stale = fals
   return {
     monitor: monitor(),
     state: {
-      monitor_revision: "1",
+      monitor_revision: 1,
       status,
       since_unix_nano: "1",
       last_evaluated_at_unix_nano: "2",
@@ -69,6 +70,14 @@ describe("monitor form mapping", () => {
       condition: { comparator: "gt", threshold: 12.5 },
       created_at_unix_nano: "42000000",
     });
+  });
+
+  it("keeps the notification targets of an edited monitor", () => {
+    const current = monitor({ notification_target_ids: ["pager", "chat"] });
+    const draft = draftFromMonitor(current);
+    expect(monitorFromDraft(draft, "prod", current).notification_target_ids).toEqual(["pager", "chat"]);
+    expect(() => monitorFromDraft({ ...draft, notificationTargetIds: Array(8).fill("x") }, "prod", current))
+      .toThrow("Select at most 7 notification targets");
   });
 
   it("rejects invalid local scalar fields before sending", () => {

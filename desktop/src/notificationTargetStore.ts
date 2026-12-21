@@ -1,5 +1,7 @@
 import { createStore, produce } from "solid-js/store";
 
+import { browserFetch, type Fetch } from "./alertStore";
+
 export type NotificationFormatId = "generic_json" | "slack_compatible" | "cross_notifier";
 
 export interface NotificationHeader {
@@ -93,7 +95,6 @@ export class NotificationTargetApiError extends Error {
   }
 }
 
-type Fetch = typeof globalThis.fetch;
 const BASE = "/api/v1/alerts/notification-targets";
 
 function targetHeaders(targetId: string): Headers {
@@ -125,7 +126,7 @@ async function responseError(response: Response): Promise<NotificationTargetApiE
 }
 
 export class NotificationTargetApiClient {
-  constructor(private readonly fetcher: Fetch = globalThis.fetch) {}
+  constructor(private readonly fetcher: Fetch = browserFetch) {}
 
   private async csrf(): Promise<string> {
     // Deliberately fetch a nonce for every POST/PUT/DELETE. This client survives
@@ -281,6 +282,8 @@ export function draftFromNotificationTarget(target: NotificationTargetView): Not
 
 interface NotificationTargetState {
   targets: NotificationTargetView[];
+  /** Query target whose list is loaded; null until the first success. */
+  loadedTarget: string | null;
   loading: boolean;
   saving: boolean;
   error: string | null;
@@ -292,7 +295,7 @@ interface NotificationTargetState {
 
 export function createNotificationTargetStore(client = new NotificationTargetApiClient()) {
   const [notificationTargets, setNotificationTargets] = createStore<NotificationTargetState>({
-    targets: [], loading: false, saving: false, error: null, conflict: null, validated: false, preview: null, testResult: null,
+    targets: [], loadedTarget: null, loading: false, saving: false, error: null, conflict: null, validated: false, preview: null, testResult: null,
   });
   let activeTarget: string | undefined;
   let generation = 0;
@@ -308,10 +311,10 @@ export function createNotificationTargetStore(client = new NotificationTargetApi
     const changed = activeTarget !== undefined && activeTarget !== targetId;
     activeTarget = targetId;
     const operationGeneration = ++generation;
-    setNotificationTargets({ ...(changed ? { targets: [] } : {}), loading: true, saving: false, error: null, conflict: null, validated: false, preview: null, testResult: null });
+    setNotificationTargets({ ...(changed ? { targets: [], loadedTarget: null } : {}), loading: true, saving: false, error: null, conflict: null, validated: false, preview: null, testResult: null });
     try {
       const targets = await client.list(targetId);
-      if (isCurrent(targetId, operationGeneration)) setNotificationTargets({ targets, loading: false });
+      if (isCurrent(targetId, operationGeneration)) setNotificationTargets({ targets, loadedTarget: targetId, loading: false });
     } catch (error) {
       if (isCurrent(targetId, operationGeneration)) { fail(error); setNotificationTargets("loading", false); }
     }
@@ -352,3 +355,40 @@ export function createNotificationTargetStore(client = new NotificationTargetApi
 }
 
 export const notificationTargetStore = createNotificationTargetStore();
+
+export interface TargetOption {
+  id: string;
+  name: string;
+  state: "enabled" | "disabled" | "deleted";
+  selected: boolean;
+}
+
+/** Selected targets first, in selection order, then up to `limit` others whose
+ *  name matches `filter`. A selected target missing from the list was deleted. */
+export function targetOptions(
+  targets: readonly NotificationTargetView[],
+  selected: readonly string[],
+  filter: string,
+  limit = 50,
+): { options: TargetOption[]; hidden: number } {
+  const byId = new Map(targets.map((target) => [target.id, target]));
+  const chosen: TargetOption[] = selected.map((id) => {
+    const target = byId.get(id);
+    return target
+      ? { id, name: target.name, state: target.enabled ? "enabled" : "disabled", selected: true }
+      : { id, name: `Target ${id.slice(0, 8)}`, state: "deleted", selected: true };
+  });
+  const needle = filter.trim().toLowerCase();
+  const others = targets
+    .filter((target) => !selected.includes(target.id) && target.name.toLowerCase().includes(needle))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return {
+    options: [
+      ...chosen,
+      ...others.slice(0, limit).map((target): TargetOption => ({
+        id: target.id, name: target.name, state: target.enabled ? "enabled" : "disabled", selected: false,
+      })),
+    ],
+    hidden: Math.max(0, others.length - limit),
+  };
+}

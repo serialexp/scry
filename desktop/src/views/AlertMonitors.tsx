@@ -10,6 +10,7 @@ import {
   onMount,
   type Component,
 } from "solid-js";
+import { A, useSearchParams } from "@solidjs/router";
 
 import {
   EMPTY_DRAFT,
@@ -20,6 +21,8 @@ import {
   type AlertMonitor,
   type MonitorDraft,
 } from "../alertStore";
+import NotificationTargetPicker from "../components/NotificationTargetPicker";
+import { notificationTargetStore } from "../notificationTargetStore";
 import { inBrowser, state, targets } from "../store";
 
 const POLL_MS = 30_000;
@@ -30,6 +33,7 @@ function dateTime(nanos: string): string {
 }
 
 const Alerts: Component = () => {
+  const [params, setParams] = useSearchParams<{ monitor?: string; target?: string }>();
   const [editing, setEditing] = createSignal<AlertMonitor | null | undefined>(undefined);
   const [draft, setDraft] = createSignal<MonitorDraft>({ ...EMPTY_DRAFT });
   const [localError, setLocalError] = createSignal<string | null>(null);
@@ -41,8 +45,31 @@ const Alerts: Component = () => {
 
   const refresh = () => alertStore.load(state.target);
 
+  createEffect(() => {
+    const target = state.target;
+    if (inBrowser && targetCapability()?.alerts === true) void notificationTargetStore.load(target);
+  });
+
+  // `?monitor=` opens that monitor once this connection's monitors are loaded,
+  // by this visit: an older list would open a revision that cannot be saved.
+  const [fresh, setFresh] = createSignal(false);
+  let opened: string | undefined;
+  createEffect(() => {
+    const id = params.monitor;
+    if (!id) {
+      opened = undefined;
+      return;
+    }
+    // `target` is still set while the link's connection is being selected.
+    if (id === opened || !fresh() || params.target || !state.target || alertStore.alerts.loadedTarget !== state.target) return;
+    opened = id;
+    const found = alertStore.alerts.monitors.find((entry) => entry.monitor.id === id);
+    if (found) startEdit(found.monitor);
+    else setLocalError("The linked monitor does not exist on this connection. It may have been deleted.");
+  });
+
   onMount(() => {
-    if (inBrowser) void refresh();
+    if (inBrowser) void refresh().then(() => setFresh(true));
     const timer = window.setInterval(() => {
       if (inBrowser && !isOpen()) void refresh();
     }, POLL_MS);
@@ -71,6 +98,17 @@ const Alerts: Component = () => {
     setEditing(monitor);
   };
 
+  const select = (monitor: AlertMonitor) => {
+    startEdit(monitor);
+    opened = monitor.id;
+    setParams({ monitor: monitor.id }, { replace: true });
+  };
+
+  const close = () => {
+    setEditing(undefined);
+    if (params.monitor) setParams({ monitor: undefined }, { replace: true });
+  };
+
   const build = (): AlertMonitor | null => {
     try {
       setLocalError(null);
@@ -90,13 +128,13 @@ const Alerts: Component = () => {
     const monitor = build();
     if (!monitor) return;
     const expectedRevision = editing()?.revision;
-    if (await alertStore.save(state.target, monitor, expectedRevision)) setEditing(undefined);
+    if (await alertStore.save(state.target, monitor, expectedRevision)) close();
   };
 
   const remove = async () => {
     const monitor = editing();
     if (!monitor || !window.confirm(`Delete “${monitor.name}”? This cannot be undone.`)) return;
-    if (await alertStore.remove(state.target, monitor)) setEditing(undefined);
+    if (await alertStore.remove(state.target, monitor)) close();
   };
 
   const field = <K extends keyof MonitorDraft>(key: K, value: MonitorDraft[K]) =>
@@ -131,7 +169,7 @@ const Alerts: Component = () => {
         {(message) => (
           <div class="alerts-conflict" role="alert">
             <span>{message()}</span>
-            <button type="button" onClick={() => { setEditing(undefined); void refresh(); }}>Reload latest revision</button>
+            <button type="button" onClick={() => { close(); void refresh(); }}>Reload latest revision</button>
           </div>
         )}
       </Show>
@@ -155,7 +193,7 @@ const Alerts: Component = () => {
               <For each={sorted()}>{(summary) => {
                 const status = () => displayStatus(summary);
                 return (
-                  <button class="alert-row" classList={{ selected: editing()?.id === summary.monitor.id }} type="button" onClick={() => canMutate() && startEdit(summary.monitor)}>
+                  <button class="alert-row" classList={{ selected: editing()?.id === summary.monitor.id }} type="button" onClick={() => select(summary.monitor)}>
                     <span class={`alert-status status-${status()}`}>{status().replace("_", " ")}</span>
                     <span class="alert-row-main">
                       <strong>{summary.monitor.name}</strong>
@@ -176,12 +214,13 @@ const Alerts: Component = () => {
               <form class="alert-editor" onSubmit={(event) => { event.preventDefault(); void save(); }}>
                 <header>
                   <div>
-                    <h2>{isEdit() ? "Edit monitor" : "Create monitor"}</h2>
+                    <h2>{!canMutate() ? "Monitor" : isEdit() ? "Edit monitor" : "Create monitor"}</h2>
                     <Show when={editing()}>{(monitor) => <small>Revision {monitor().revision} · {monitor().id}</small>}</Show>
                   </div>
-                  <button class="icon-button" type="button" aria-label="Close editor" onClick={() => setEditing(undefined)}>×</button>
+                  <button class="icon-button" type="button" aria-label="Close editor" onClick={close}>×</button>
                 </header>
 
+                <fieldset class="alert-fields" disabled={!canMutate()}>
                 <label class="wide">Name<input required maxlength="160" value={draft().name} onInput={(e) => field("name", e.currentTarget.value)} /></label>
                 <label>Signal<select value={draft().signal} onChange={(e) => field("signal", e.currentTarget.value as MonitorDraft["signal"])}>
                   <option value="metrics">Metrics</option><option value="logs">Logs</option><option value="traces">Traces</option><option value="profiles">Profiles</option>
@@ -199,6 +238,9 @@ const Alerts: Component = () => {
                 <label>No data<select value={draft().noData} onChange={(e) => field("noData", e.currentTarget.value as MonitorDraft["noData"])}><option value="no_data">Show no data</option><option value="firing">Fire</option></select></label>
                 <label>Execution error<select value={draft().executionError} onChange={(e) => field("executionError", e.currentTarget.value as MonitorDraft["executionError"])}><option value="error">Show error</option><option value="keep_last">Keep last (stale)</option><option value="firing">Fire</option></select></label>
                 <label class="alert-enabled wide"><input type="checkbox" checked={draft().enabled} onChange={(e) => field("enabled", e.currentTarget.checked)} /> Enabled</label>
+                <NotificationTargetPicker value={draft().notificationTargetIds} onChange={(ids) => field("notificationTargetIds", ids)} />
+                </fieldset>
+                <Show when={editing()}>{(monitor) => <A class="wide" href={`/alerts?section=deliveries&monitor=${monitor().id}`}>Notification deliveries of this monitor</A>}</Show>
 
                 <Show when={alertStore.alerts.validated}><div class="alert-valid wide">Definition is valid.</div></Show>
                 <footer class="wide">
