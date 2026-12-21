@@ -144,11 +144,17 @@ pub struct EvaluationContext {
 }
 
 impl EvaluationContext {
-    fn monitor_url(&self, id: MonitorId) -> String {
-        self.public_url
-            .as_ref()
-            .map(|base| format!("{base}/alerts?monitor={id}"))
-            .unwrap_or_default()
+    /// Link opening `monitor` in the browser UI, whose routes live in the URL
+    /// fragment. `target` selects the connection the monitor is served by.
+    fn monitor_url(&self, monitor: &Monitor) -> String {
+        let Some(base) = &self.public_url else {
+            return String::new();
+        };
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("monitor", &monitor.id.to_string())
+            .append_pair("target", &monitor.query.target_id)
+            .finish();
+        format!("{base}/#/alerts?{query}")
     }
 }
 
@@ -311,7 +317,7 @@ async fn evaluate_under_guard(
 
     let transition = change.transitioned.then(|| {
         let created_at_unix_nano = (context.clock)();
-        let scry_url = context.monitor_url(monitor.id);
+        let scry_url = context.monitor_url(monitor);
         let notification_intents = change.notification.map_or_else(Vec::new, |kind| {
             let intents = IntentContext {
                 deployment_id: &context.deployment_id,

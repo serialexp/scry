@@ -3,8 +3,8 @@ use std::sync::Arc;
 use object_store::{memory::InMemory, ObjectStore, ObjectStoreExt};
 use scry_alert::{
     rule_revision_key, rule_tombstone_key, AlertStore, AlertsDb, Comparator, ExecutionErrorPolicy,
-    Monitor, MonitorId, NoDataPolicy, RuleTombstone, ScalarCondition, ScalarQuery, Signal,
-    ALERT_RECORD_SCHEMA_VERSION, MONITOR_SCHEMA_VERSION,
+    Monitor, MonitorId, NoDataPolicy, NotificationTargetId, RuleTombstone, ScalarCondition,
+    ScalarQuery, Signal, ALERT_RECORD_SCHEMA_VERSION, MONITOR_SCHEMA_VERSION,
 };
 use scry_alertd::{serve_control_for_test, QueryTarget};
 use uuid::Uuid;
@@ -386,5 +386,84 @@ async fn an_unpublished_revision_left_by_a_crashed_command_never_blocks_a_save()
         StatusCode::CONFLICT
     );
 
+    api.server.abort();
+}
+
+fn webhook(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "name": name,
+        "enabled": true,
+        "kind": {"type":"webhook", "url":"https://example.com/hook"},
+        "timeout_ms": 1000,
+        "headers": [],
+        "format": {"type":"builtin", "format_id":"generic_json"},
+        "secret": {"action":"set", "value":"top-secret"}
+    })
+}
+
+/// A monitor may only gain live targets, but one deleted later must not stand
+/// in the way of editing or disabling it.
+#[tokio::test]
+async fn a_monitor_only_gains_notification_targets_that_exist() {
+    use reqwest::StatusCode;
+
+    let api = Api::start().await;
+    let url = |path: &str| format!("http://{}/v1/{path}", api.address);
+    let post = |path: &str| {
+        api.client
+            .post(url(path))
+            .bearer_auth(TOKEN)
+            .header("idempotency-key", Uuid::new_v4().to_string())
+    };
+    let created: serde_json::Value = post("notification-targets")
+        .json(&webhook("pager"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pager = NotificationTargetId(created["id"].as_str().unwrap().parse().unwrap());
+
+    let mut rule = monitor();
+    let unknown = NotificationTargetId::new();
+    rule.notification_target_ids = vec![pager, unknown];
+    for path in ["monitors", "monitors/validate"] {
+        let refused = post(path).json(&rule).send().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{path}");
+        let message = refused.text().await.unwrap();
+        assert!(message.contains(&unknown.to_string()), "{message}");
+    }
+    rule.notification_target_ids = vec![pager];
+    api.create(&rule).await;
+
+    let deleted = api
+        .client
+        .delete(url(&format!("notification-targets/{pager}")))
+        .bearer_auth(TOKEN)
+        .header("idempotency-key", Uuid::new_v4().to_string())
+        .header("if-match", "\"1\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+    rule.revision = 2;
+    rule.enabled = false;
+    let command = Uuid::new_v4().to_string();
+    assert_eq!(api.update(&rule, &command, 1).await, StatusCode::OK);
+    rule.revision = 3;
+    rule.notification_target_ids = vec![];
+    let command = Uuid::new_v4().to_string();
+    assert_eq!(api.update(&rule, &command, 2).await, StatusCode::OK);
+    // Once dropped, it cannot be selected again.
+    rule.revision = 4;
+    rule.notification_target_ids = vec![pager];
+    let command = Uuid::new_v4().to_string();
+    assert_eq!(
+        api.update(&rule, &command, 3).await,
+        StatusCode::BAD_REQUEST
+    );
     api.server.abort();
 }

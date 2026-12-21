@@ -449,7 +449,10 @@ async fn an_incident_notifies_once_per_edge_and_resolves_whom_it_fired_at() {
     assert_eq!(body["event_id"], intent.event_id.to_string());
     assert_eq!(
         body["scry_url"],
-        format!("https://scry.example/alerts?monitor={}", rule.id)
+        format!(
+            "https://scry.example/#/alerts?monitor={}&target=local",
+            rule.id
+        )
     );
     assert_eq!(
         harness.head(rule.id).await.open_notification_targets,

@@ -838,6 +838,118 @@ async fn a_stuck_target_occupies_only_its_share() {
     assert_eq!(count(stuck.id), 6);
 }
 
+#[tokio::test]
+async fn the_api_lists_filters_and_explains_deliveries() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let world = World::new();
+    let (target, other) = (world.target().await, world.target().await);
+    let monitor = world.monitor().await;
+    world.script([status(500), status(200)]);
+    let first = world.fire(&monitor, &target).await;
+    let mut instance = world.instance().await;
+    instance.run().await;
+    let next = instance.delivery(first).await.state;
+    world.advance_to(next.next_attempt_at_unix_nano.unwrap());
+    instance.run().await;
+    world.script([status(410)]);
+    let failed = world.fire(&world.monitor().await, &other).await;
+    instance.converge().await;
+    instance.run().await;
+
+    let context = &instance.context;
+    let app = crate::router(crate::AppState {
+        token: Arc::from("token"),
+        store: world.store.clone(),
+        db: context.db.clone(),
+        permits: Arc::new(Semaphore::new(4)),
+        target_mutations: Arc::new(Semaphore::new(1)),
+        test_sends: Arc::new(Semaphore::new(1)),
+        query_targets: Arc::new(vec![]),
+        deployment_id: context.deployment_id.clone(),
+        keyring: world.keyring.clone(),
+        transport: world.receiver.clone(),
+        leases: world.leases.clone(),
+        _local_lock: Arc::new(None),
+    });
+    let get = |path: String| {
+        let app = app.clone();
+        async move {
+            let request = Request::get(format!("/v1/notification-deliveries{path}"))
+                .header("authorization", "Bearer token")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let json = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+            (status, json)
+        }
+    };
+    let ids = |page: &serde_json::Value| -> Vec<Uuid> {
+        page["deliveries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["event_id"].as_str().unwrap().parse().unwrap())
+            .collect()
+    };
+
+    let (_, page) = get("?limit=1".into()).await;
+    assert_eq!(ids(&page), [failed], "newest first");
+    let cursor = page["next"].as_str().unwrap();
+    let (_, page) = get(format!("?limit=1&after={cursor}")).await;
+    assert_eq!(ids(&page), [first]);
+    let row = &page["deliveries"][0];
+    assert_eq!(row["status"], "succeeded");
+    assert_eq!(row["transition"], "firing");
+    assert_eq!(row["target_name"], "pager");
+    assert_eq!(row["created_at_unix_nano"], START.to_string());
+    for (query, expected) in [
+        (format!("?monitor={}", monitor.id), first),
+        (format!("?target={}", other.id), failed),
+        ("?status=delivery_failed".into(), failed),
+    ] {
+        assert_eq!(ids(&get(query.clone()).await.1), [expected], "{query}");
+    }
+    for bad in ["?status=succeeded&target=", "?after=x", "?status=nonsense"] {
+        assert_eq!(get(bad.into()).await.0, 400, "{bad}");
+    }
+    let both = format!("?monitor={}&target={}", monitor.id, target.id);
+    assert_eq!(get(both).await.0, 400);
+
+    let (_, detail) = get(format!("/{first}")).await;
+    let outcomes: Vec<_> = detail["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| (result["outcome"].clone(), result["http_status"].clone()))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("retryable_failure".into(), 500.into()),
+            ("accepted".into(), 200.into())
+        ]
+    );
+    assert_eq!(get(format!("/{}", Uuid::new_v4())).await.0, 404);
+
+    let (_, summary) = get("/summary".into()).await;
+    let counts: HashMap<_, _> = summary["counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["status"].as_str().unwrap(), row["count"].as_u64()))
+        .collect();
+    assert_eq!(
+        counts,
+        HashMap::from([("succeeded", Some(1)), ("delivery_failed", Some(1))])
+    );
+}
+
 /// Measures one dispatch pass with every target backlogged but nothing due,
 /// and one listing page. Run with
 /// `cargo test --release -p scry-alertd -- --ignored --nocapture dispatch_pass_at_scale`.

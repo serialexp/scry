@@ -1,4 +1,5 @@
 mod delivery;
+mod delivery_api;
 #[cfg(test)]
 mod delivery_tests;
 mod discovery;
@@ -85,7 +86,7 @@ pub struct Args {
     )]
     pub evaluation_delay: u64,
     /// Browser base URL, such as `https://scry.example.com`. Notifications
-    /// link to `<url>/alerts?monitor=<id>`; without it they carry no link.
+    /// link to the monitor at `<url>/#/alerts`; without it they carry no link.
     #[arg(long, value_name = "URL", env = "SCRY_PUBLIC_URL", value_parser = parse_public_url)]
     pub public_url: Option<String>,
     #[command(subcommand)]
@@ -548,6 +549,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/monitors/validate", post(validate_monitor_request))
         .route("/v1/monitors/test", post(test_monitor_request))
         .merge(targets::routes())
+        .merge(delivery_api::routes())
         .route_layer(DefaultBodyLimit::max(MAX_CONTROL_REQUEST_BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -726,6 +728,7 @@ async fn validate_monitor_request(
 ) -> Result<StatusCode, ApiError> {
     validate_monitor(&monitor).map_err(|error| ApiError::BadRequest(error.to_string()))?;
     require_known_target(&state, &monitor)?;
+    require_live_notification_targets(&state, &monitor).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -809,6 +812,7 @@ async fn persist_monitor(
             .map(MonitorSummaryDto::from)
             .ok_or(ApiError::NotFound);
     }
+    require_live_notification_targets(state, &monitor).await?;
     // The revision object is keyed by this command, so a revision left behind
     // by another command that never published cannot block this one.
     alert_store
@@ -836,6 +840,44 @@ fn require_known_target<'a>(
         .iter()
         .find(|target| target.id == monitor.query.target_id)
         .ok_or_else(|| ApiError::BadRequest("unknown query target ID".into()))
+}
+
+/// Reject notification targets that do not exist or are deleted, reading their
+/// durable heads because a target saved through a peer may not be projected
+/// here yet. Targets the published revision already names are accepted as they
+/// are: a target deleted since must not stop anyone from editing or disabling
+/// the monitor.
+async fn require_live_notification_targets(
+    state: &AppState,
+    monitor: &Monitor,
+) -> Result<(), ApiError> {
+    if monitor.notification_target_ids.is_empty() {
+        return Ok(());
+    }
+    let alert_store = AlertStore::new(state.store.as_ref());
+    let published = match alert_store.read_rule(monitor.id).await {
+        Ok(published) => published.value.notification_target_ids,
+        Err(AlertStoreError::Missing { .. }) => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let added = monitor
+        .notification_target_ids
+        .iter()
+        .filter(|id| !published.contains(id));
+    futures::future::try_join_all(added.map(|&id| {
+        let alert_store = &alert_store;
+        async move {
+            match alert_store.read_target_head(id).await {
+                Ok(head) if !head.value.deleted => Ok(()),
+                Ok(_) | Err(AlertStoreError::Missing { .. }) => Err(ApiError::BadRequest(format!(
+                    "notification target {id} does not exist or was deleted"
+                ))),
+                Err(error) => Err(error.into()),
+            }
+        }
+    }))
+    .await?;
+    Ok(())
 }
 
 /// Accept an absolute http(s) base URL and drop its trailing slashes.
