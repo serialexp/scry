@@ -40,6 +40,22 @@ const UPLOAD_CONCURRENCY: usize = 2;
 /// the size observed at open is an error (and the multipart upload is
 /// aborted).
 pub async fn upload_file(store: &dyn ObjectStore, source: &FsPath, location: &Path) -> Result<u64> {
+    upload_file_fenced(store, source, location, || Ok(())).await
+}
+
+/// Like [`upload_file`], but invokes `check_fence` before the single PUT,
+/// before each multipart part upload, and immediately before committing the
+/// multipart upload. If `check_fence` fails mid-upload, the multipart upload
+/// is aborted so a superseded lease holder does not complete an overwrite.
+pub async fn upload_file_fenced<F>(
+    store: &dyn ObjectStore,
+    source: &FsPath,
+    location: &Path,
+    mut check_fence: F,
+) -> Result<u64>
+where
+    F: FnMut() -> Result<()>,
+{
     let mut file = tokio::fs::File::open(source)
         .await
         .with_context(|| format!("opening {} for upload", source.display()))?;
@@ -58,6 +74,7 @@ pub async fn upload_file(store: &dyn ObjectStore, source: &FsPath, location: &Pa
                 chunk.len()
             );
         }
+        check_fence()?;
         store
             .put(location, chunk.into())
             .await
@@ -65,6 +82,7 @@ pub async fn upload_file(store: &dyn ObjectStore, source: &FsPath, location: &Pa
         return Ok(size);
     }
 
+    check_fence()?;
     let upload = store
         .put_multipart(location)
         .await
@@ -73,6 +91,7 @@ pub async fn upload_file(store: &dyn ObjectStore, source: &FsPath, location: &Pa
     let streamed: Result<u64> = async {
         let mut sent = 0u64;
         loop {
+            check_fence()?;
             writer
                 .wait_for_capacity(UPLOAD_CONCURRENCY)
                 .await
@@ -90,6 +109,7 @@ pub async fn upload_file(store: &dyn ObjectStore, source: &FsPath, location: &Pa
                 source.display()
             );
         }
+        check_fence()?;
         Ok(sent)
     }
     .await;

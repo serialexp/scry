@@ -157,11 +157,17 @@ pub async fn save_errors_snapshot(
         tokio::task::spawn_blocking(move || vacuum_into(&src, &tmp_for_task))
             .await
             .context("joining errors snapshot VACUUM INTO task")??;
-        fence
-            .check()
-            .context("errors lease lost before snapshot upload")?;
-        let bytes =
-            scry_objstore::upload_file(store, &tmp, &ObjPath::from(ERRORS_SNAPSHOT_KEY)).await?;
+        let bytes = scry_objstore::upload_file_fenced(
+            store,
+            &tmp,
+            &ObjPath::from(ERRORS_SNAPSHOT_KEY),
+            || {
+                fence
+                    .check()
+                    .context("errors lease lost during snapshot upload")
+            },
+        )
+        .await?;
         Ok(SaveReport { bytes })
     }
     .await;

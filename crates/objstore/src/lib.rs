@@ -48,7 +48,7 @@ pub use pool::{
     DEFAULT_POOL_WARMUP_SIZE,
 };
 pub use store::PooledStore;
-pub use transfer::{download_to_file, upload_file};
+pub use transfer::{download_to_file, upload_file, upload_file_fenced};
 
 use std::sync::Arc;
 use std::time::Duration;
