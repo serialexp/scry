@@ -269,8 +269,8 @@ async fn tail_admission_is_separate_from_query_admission() {
     });
 
     let app = app_with(
-        &[addr.clone()],
-        &[addr],
+        std::slice::from_ref(&addr),
+        std::slice::from_ref(&addr),
         RelayLimits {
             max_tails: 1,
             ..limits()

@@ -131,6 +131,7 @@ pub async fn query(
         permit,
         state.relay_timeout(),
         Some(state.relay_idle_timeout()),
+        state.shutdown_rx(),
     )
     .await
 }
@@ -174,6 +175,7 @@ pub async fn tail(
         permit,
         state.relay_timeout(),
         state.tail_idle_timeout(),
+        state.shutdown_rx(),
     )
     .await
 }
@@ -186,6 +188,7 @@ async fn relay(
     permit: OwnedSemaphorePermit,
     setup_timeout: std::time::Duration,
     idle_timeout: Option<std::time::Duration>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Response, StatusCode> {
     let setup = tokio::time::timeout(setup_timeout, connect_and_write(&addr, &body)).await;
     let stream = match setup {
@@ -200,7 +203,7 @@ async fn relay(
         }
     };
 
-    let response_stream = relay_stream(stream, idle_timeout, permit, addr);
+    let response_stream = relay_stream(stream, idle_timeout, permit, addr, shutdown);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -219,11 +222,20 @@ async fn connect_and_write(addr: &str, request: &[u8]) -> std::io::Result<TcpStr
 /// Stream the upstream read half as HTTP body chunks. `idle_timeout` of `None`
 /// waits indefinitely between chunks — correct for a live tail, where silence
 /// means "nothing matched yet", not "stuck".
+async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if rx.wait_for(|shutting_down| *shutting_down).await.is_err() {
+        // If the router/AppState was dropped (e.g., single-request test harness)
+        // without signalling shutdown, let the stream finish normally.
+        std::future::pending::<()>().await;
+    }
+}
+
 fn relay_stream(
     mut upstream: TcpStream,
     idle_timeout: Option<std::time::Duration>,
     permit: OwnedSemaphorePermit,
     addr: String,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> impl futures::Stream<Item = std::io::Result<Bytes>> + Send + 'static {
     async_stream::try_stream! {
         // Moving the permit into this generator ties admission exactly to body
@@ -231,9 +243,18 @@ fn relay_stream(
         let _permit = permit;
         let mut buf = vec![0u8; RELAY_CHUNK_BYTES];
         loop {
-            let read = match idle_timeout {
-                Some(limit) => tokio::time::timeout(limit, upstream.read(&mut buf)).await,
-                None => Ok(upstream.read(&mut buf).await),
+            if *shutdown.borrow() {
+                break;
+            }
+            let read = tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown) => break,
+                r = async {
+                    match idle_timeout {
+                        Some(limit) => tokio::time::timeout(limit, upstream.read(&mut buf)).await,
+                        None => Ok(upstream.read(&mut buf).await),
+                    }
+                } => r,
             };
             match read {
                 Ok(Ok(0)) => break,

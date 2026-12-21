@@ -201,6 +201,7 @@ pub async fn run(args: Args) -> Result<()> {
             max_tails: args.max_tails,
         },
     });
+    let shutdown_signal = state.clone();
     let app = router(state);
 
     let listener = tokio::net::TcpListener::bind(&args.listen)
@@ -219,8 +220,12 @@ pub async fn run(args: Args) -> Result<()> {
         "scry-webui ready"
     );
 
+    let signal_rx = scry_server::shutdown::channel();
     axum::serve(listener, app)
-        .with_graceful_shutdown(scry_server::shutdown::wait(scry_server::shutdown::channel()))
+        .with_graceful_shutdown(async move {
+            scry_server::shutdown::wait(signal_rx).await;
+            shutdown_signal.signal_shutdown();
+        })
         .await
         .context("serving HTTP")?;
 
@@ -432,6 +437,7 @@ struct Inner {
     alertd_client: reqwest::Client,
     alertd_timeout: Duration,
     alertd_permits: Arc<Semaphore>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 /// Admission and timeout limits for the two relay paths.
@@ -499,6 +505,7 @@ impl AppState {
                 .expect("static alertd HTTP client configuration is valid"),
             alertd_timeout: cfg.alertd_timeout,
             alertd_permits: Arc::new(Semaphore::new(cfg.max_alertd_requests.max(1))),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
         }))
     }
 
@@ -555,6 +562,14 @@ impl AppState {
 
     pub fn tail_permits(&self) -> &Arc<Semaphore> {
         &self.0.tail_permits
+    }
+
+    pub fn shutdown_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.0.shutdown_tx.subscribe()
+    }
+
+    pub fn signal_shutdown(&self) {
+        let _ = self.0.shutdown_tx.send(true);
     }
 
     pub(crate) fn alertd_token(&self) -> Option<&str> {

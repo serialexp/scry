@@ -355,7 +355,7 @@ async fn response_streams_before_upstream_eof() {
 
 #[tokio::test]
 async fn idle_timeout_fails_stream_and_releases_permit() {
-    let request = vec![0u8; 8];
+    let request = [0u8; 8];
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
