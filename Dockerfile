@@ -23,10 +23,15 @@
 # ── webui ──────────────────────────────────────────────────────────────
 # Build the browser SPA so `scry-webui` embeds the real `desktop/dist` assets
 # into the `scry` binary at compile time via `rust-embed`.
+# `bun run build` first runs `../scripts/stamp-version.mjs`, which reads the
+# workspace version from `../Cargo.toml` — both must sit at their repo-relative
+# paths beside `desktop/`.
 FROM oven/bun:1-slim AS webui
 WORKDIR /src/desktop
 COPY desktop/package.json desktop/bun.lock ./
 RUN bun install --frozen-lockfile
+COPY Cargo.toml /src/Cargo.toml
+COPY scripts/stamp-version.mjs /src/scripts/stamp-version.mjs
 COPY desktop ./
 RUN bun run build
 
