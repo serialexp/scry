@@ -177,11 +177,17 @@ pub fn evaluate(
     let suspended = prior
         .filter(|state| matches!(state.status, AlertStatus::NoData | AlertStatus::Error))
         .and_then(|state| state.interrupted);
-    let resumed = suspended.filter(|active| active.status == status);
-    let since = match (prior, resumed) {
-        // Resuming keeps the original `since`; like any hold, a Recovering
-        // hold only continues under the same revision.
-        (_, Some(active)) if same_revision.is_some() || !status.is_hold() => active.since_unix_nano,
+    let resumed_same_status = suspended.filter(|active| active.status == status);
+    // Returning from an outage into the interrupted status — or from an
+    // interrupted Recovering directly back into Firing — continues the active
+    // incident rather than starting a new Firing notification.
+    let resumed =
+        suspended.is_some_and(|active| active.status == status || status == AlertStatus::Firing);
+    let since = match (prior, resumed_same_status) {
+        // Resuming Firing keeps the original firing `since`; hold timers
+        // (Pending/Recovering) never count outage duration, so resuming
+        // Recovering after an outage starts a fresh hold at `now_unix_nano`.
+        (_, Some(active)) if !status.is_hold() => active.since_unix_nano,
         (Some(state), _)
             if state.status == status && (same_revision.is_some() || !status.is_hold()) =>
         {
@@ -213,7 +219,7 @@ pub fn evaluate(
             previous,
             current: status,
             transitioned,
-            resumed: transitioned && resumed.is_some(),
+            resumed: transitioned && resumed,
         },
     )
 }
@@ -292,18 +298,19 @@ fn clear_status(
     same_revision: Option<&AlertState>,
     now: u64,
 ) -> AlertStatus {
-    let Some(active) = prior.and_then(AlertState::active) else {
+    if prior.and_then(AlertState::active).is_none() {
         return AlertStatus::Inactive;
-    };
+    }
     if monitor.recover_for_seconds == 0 {
         return AlertStatus::Inactive;
     }
-    // A Recovering hold (possibly suspended by an outage) continues only under
-    // the same revision.
+    // Only continuous Recovering under the same revision advances the hold
+    // timer. Leaving a NoData/Error outage starts a fresh recovery hold so
+    // unobserved outage duration never counts as healthy recovery time (and
+    // never jumps straight from NoData/Error to Inactive).
     let recovering_since = same_revision
-        .and(Some(active))
-        .filter(|active| active.status == AlertStatus::Recovering)
-        .map_or(now, |active| active.since_unix_nano);
+        .filter(|state| state.status == AlertStatus::Recovering)
+        .map_or(now, |state| state.since_unix_nano);
     if held_for(recovering_since, now, monitor.recover_for_seconds) {
         AlertStatus::Inactive
     } else {
@@ -535,7 +542,40 @@ mod tests {
     }
 
     #[test]
-    fn outage_during_recovery_resumes_the_recovery_hold() {
+    fn outage_during_recovery_restarts_hold_and_never_jumps_to_inactive() {
+        let rule = monitor();
+        // Even an outage much longer than `recover_for_seconds` (5s) must not
+        // count as healthy recovery time or jump straight from NoData to Inactive.
+        let states = run(
+            &rule,
+            &[
+                (Observation::Value(11.0), 1, S),
+                (Observation::Value(11.0), 2, 12 * S),
+                (Observation::Value(1.0), 3, 13 * S),
+                (Observation::NoData, 4, 14 * S),
+                (Observation::Value(1.0), 5, 30 * S),
+                (Observation::Value(1.0), 6, 34 * S),
+                (Observation::Value(1.0), 7, 35 * S),
+            ],
+        );
+        assert_eq!(states[2].status, AlertStatus::Recovering);
+        assert_eq!(states[3].status, AlertStatus::NoData);
+        assert_eq!(
+            states[4].status,
+            AlertStatus::Recovering,
+            "first clear sample after outage must enter Recovering, not Inactive"
+        );
+        assert_eq!(
+            states[4].since_unix_nano,
+            30 * S,
+            "recovery hold restarts after outage"
+        );
+        assert_eq!(states[5].status, AlertStatus::Recovering, "only 4s held");
+        assert_eq!(states[6].status, AlertStatus::Inactive, "30s + 5s hold");
+    }
+
+    #[test]
+    fn breach_after_outage_during_recovery_marks_resumed() {
         let rule = monitor();
         let states = run(
             &rule,
@@ -544,14 +584,21 @@ mod tests {
                 (Observation::Value(11.0), 2, 12 * S),
                 (Observation::Value(1.0), 3, 13 * S),
                 (Observation::NoData, 4, 14 * S),
-                (Observation::Value(1.0), 5, 15 * S),
-                (Observation::Value(1.0), 6, 18 * S),
             ],
         );
-        assert_eq!(states[2].status, AlertStatus::Recovering);
-        assert_eq!(states[4].status, AlertStatus::Recovering);
-        assert_eq!(states[4].since_unix_nano, 13 * S, "recovery hold continues");
-        assert_eq!(states[5].status, AlertStatus::Inactive, "13s + 5s hold");
+        assert_eq!(states[3].status, AlertStatus::NoData);
+        assert_eq!(
+            states[3].interrupted.map(|active| active.status),
+            Some(AlertStatus::Recovering)
+        );
+        let (firing, change) = evaluate(&rule, states.last(), Observation::Value(11.0), 5, 15 * S);
+        assert_eq!(firing.status, AlertStatus::Firing);
+        assert_eq!(firing.since_unix_nano, 15 * S);
+        assert!(change.transitioned);
+        assert!(
+            change.resumed,
+            "Recovering -> NoData -> Firing continues the active alert without duplicate Firing"
+        );
     }
 
     #[test]
