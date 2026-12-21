@@ -841,7 +841,10 @@ mod tests {
             head: reference(3),
             folded_sequence: 0,
         };
-        assert_eq!(db.frontier_gaps(None, 10).unwrap(), [gap.clone()]);
+        assert_eq!(
+            db.frontier_gaps(None, 10).unwrap(),
+            std::slice::from_ref(&gap)
+        );
         assert!(db.frontier_gaps(Some(monitor), 10).unwrap().is_empty());
         db.fold_events(monitor, &[event(monitor, pager, 3, 3)], None)
             .unwrap();
