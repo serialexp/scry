@@ -1315,40 +1315,14 @@ fn resolve_worker_advertise_addr(
     Ok(advertised)
 }
 
-#[cfg(test)]
-mod worker_tests {
-    use super::resolve_worker_advertise_addr;
-    use std::net::SocketAddr;
-
-    #[test]
-    fn concrete_worker_bind_advertises_itself() {
-        let listen: SocketAddr = "127.0.0.1:4200".parse().unwrap();
-        assert_eq!(
-            resolve_worker_advertise_addr(None, listen, None).unwrap(),
-            listen
-        );
-    }
-
-    #[test]
-    fn wildcard_worker_bind_uses_node_ip_and_rejects_wildcard_advertise() {
-        let listen: SocketAddr = "0.0.0.0:4200".parse().unwrap();
-        assert_eq!(
-            resolve_worker_advertise_addr(None, listen, Some("10.2.3.4")).unwrap(),
-            "10.2.3.4:4200".parse::<SocketAddr>().unwrap()
-        );
-        assert!(resolve_worker_advertise_addr(None, listen, None).is_err());
-        assert!(resolve_worker_advertise_addr(Some(listen), listen, None).is_err());
-    }
-}
-
-/// Background pub/sub convergence consumer: subscribe to every block-event
-/// channel and apply each event to the catalog idempotently. Reconnects on a
-/// closed subscription; lag drops events (the cursor poller backstops).
 /// How long the boot path waits for the pub/sub subscription to come up before
 /// proceeding without it. Long enough to cover a slow Valkey handshake, short
 /// enough that an unreachable Valkey delays readiness rather than preventing it.
 const CONSUMER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Background pub/sub convergence consumer: subscribe to every block-event
+/// channel and apply each event to the catalog idempotently. Reconnects on a
+/// closed subscription; lag drops events (the cursor poller backstops).
 async fn run_consumer(
     url: String,
     keys: scry_valkey::Keyspace,
@@ -1390,5 +1364,31 @@ async fn run_consumer(
             Err(e) => warn!(error = %e, "subscribing to Valkey block channels failed; retrying"),
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::resolve_worker_advertise_addr;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn concrete_worker_bind_advertises_itself() {
+        let listen: SocketAddr = "127.0.0.1:4200".parse().unwrap();
+        assert_eq!(
+            resolve_worker_advertise_addr(None, listen, None).unwrap(),
+            listen
+        );
+    }
+
+    #[test]
+    fn wildcard_worker_bind_uses_node_ip_and_rejects_wildcard_advertise() {
+        let listen: SocketAddr = "0.0.0.0:4200".parse().unwrap();
+        assert_eq!(
+            resolve_worker_advertise_addr(None, listen, Some("10.2.3.4")).unwrap(),
+            "10.2.3.4:4200".parse::<SocketAddr>().unwrap()
+        );
+        assert!(resolve_worker_advertise_addr(None, listen, None).is_err());
+        assert!(resolve_worker_advertise_addr(Some(listen), listen, None).is_err());
     }
 }
