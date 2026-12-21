@@ -608,11 +608,13 @@ async fn body_bloom_limit_is_controlled_resource_failure_without_committed_outpu
     assert_eq!(resources.telemetry().weighted_running_bytes, 0);
 }
 
-/// A planned merge whose full input set never fits the envelope must not be
-/// refused forever: it merges the smallest inputs that fit, supersedes only
-/// those, and leaves the larger inputs live for a later merge.
+/// A planned merge whose full input set does not fit the envelope is refused
+/// whole, even when a smaller prefix would fit: a partial merge would land at
+/// `level + 1` holding fewer than `fanout` inputs, eroding what a level means.
+/// No input is superseded, and the refusal is remembered so the next pass does
+/// not pay for it again.
 #[tokio::test]
-async fn oversized_plan_merges_the_smallest_inputs_that_fit() {
+async fn oversized_plan_is_refused_whole_not_shrunk() {
     const BLOCKS: u64 = 8;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let tmp = TempDir::new().unwrap();
@@ -655,72 +657,55 @@ async fn oversized_plan_merges_the_smallest_inputs_that_fit() {
         .unwrap();
     assert_eq!(plan.inputs.len(), BLOCKS as usize);
 
-    // Cost each prefix under an envelope that admits everything, then size the
-    // budget so the four smallest fit and a fifth does not.
+    // Size the budget so the seven smallest inputs would fit and all eight
+    // do not.
     let roomy = CompactResources::new(ResourceConfig::from_envelope(4096 * MIB)).unwrap();
-    let mut totals = Vec::new();
-    for prefix in 1..=plan.inputs.len() {
-        let estimate =
-            scry_compact::estimate_merge(&store, "metrics", &plan.inputs[..prefix], prefix, &roomy)
-                .await
-                .unwrap();
-        assert_eq!(estimate.inputs, prefix);
-        totals.push(estimate.total());
-    }
-    assert!(
-        totals.windows(2).all(|pair| pair[0] < pair[1]),
-        "{totals:?}"
-    );
-    let budget = totals[3].div_ceil(MIB) * MIB;
-    assert!(totals[4] > budget, "a fifth input must not fit: {totals:?}");
+    let seven = scry_compact::estimate_merge(&store, "metrics", &plan.inputs[..7], &roomy)
+        .await
+        .unwrap()
+        .total();
+    let all = scry_compact::estimate_merge(&store, "metrics", &plan.inputs, &roomy)
+        .await
+        .unwrap()
+        .total();
+    let budget = seven.div_ceil(MIB) * MIB;
+    assert!(all > budget, "all eight must not fit: {seven} / {all}");
 
     let mut config = ResourceConfig::from_envelope(4096 * MIB);
     config.non_datafusion_memory_bytes = budget;
     let resources = CompactResources::new(config).unwrap();
-    let fitted = scry_compact::estimate_merge(
-        &store,
-        "metrics",
-        &plan.inputs,
-        scry_compact::MIN_MERGE_INPUTS,
-        &resources,
-    )
-    .await
-    .unwrap();
-    assert_eq!(fitted.inputs, 4, "{fitted}");
+    let block_cfg = block_cfg();
+    let pass = || {
+        compact_once(
+            store.clone(),
+            &catalog,
+            BUCKET,
+            &policy,
+            &block_cfg,
+            resources.clone(),
+        )
+    };
 
-    let report = compact_once(
-        store.clone(),
-        &catalog,
-        BUCKET,
-        &policy,
-        &block_cfg(),
-        resources.clone(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(report.merges, 1, "{report:?}");
-    assert_eq!(report.blocks_in, 4, "{report:?}");
-    assert_eq!(report.resource_failed, 0, "{report:?}");
-    assert_eq!(report.reaped, 4, "{report:?}");
-
+    let first = pass().await.unwrap();
+    assert_eq!(first.merges, 0, "{first:?}");
+    assert_eq!(first.resource_failed, 1, "{first:?}");
+    assert_eq!(first.reaped, 0, "{first:?}");
     let live = catalog.lock().unwrap().list_blocks().unwrap();
-    let merged: Vec<_> = live.iter().filter(|entry| entry.level == 1).collect();
-    assert_eq!(merged.len(), 1);
+    assert_eq!(live.len(), BLOCKS as usize, "no input superseded");
+    assert!(live.iter().all(|entry| entry.level == 0));
     assert_eq!(
-        merged[0].meta.row_count,
-        (1..=4).map(|block| block * 2_000).sum::<u64>()
+        meta_count(&store).await,
+        BLOCKS as usize,
+        "no output committed"
     );
-    let mut left: Vec<_> = live
-        .iter()
-        .filter(|entry| entry.level == 0)
-        .map(|entry| entry.meta.uuid)
-        .collect();
-    let mut largest: Vec<_> = plan.inputs[4..]
-        .iter()
-        .map(|entry| entry.meta.uuid)
-        .collect();
-    left.sort();
-    largest.sort();
-    assert_eq!(left, largest, "the four largest inputs stay live");
+    let rejected = resources.telemetry().rejected;
+
+    let second = pass().await.unwrap();
+    assert_eq!(second.resource_failed, 1, "{second:?}");
+    assert_eq!(
+        resources.telemetry().rejected,
+        rejected,
+        "a remembered refusal is not offered to admission again"
+    );
     assert_eq!(resources.telemetry().weighted_running_bytes, 0);
 }

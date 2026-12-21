@@ -32,9 +32,9 @@ pub mod resource;
 
 pub use engine::{
     compact_once, compact_partition, is_resource_failure, reap_pending, skip_recently_refused,
-    warn_oversized, CompactReport, PartitionOutcome, MIN_MERGE_INPUTS,
+    warn_oversized, CompactReport, PartitionOutcome,
 };
-pub use merge::{estimate_merge, merge_blocks, MergeEstimate, MergedBlock};
+pub use merge::{estimate_merge, merge_blocks, MergeEstimate};
 pub use policy::{
     plan_catalog, plan_merges, projected_ancestry_len, validate_against_catalog, CompactConfig,
     CompactionPlan, OversizedPartition, PlannedMerge,

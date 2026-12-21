@@ -56,11 +56,6 @@ use crate::resource::CompactResources;
 const BODY_BLOOM_WORKING_SET_MULTIPLIER: u64 = 160;
 const SIDECAR_DECODE_MULTIPLIER: u64 = 3;
 
-/// Fewest inputs a planned merge may shrink to when the whole plan does not
-/// fit the memory envelope. Merging two blocks still reduces the block
-/// count; merging one would only rewrite it.
-pub const MIN_MERGE_INPUTS: usize = 2;
-
 /// Conservative fallback per-input estimate for meta.json fetch + parse memory,
 /// used for pre-v0.24 catalog entries that don't yet have `meta_json_size_bytes`
 /// recorded. The cluster full walk backfills those sizes from its LIST
@@ -324,9 +319,8 @@ pub fn is_resource_failure(error: &anyhow::Error) -> bool {
 /// is folded into the pass-level [`CompactReport`] by [`CompactReport::absorb`].
 #[derive(Debug, Clone)]
 pub enum PartitionOutcome {
-    /// The merge committed. `inputs` is how many planned inputs it consumed
-    /// (fewer than planned when the largest were left out to fit the memory
-    /// envelope); `bytes_out` is the merged block's `byte_size`; `reaped` /
+    /// The merge committed. `inputs` is how many inputs it consumed (always
+    /// the whole plan); `bytes_out` is the merged block's `byte_size`; `reaped` /
     /// `reap_failed` count the immediate zero-grace cleanup of pending inputs
     /// that ran after the commit (both zero with a grace).
     Merged {
@@ -416,7 +410,6 @@ pub async fn compact_partition<C: CatalogHandle>(
         writer_id,
         block_cfg,
         fence,
-        MIN_MERGE_INPUTS,
         resources,
     )
     .await
@@ -436,19 +429,7 @@ pub async fn compact_partition<C: CatalogHandle>(
         Some(m) => m,
         None => return Ok(PartitionOutcome::Aborted),
     };
-    let consumed = &plan.inputs[..merged.inputs_merged];
-    if consumed.len() < plan.inputs.len() {
-        tracing::info!(
-            signal = %plan.signal,
-            date = %plan.date,
-            input_level = plan.input_level,
-            planned = plan.inputs.len(),
-            merged = consumed.len(),
-            "merged the smallest inputs that fit the compaction memory envelope"
-        );
-    }
-    let input_uuids: Vec<Uuid> = consumed.iter().map(|e| e.meta.uuid).collect();
-    let merged = merged.meta;
+    let input_uuids = plan_input_uuids(plan);
 
     // meta.json is the logical commit point. Once it exists, catalog
     // publication is mandatory idempotent completion work even if lease renewal
@@ -480,7 +461,7 @@ pub async fn compact_partition<C: CatalogHandle>(
     }
 
     Ok(PartitionOutcome::Merged {
-        inputs: consumed.len(),
+        inputs: plan.inputs.len(),
         bytes_out: merged.byte_size,
         reaped: reap_report.reaped,
         reap_failed: reap_report.reap_failed,

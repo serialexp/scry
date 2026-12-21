@@ -173,13 +173,11 @@ async fn logs_v2_merge_preserves_opaque_raw_bytes() {
         Uuid::now_v7(),
         &cfg(),
         &AlwaysValid,
-        2,
         &resources,
     )
     .await
     .unwrap()
-    .unwrap()
-    .meta;
+    .unwrap();
     assert_eq!(merged.schema_version, 2);
 
     let parquet = store
@@ -245,13 +243,11 @@ async fn logs_v3_merge_preserves_opaque_raw_and_receipt_values() {
         Uuid::now_v7(),
         &cfg(),
         &AlwaysValid,
-        2,
         &resources,
     )
     .await
     .unwrap()
-    .unwrap()
-    .meta;
+    .unwrap();
     assert_eq!(merged.schema_version, 3);
     let parquet = store
         .get(&path(&merged, "parquet"))
@@ -319,7 +315,6 @@ async fn mixed_logs_versions_are_rejected_by_merge_entrypoint() {
         Uuid::now_v7(),
         &cfg(),
         &AlwaysValid,
-        2,
         &resources,
     )
     .await
@@ -354,7 +349,6 @@ async fn unknown_and_mislabeled_logs_schemas_are_rejected_without_output() {
             Uuid::now_v7(),
             &cfg(),
             &AlwaysValid,
-            2,
             &resources,
         )
         .await

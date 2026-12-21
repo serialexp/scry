@@ -355,13 +355,11 @@ async fn lease_holder_reconciles_prior_committed_output_before_remerging_inputs(
         Uuid::now_v7(),
         &test_cfg(),
         &scry_block::AlwaysValid,
-        source_plan.inputs.len(),
         &resources,
     )
     .await
     .unwrap()
-    .expect("prior holder committed output meta.json")
-    .meta;
+    .expect("prior holder committed output meta.json");
 
     let (stale_catalog, _stale_tmp) = open_catalog();
     for meta in &inputs {
@@ -1577,8 +1575,8 @@ async fn refused_plan_skips_lease_and_reconcile_on_the_next_pass() {
     let (catalog, _tmp) = open_catalog();
     for (i, fp) in [0xA001u64, 0xB001].into_iter().enumerate() {
         let mut meta = build_logs_block(&store, writer, fp, NOW + i as u64 * 100, 20).await;
-        // A catalog-recorded meta.json far beyond the envelope: even the
-        // two-input minimum can never be admitted.
+        // A catalog-recorded meta.json far beyond the envelope: the merge
+        // can never be admitted.
         meta.meta_json_size_bytes = Some(4 * 1024 * 1024 * 1024);
         catalog.insert_block(&meta).unwrap();
     }

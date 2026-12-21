@@ -326,32 +326,12 @@ fn spec_for(signal: &str) -> Result<SignalSpec> {
     })
 }
 
-/// A committed merge: the output block and how many inputs it consumed.
-#[derive(Debug, Clone)]
-pub struct MergedBlock {
-    /// The merged block's metadata (already uploaded, meta sidecar last).
-    pub meta: BlockMeta,
-    /// The inputs merged: always a prefix `inputs[..inputs_merged]` of those
-    /// passed to [`merge_blocks`]. The rest were left out to fit the memory
-    /// envelope and stay live.
-    pub inputs_merged: usize,
-}
-
-/// Merge `inputs` (all same signal + level, smallest first) into one block
-/// at `out_level`, written under `writer_id`. Returns the [`MergedBlock`] on
-/// success, or `Ok(None)` if the `fence` reported the lease lost during the
-/// merge — see the commit-point fence below. Does **not** touch the
-/// catalog — the engine does that.
-///
-/// ## Fitting the memory envelope
-///
-/// When merging every input would exceed the compaction envelope's
-/// non-DataFusion budget, the largest inputs are left out until the rest fit,
-/// but never fewer than `min_inputs` (pass `inputs.len()` for all-or-nothing).
-/// A planned partition therefore still makes progress under a small envelope
-/// rather than being refused on every pass. If even `min_inputs` cannot fit,
-/// admission refuses the merge with the permanent
-/// [`ResourceError::RequestTooLarge`](crate::resource::ResourceError).
+/// Merge `inputs` (all same signal + level) into one block at
+/// `out_level`, written under `writer_id`. Returns the merged
+/// [`BlockMeta`] (already uploaded, meta sidecar last) on success, or
+/// `Ok(None)` if the `fence` reported the lease lost during the merge —
+/// see the commit-point fence below. Does **not** touch the catalog — the
+/// engine does that.
 ///
 /// ## Commit-point fence
 ///
@@ -389,9 +369,8 @@ pub async fn merge_blocks(
     writer_id: Uuid,
     block_cfg: &BlockBuilderConfig,
     fence: &dyn Fence,
-    min_inputs: usize,
     resources: &Arc<crate::resource::CompactResources>,
-) -> Result<Option<MergedBlock>> {
+) -> Result<Option<BlockMeta>> {
     anyhow::ensure!(!inputs.is_empty(), "merge_blocks called with no inputs");
     let schema_version = inputs[0].meta.schema_version;
     for entry in inputs {
@@ -410,14 +389,9 @@ pub async fn merge_blocks(
         );
     }
     // Reject unsupported versions before allocating an output identity or
-    // touching object storage. The footer checks reuse this dispatch to
-    // compare each parquet footer against the metadata claim.
+    // touching object storage. The inner check reuses this dispatch to compare
+    // each parquet footer against the metadata claim.
     expected_main_schema(signal, schema_version)?;
-    let spec = spec_for(signal)?;
-    // Choose the inputs before deriving the output path from their time range.
-    // Opening footers only reads, so nothing needs cleanup yet.
-    let prepared = prepare_inputs(&store, signal, &spec, inputs, min_inputs, resources).await?;
-    let inputs = &inputs[..prepared.estimate.inputs];
     let block_uuid = Uuid::now_v7();
     let ts_min = inputs
         .iter()
@@ -432,8 +406,6 @@ pub async fn merge_blocks(
     let result = merge_blocks_inner(
         store.clone(),
         signal,
-        &spec,
-        prepared,
         inputs,
         out_level,
         writer_id,
@@ -457,10 +429,7 @@ pub async fn merge_blocks(
         }
         Err(_) => {}
     }
-    Ok(result?.map(|meta| MergedBlock {
-        meta,
-        inputs_merged: inputs.len(),
-    }))
+    result
 }
 
 /// Itemised non-DataFusion memory estimate for one merge, as charged against
@@ -468,9 +437,6 @@ pub async fn merge_blocks(
 /// one after the other, so only the larger of the two is charged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MergeEstimate {
-    /// Inputs the estimate covers: the longest admissible prefix of those
-    /// offered (see [`merge_blocks`]'s `min_inputs`).
-    pub inputs: usize,
     /// Output multipart buffer, parquet writer target and one streamed batch.
     pub fixed: u64,
     /// Parquet footers read for every input main and postings file.
@@ -508,11 +474,10 @@ impl std::fmt::Display for MergeEstimate {
         let mib = |bytes: u64| bytes as f64 / MIB;
         write!(
             f,
-            "estimate {:.1} MiB for {} inputs = fixed {:.1} + footers {:.1} + \
-             input metas {:.1} + fingerprints {:.1} + bloom {:.1} + series types {:.1} + \
+            "estimate {:.1} MiB = fixed {:.1} + footers {:.1} + input metas {:.1} + \
+             fingerprints {:.1} + bloom {:.1} + series types {:.1} + \
              max(main read {:.1}, postings merge {:.1})",
             mib(self.total()),
-            self.inputs,
             mib(self.fixed),
             mib(self.footers),
             mib(self.input_metas),
@@ -527,22 +492,18 @@ impl std::fmt::Display for MergeEstimate {
 
 /// Estimate a merge's non-DataFusion memory without running it: opens the
 /// same input footers the merge would and returns the itemised estimate that
-/// admission would charge, for the longest prefix of `inputs` (at least
-/// `min_inputs`) that fits the envelope. For diagnostics and harnesses.
+/// admission would charge. For diagnostics and measurement harnesses.
 pub async fn estimate_merge(
     store: &Arc<dyn ObjectStore>,
     signal: &str,
     inputs: &[CatalogEntry],
-    min_inputs: usize,
     resources: &Arc<crate::resource::CompactResources>,
 ) -> Result<MergeEstimate> {
     anyhow::ensure!(!inputs.is_empty(), "estimate_merge called with no inputs");
     let spec = spec_for(signal)?;
-    Ok(
-        prepare_inputs(store, signal, &spec, inputs, min_inputs, resources)
-            .await?
-            .estimate,
-    )
+    Ok(prepare_inputs(store, signal, &spec, inputs, resources)
+        .await?
+        .estimate)
 }
 
 /// Opened inputs and the budgets derived from them, ready to merge.
@@ -554,73 +515,26 @@ struct PreparedInputs {
     estimate: MergeEstimate,
 }
 
-/// One input's opened readers and the memory they add to a merge.
-struct OpenedInput {
-    main: ParquetPartition,
-    postings: Option<(ParquetPartition, u64)>,
-    /// Decoded footers of this input's parquet files.
-    footers: u64,
-    /// Main reader residency plus its two in-flight batches.
-    main_read: u64,
-    /// Postings reader residency plus its owned rows.
-    postings_cursor: u64,
-    /// Largest decoded postings row; the union holds three per cursor.
-    postings_row: u64,
-}
-
-/// Itemise the admission estimate and sidecar budgets for merging exactly
-/// `inputs`, whose footers are `opened`.
-fn estimate_for(
-    inputs: &[CatalogEntry],
-    opened: &[OpenedInput],
-    spec: &SignalSpec,
-    resources: &crate::resource::CompactResources,
-) -> Result<(MergeEstimate, SidecarBudgets)> {
-    let meta_estimate = super::engine::meta_json_estimate(inputs);
-    let sidecar_bytes = super::engine::estimate_sidecar_bytes(inputs, resources)?;
-    let budgets = SidecarBudgets::new(sidecar_bytes, meta_estimate, spec);
-    let sum = |term: fn(&OpenedInput) -> u64| {
-        opened
-            .iter()
-            .map(term)
-            .fold(0u64, |total, bytes| total.saturating_add(bytes))
-    };
-    let estimate = MergeEstimate {
-        inputs: inputs.len(),
-        fixed: resources.config().merge_fixed_bytes(),
-        footers: sum(|input| input.footers),
-        input_metas: meta_estimate.saturating_mul(2),
-        fingerprints: budgets.fingerprints,
-        bloom: budgets.bloom,
-        series_types: budgets.series_types,
-        main_read: sum(|input| input.main_read),
-        postings_merge: sum(|input| input.postings_cursor)
-            .saturating_add(sum(|input| input.postings_row).saturating_mul(3)),
-    };
-    Ok((estimate, budgets))
-}
-
 /// Open every input's main (and postings) parquet footer, validate schemas,
-/// size each reader's batch allowance, and choose how many inputs to merge.
-///
-/// Inputs arrive smallest first (the planner's order). When merging all of
-/// them would never fit the envelope, the largest are left out, down to
-/// `min_inputs`: a partition then still makes progress instead of being
-/// refused on every pass. The estimate covers only the inputs kept; if even
-/// `min_inputs` do not fit, it is returned anyway and admission refuses it.
+/// size each reader's batch allowance, and itemise the admission estimate.
 async fn prepare_inputs(
     store: &Arc<dyn ObjectStore>,
     signal: &str,
     spec: &SignalSpec,
     inputs: &[CatalogEntry],
-    min_inputs: usize,
     resources: &Arc<crate::resource::CompactResources>,
 ) -> Result<PreparedInputs> {
+    let meta_estimate = super::engine::meta_json_estimate(inputs);
+    let sidecar_bytes = super::engine::estimate_sidecar_bytes(inputs, resources)?;
+    let budgets = SidecarBudgets::new(sidecar_bytes, meta_estimate, spec);
     let expected_schema = expected_main_schema(signal, inputs[0].meta.schema_version)?;
-    let mut opened = Vec::with_capacity(inputs.len());
+    let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::with_capacity(inputs.len());
+    let mut main_read_bytes = 0u64;
     let mut metadata_bytes = 0u64;
+    let mut postings = Vec::new();
+    let mut postings_cursor_bytes = 0u64;
+    let mut postings_row_bytes = 0u64;
     for input in inputs {
-        let before = metadata_bytes;
         let mut main = open_parquet(store, input, "parquet", &mut metadata_bytes).await?;
         if let Some(expected) = &expected_schema {
             anyhow::ensure!(
@@ -637,11 +551,11 @@ async fn prepare_inputs(
         main.batch_bytes = largest_decoded
             .saturating_mul(2)
             .clamp(256 * 1024, MAX_PARTITION_BATCH_BYTES);
-        let main_read = row_groups.saturating_add(main.batch_bytes * 2);
+        main_read_bytes = main_read_bytes
+            .saturating_add(row_groups)
+            .saturating_add(main.batch_bytes * 2);
+        partitions.push(Arc::new(main) as Arc<dyn PartitionStream>);
 
-        let mut postings = None;
-        let mut postings_cursor = 0u64;
-        let mut postings_row = 0u64;
         if spec.fp_col.is_some() && input.meta.has_postings {
             let sidecar =
                 open_parquet(store, input, "postings.parquet", &mut metadata_bytes).await?;
@@ -663,50 +577,28 @@ async fn prepare_inputs(
                 .map(|rg| (rg.column(2).num_values().max(0) as u64).saturating_mul(8))
                 .max()
                 .unwrap_or(0);
-            postings_row = largest_decoded
+            let row_bytes = largest_decoded
                 .saturating_add(largest_list)
                 .saturating_add(4096);
+            postings_row_bytes = postings_row_bytes.saturating_add(row_bytes);
             // Parquet retains the fetched chunks and decoder state while Arrow
             // and the owned current row are both live for this cursor.
-            postings_cursor = row_groups.saturating_add(postings_row.saturating_mul(2));
-            postings = Some((sidecar, postings_row));
+            postings_cursor_bytes = postings_cursor_bytes
+                .saturating_add(row_groups)
+                .saturating_add(row_bytes.saturating_mul(2));
+            postings.push((sidecar, row_bytes));
         }
-        opened.push(OpenedInput {
-            main,
-            postings,
-            footers: metadata_bytes - before,
-            main_read,
-            postings_cursor,
-            postings_row,
-        });
     }
-
-    // Longest admissible prefix. At most `fanout` candidates, each costed
-    // from footers already in memory, so trying them in turn is cheap.
-    let floor = min_inputs.clamp(1, inputs.len());
-    let mut keep = inputs.len();
-    let (estimate, budgets) = loop {
-        let costed = estimate_for(&inputs[..keep], &opened[..keep], spec, resources);
-        match costed {
-            Ok((estimate, budgets)) if keep == floor || resources.fits(estimate.total()) => {
-                break (estimate, budgets);
-            }
-            Err(error) if keep == floor => return Err(error),
-            _ => keep -= 1,
-        }
+    let estimate = MergeEstimate {
+        fixed: resources.config().merge_fixed_bytes(),
+        footers: metadata_bytes,
+        input_metas: meta_estimate.saturating_mul(2),
+        fingerprints: budgets.fingerprints,
+        bloom: budgets.bloom,
+        series_types: budgets.series_types,
+        main_read: main_read_bytes,
+        postings_merge: postings_cursor_bytes.saturating_add(postings_row_bytes.saturating_mul(3)),
     };
-    opened.truncate(keep);
-    let postings_row_bytes = opened
-        .iter()
-        .map(|input| input.postings_row)
-        .fold(0u64, u64::saturating_add);
-
-    let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::with_capacity(keep);
-    let mut postings = Vec::new();
-    for input in opened {
-        partitions.push(Arc::new(input.main) as Arc<dyn PartitionStream>);
-        postings.extend(input.postings);
-    }
     Ok(PreparedInputs {
         partitions,
         postings,
@@ -720,8 +612,6 @@ async fn prepare_inputs(
 async fn merge_blocks_inner(
     store: Arc<dyn ObjectStore>,
     signal: &str,
-    spec: &SignalSpec,
-    prepared: PreparedInputs,
     inputs: &[CatalogEntry],
     out_level: u32,
     writer_id: Uuid,
@@ -731,13 +621,14 @@ async fn merge_blocks_inner(
     resources: &Arc<crate::resource::CompactResources>,
     cleanup: &OutputCleanupGuard,
 ) -> Result<Option<BlockMeta>> {
+    let spec = spec_for(signal)?;
     let PreparedInputs {
         partitions,
         postings,
         postings_row_bytes,
         budgets,
         estimate,
-    } = prepared;
+    } = prepare_inputs(&store, signal, &spec, inputs, resources).await?;
     let _permit = resources
         .admit(estimate.total())
         .await

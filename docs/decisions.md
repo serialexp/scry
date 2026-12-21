@@ -4284,34 +4284,38 @@ private, loopback, link-local, multicast, metadata, or otherwise non-public reso
 addresses. Operators cannot add hostname or CIDR exceptions. DNS is resolved and every
 A/AAAA result validated before a validated public address is pinned for the connection.
 
-## D-079: A merge that cannot fit the compaction envelope shrinks to the smallest inputs that fit
+## D-079: An unfittable merge is refused whole, and the refusal is remembered
 
-**Date:** 2026-12-13
-**Status:** accepted; implemented in `scry-compact` (`merge_blocks` `min_inputs`,
-`MIN_MERGE_INPUTS`, `CompactResources::record_refused_plan`).
+**Date:** 2026-12-21
+**Status:** accepted; implemented in `scry-compact`
+(`CompactResources::record_refused_plan`, `skip_recently_refused`).
 
 D-070 makes a merge that cannot be admitted an ordinary deferred resource failure.
-On its own that let a partition stall permanently: the planner proposes the same
-`fanout` smallest blocks every pass, and if their estimate exceeds the
-non-DataFusion budget the identical plan is refused forever while ingest keeps
-adding blocks. On gothab this refused ~99% of metrics merges for over a week.
+The planner proposes the same `fanout` smallest blocks every pass, so a refused
+plan is refused again every pass while ingest keeps adding blocks. On gothab
+this refused ~99% of metrics merges for over a week. The cause was an estimate
+12–62× above the real peak, now fixed (see below), not merges that need much
+memory.
 
-A planned merge now opens its inputs' footers (they arrive smallest first),
-costs every prefix, and merges the longest prefix whose estimate fits the
-envelope, down to two inputs (`MIN_MERGE_INPUTS`; merging one block would only
-rewrite it). Only the merged inputs are superseded; the larger ones stay live for
-a later merge. The output still lands at `input_level + 1`, so a level can hold
-blocks merged from fewer than `fanout` inputs; level remains a merge-generation
-tier, not an exact size class, and the ancestry cap is only ever lower for such a
-block. Callers that need all-or-nothing pass `min_inputs = inputs.len()`.
+A merge stays all-or-nothing over its planned inputs. Shrinking an unfittable
+plan to the smallest inputs that fit was implemented and rejected: the output
+still lands at `input_level + 1`, so routine partial merges would leave levels
+holding blocks merged from as few as two inputs. A partition would reach the
+top level as many small blocks, and its block count would barely fall. Merge
+memory does not grow with level anyway: the merge streams every input a row
+group and page at a time, writes the output a row group at a time, and writes
+the footer last. Measured peaks for 8-way metrics merges were 72–83, 85–98 and
+128 MiB at L0→L1, L1→L2 and L2→L3 while the output grew from 3 to 215 MiB. A
+merge that does not fit therefore means the envelope is undersized for the data
+shape, which is an operator decision, not something compaction should quietly
+work around.
 
-If even the minimum does not fit, admission still refuses it with the permanent
-`RequestTooLarge`. The process then remembers that exact input set for
-`REFUSED_PLAN_RETRY` (15 minutes, bounded in count), and passes skip it before
-reading footers or, in the lease-guarded pass, acquiring the lease and LISTing
-the partition. It is still counted as a resource failure in the pass report. The
-retry window lets an estimate that later shrinks (for example after a full walk
-backfills `meta.json` sizes) be costed again without a restart.
+A plan refused with the permanent `RequestTooLarge` is remembered by its exact
+input set for `REFUSED_PLAN_RETRY` (15 minutes, bounded in count). Passes skip
+it before reading footers or, in the lease-guarded pass, acquiring the lease and
+LISTing the partition, and still count it as a resource failure in the pass
+report. The retry window lets an estimate that later shrinks (for example after
+a full walk backfills `meta.json` sizes) be costed again without a restart.
 
 The estimate a merge reserves models what the streaming reader holds: each input's
 fetched compressed column chunks plus one decoded page per column (block writers

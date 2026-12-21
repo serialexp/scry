@@ -37,7 +37,7 @@ use scry_block::{BlockBuilder, BlockBuilderConfig, MetricsBlockBuilder};
 use scry_catalog::Catalog;
 use scry_compact::{
     compact_partition, estimate_merge, plan_catalog, CompactConfig, CompactResources,
-    PartitionOutcome, ResourceConfig, MIN_MERGE_INPUTS,
+    PartitionOutcome, ResourceConfig,
 };
 use scry_proto::generated::{
     DoubleValueV2Input, LabelPair, MetricDescriptorV2, MetricNumberV2, MetricNumberV2Value,
@@ -275,15 +275,9 @@ async fn merge_memory_against_estimate() {
             break;
         };
         let level = plan.input_level;
-        let estimate = estimate_merge(
-            &store,
-            "metrics",
-            &plan.inputs,
-            MIN_MERGE_INPUTS,
-            &resources,
-        )
-        .await
-        .unwrap();
+        let estimate = estimate_merge(&store, "metrics", &plan.inputs, &resources)
+            .await
+            .unwrap();
         let before = allocated();
         let sampler = PeakSampler::start();
         let outcome = compact_partition(
@@ -302,12 +296,7 @@ async fn merge_memory_against_estimate() {
         .unwrap_or_else(|error| panic!("{error:#}"));
         let peak = sampler.finish().saturating_sub(before);
         let bytes_out = match outcome {
-            PartitionOutcome::Merged {
-                inputs, bytes_out, ..
-            } => {
-                assert_eq!(inputs, estimate.inputs, "merged the estimated inputs");
-                bytes_out
-            }
+            PartitionOutcome::Merged { bytes_out, .. } => bytes_out,
             PartitionOutcome::Aborted => panic!("merge aborted"),
         };
         eprintln!(
