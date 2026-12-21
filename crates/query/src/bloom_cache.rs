@@ -30,7 +30,7 @@
 //! does — the bloom's one-sided error means a wrong "keep" only costs a
 //! wasted scan, never a lost match.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -363,6 +363,38 @@ impl BloomCache {
         // caller waited for (own fill, joined fill, or permit wait). A resolved
         // cell returns immediately and contributes ~0. Recorded on both arms —
         // a failed fetch still burned wall time.
+        struct LoadingSlotGuard<'a> {
+            state: &'a Mutex<LruState>,
+            uuid: Uuid,
+            cell: &'a Arc<OnceCell<SlotValue>>,
+            weight: &'a Arc<AtomicUsize>,
+            armed: bool,
+        }
+        impl Drop for LoadingSlotGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed || self.cell.initialized() {
+                    return;
+                }
+                if let Ok(mut state) = self.state.lock() {
+                    let is_same_loading = state.map.get(&self.uuid).is_some_and(|slot| {
+                        Arc::ptr_eq(&slot.weight, self.weight)
+                            && slot.weight.load(Ordering::Relaxed) == 0
+                            && Arc::strong_count(self.cell) <= 2
+                    });
+                    if is_same_loading {
+                        state.map.remove(&self.uuid);
+                    }
+                }
+            }
+        }
+
+        let mut cancel_guard = LoadingSlotGuard {
+            state: &self.state,
+            uuid,
+            cell: &cell,
+            weight: &weight,
+            armed: true,
+        };
         let fetch_start = std::time::Instant::now();
         let init_result = cell
             .get_or_try_init(|| async move {
@@ -375,6 +407,7 @@ impl BloomCache {
                     .map(Arc::new)
             })
             .await;
+        cancel_guard.armed = false;
         self.fetch_nanos
             .fetch_add(fetch_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
@@ -383,7 +416,10 @@ impl BloomCache {
             Err(e) => {
                 self.fetch_errors.fetch_add(1, Ordering::Relaxed);
                 let mut state = self.state.lock().expect("bloom cache mutex poisoned");
-                if weight.load(Ordering::Relaxed) == 0 {
+                let is_same_loading = state.map.get(&uuid).is_some_and(|slot| {
+                    Arc::ptr_eq(&slot.weight, &weight) && slot.weight.load(Ordering::Relaxed) == 0
+                });
+                if is_same_loading {
                     state.map.remove(&uuid);
                 }
                 return Err(e);
@@ -391,9 +427,8 @@ impl BloomCache {
         };
 
         // ── Phase 3: account for the load + run eviction ────────────
-        let new_weight = slot_weight(&value);
-        let prev = weight.swap(new_weight, Ordering::AcqRel);
-        if prev == 0 {
+        if weight.load(Ordering::Acquire) == 0 {
+            let new_weight = slot_weight(&value);
             let mut state = self.state.lock().expect("bloom cache mutex poisoned");
             // A pressure clear may have removed this slot after initialization
             // completed but before accounting acquired the mutex.
@@ -404,17 +439,21 @@ impl BloomCache {
             if !still_retained {
                 return Ok(value);
             }
-            if new_weight > self.budget_bytes {
-                state.map.remove(&uuid);
-                debug!(
-                    block_uuid = %uuid,
-                    weight_bytes = new_weight,
-                    budget_bytes = self.budget_bytes,
-                    "bloom entry exceeds cache budget; returning without caching"
-                );
-            } else {
-                state.bytes_in = state.bytes_in.saturating_add(new_weight);
-                self.evict_to_budget(&mut state, /* protect_uuid */ uuid);
+            // Swap weight under the cache mutex so a concurrent eviction cannot
+            // observe the non-zero weight and subtract it before we add it.
+            if weight.swap(new_weight, Ordering::AcqRel) == 0 {
+                if new_weight > self.budget_bytes {
+                    state.map.remove(&uuid);
+                    debug!(
+                        block_uuid = %uuid,
+                        weight_bytes = new_weight,
+                        budget_bytes = self.budget_bytes,
+                        "bloom entry exceeds cache budget; returning without caching"
+                    );
+                } else {
+                    state.bytes_in = state.bytes_in.saturating_add(new_weight);
+                    self.evict_to_budget(&mut state, /* protect_uuid */ uuid);
+                }
             }
         }
         Ok(value)

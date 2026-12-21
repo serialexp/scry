@@ -320,6 +320,6 @@ async fn querier_end_to_end() {
     // B2: ts 2_000_100..2_000_199 → 2_000_100..=2_000_150 = 51 rows
     assert_eq!(total_rows(&batches), 101);
     for ts in collect_u64(&batches, "ts_unix_nano") {
-        assert!(ts >= 2_000_050 && ts <= 2_000_150);
+        assert!((2_000_050..=2_000_150).contains(&ts));
     }
 }

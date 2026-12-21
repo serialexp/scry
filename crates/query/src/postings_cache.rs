@@ -460,6 +460,38 @@ impl PostingsCache {
         // joined it, and the permit wait when fills are saturated. An already
         // resolved cell returns here immediately and contributes ~0, which is
         // what makes a warm query's `postings_fetch_us` legibly near-zero.
+        struct LoadingSlotGuard<'a> {
+            state: &'a Mutex<LruState>,
+            uuid: Uuid,
+            cell: &'a Arc<OnceCell<Arc<PostingsIndex>>>,
+            weight: &'a Arc<AtomicUsize>,
+            armed: bool,
+        }
+        impl Drop for LoadingSlotGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed || self.cell.initialized() {
+                    return;
+                }
+                if let Ok(mut state) = self.state.lock() {
+                    let is_same_loading = state.map.get(&self.uuid).is_some_and(|slot| {
+                        Arc::ptr_eq(&slot.weight, self.weight)
+                            && slot.weight.load(Ordering::Relaxed) == 0
+                            && Arc::strong_count(self.cell) <= 2
+                    });
+                    if is_same_loading {
+                        state.map.remove(&self.uuid);
+                    }
+                }
+            }
+        }
+
+        let mut cancel_guard = LoadingSlotGuard {
+            state: &self.state,
+            uuid,
+            cell: &cell,
+            weight: &weight,
+            armed: true,
+        };
         let fetch_start = std::time::Instant::now();
         let init_result = cell
             .get_or_try_init(|| async move {
@@ -475,6 +507,7 @@ impl PostingsCache {
                     .map(Arc::new)
             })
             .await;
+        cancel_guard.armed = false;
         // Recorded on both arms: a failed fetch still consumed wall time, and
         // omitting it would make an object store that is slow *and* failing look
         // faster than one that is merely slow.
@@ -495,7 +528,10 @@ impl PostingsCache {
                 // Defend against the case where another task
                 // succeeded in the interim — only remove if it's
                 // still a 0-weight slot.
-                if weight.load(Ordering::Relaxed) == 0 {
+                let is_same_loading = state.map.get(&uuid).is_some_and(|slot| {
+                    Arc::ptr_eq(&slot.weight, &weight) && slot.weight.load(Ordering::Relaxed) == 0
+                });
+                if is_same_loading {
                     state.map.remove(&uuid);
                 }
                 return Err(e);
@@ -508,9 +544,8 @@ impl PostingsCache {
         // swap returns 0 is the one that loaded this slot and is
         // responsible for updating bytes_in + evicting. Every other
         // waiter sees the non-zero prior and skips.
-        let new_weight = index.bytes_estimate();
-        let prev = weight.swap(new_weight, Ordering::AcqRel);
-        if prev == 0 {
+        if weight.load(Ordering::Acquire) == 0 {
+            let new_weight = index.bytes_estimate();
             let mut state = self.state.lock().expect("cache mutex poisoned");
             // A pressure clear may have removed this slot after initialization
             // completed but before accounting acquired the mutex.
@@ -521,19 +556,23 @@ impl PostingsCache {
             if !still_retained {
                 return Ok(index);
             }
-            if new_weight > self.budget_bytes {
-                // The caller keeps this Arc, but the cache must not retain an
-                // entry larger than its complete budget.
-                state.map.remove(&uuid);
-                debug!(
-                    block_uuid = %uuid,
-                    weight_bytes = new_weight,
-                    budget_bytes = self.budget_bytes,
-                    "postings entry exceeds cache budget; returning without caching"
-                );
-            } else {
-                state.bytes_in = state.bytes_in.saturating_add(new_weight);
-                self.evict_to_budget(&mut state, /* protect_uuid */ uuid);
+            // Swap weight under the cache mutex so a concurrent eviction cannot
+            // observe the non-zero weight and subtract it before we add it.
+            if weight.swap(new_weight, Ordering::AcqRel) == 0 {
+                if new_weight > self.budget_bytes {
+                    // The caller keeps this Arc, but the cache must not retain an
+                    // entry larger than its complete budget.
+                    state.map.remove(&uuid);
+                    debug!(
+                        block_uuid = %uuid,
+                        weight_bytes = new_weight,
+                        budget_bytes = self.budget_bytes,
+                        "postings entry exceeds cache budget; returning without caching"
+                    );
+                } else {
+                    state.bytes_in = state.bytes_in.saturating_add(new_weight);
+                    self.evict_to_budget(&mut state, /* protect_uuid */ uuid);
+                }
             }
         }
         Ok(index)

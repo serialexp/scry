@@ -291,7 +291,16 @@ impl TableProvider for MetricsTable {
             // filters can still be evaluated before historical normalization.
             let branch_schema = metrics_physical_schema(schema_version)?;
             let branch_df_schema = DFSchema::try_from(branch_schema.clone())?;
-            let mut block_filters: Vec<Expr> = filters.to_vec();
+            let mut block_filters: Vec<Expr> = filters
+                .iter()
+                .filter(|filter| {
+                    filter
+                        .column_refs()
+                        .iter()
+                        .all(|column| branch_schema.index_of(&column.name).is_ok())
+                })
+                .cloned()
+                .collect();
             if let Some(fp_set) = fp_set {
                 // Materialise the IN-list. DataFusion's `InListExpr`
                 // physical-eval switches to a hash-based check above a
@@ -337,14 +346,24 @@ impl TableProvider for MetricsTable {
             // is propagated to every branch — DataFusion's planner
             // adds a `GlobalLimitExec` above the union that terminates
             // the stream early once enough rows arrive.
+            if schema_version == 3 {
+                // Current v3 blocks already match the physical schema 1:1, so
+                // push column projection straight into the Parquet reader and
+                // avoid decoding unused nested `descriptor`/`point` columns.
+                let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
+                    .with_projection_indices(phys_projection.clone())?
+                    .with_limit(limit)
+                    .with_file(PartitionedFile::new(file_path, file_size));
+                return Ok(DataSourceExec::from_data_source(builder.build()));
+            }
+
             let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
                 .with_limit(limit)
                 .with_file(PartitionedFile::new(file_path, file_size));
 
             let scan = DataSourceExec::from_data_source(builder.build());
-            // Projection is deliberately applied after normalization: v1/v2
-            // column positions differ from v3, while callers index the v3
-            // table schema.
+            // Projection is applied after normalization for historical v1/v2
+            // blocks whose column positions differ from v3.
             let normalized: Arc<dyn ExecutionPlan> =
                 Arc::new(MetricsNormalizeExec::new(scan, schema_version));
             if let Some(proj) = &phys_projection {
