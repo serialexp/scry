@@ -245,11 +245,19 @@ impl BodyBloom {
         if buf.len() < HEADER_LEN || buf[0..4] != MAGIC || buf[4] != FORMAT_VERSION {
             return None;
         }
+        const MAX_HASH_FUNCTIONS: u32 = 32;
         let ngram = buf[5];
         let k = u32::from_be_bytes(buf[6..10].try_into().ok()?);
         let m_bits = u64::from_be_bytes(buf[10..18].try_into().ok()?);
-        let expected_bytes = m_bits.div_ceil(8) as usize;
-        let bits = buf.get(HEADER_LEN..HEADER_LEN + expected_bytes)?.to_vec();
+        if ngram == 0 || m_bits == 0 || k == 0 || k > MAX_HASH_FUNCTIONS {
+            return None;
+        }
+        let expected_bytes = usize::try_from(m_bits.div_ceil(8)).ok()?;
+        let expected_total = HEADER_LEN.checked_add(expected_bytes)?;
+        if buf.len() != expected_total {
+            return None;
+        }
+        let bits = buf[HEADER_LEN..expected_total].to_vec();
         Some(BodyBloom {
             ngram,
             k,
@@ -451,5 +459,41 @@ mod tests {
             rate < 0.05,
             "false-positive rate {rate} far above 1% target"
         );
+    }
+
+    #[test]
+    fn from_bytes_rejects_zero_params_huge_k_and_trailing_bytes() {
+        let valid = BodyBloom::build_from_bodies(["hello world"].iter().copied(), 3, 0.01);
+        let bytes = valid.to_bytes();
+
+        // Zero ngram
+        let mut zero_ngram = bytes.clone();
+        zero_ngram[1] = 0;
+        assert!(BodyBloom::from_bytes(&zero_ngram).is_none());
+
+        // Zero k
+        let mut zero_k = bytes.clone();
+        zero_k[2..6].copy_from_slice(&0u32.to_le_bytes());
+        assert!(BodyBloom::from_bytes(&zero_k).is_none());
+
+        // Oversized k (> 32)
+        let mut huge_k = bytes.clone();
+        huge_k[2..6].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(BodyBloom::from_bytes(&huge_k).is_none());
+
+        // Zero m_bits
+        let mut zero_m = bytes.clone();
+        zero_m[6..14].copy_from_slice(&0u64.to_le_bytes());
+        assert!(BodyBloom::from_bytes(&zero_m).is_none());
+
+        // Overflowing m_bits
+        let mut overflow_m = bytes.clone();
+        overflow_m[6..14].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(BodyBloom::from_bytes(&overflow_m).is_none());
+
+        // Trailing garbage bytes
+        let mut trailing = bytes.clone();
+        trailing.push(0xAA);
+        assert!(BodyBloom::from_bytes(&trailing).is_none());
     }
 }
