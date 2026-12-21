@@ -221,3 +221,66 @@ async fn replay_skips_torn_tail() {
         "torn source segment must remain for recovery"
     );
 }
+
+#[tokio::test]
+async fn replay_skips_zero_filled_tail_without_emitting_empty_frames() {
+    let tmp = TempDir::new().unwrap();
+    {
+        let mut w = Wal::open(cfg(&tmp, 1024 * 1024)).await.unwrap();
+        w.append(b"good-record").await.unwrap();
+        w.rotate().await.unwrap();
+    }
+    let seg0 = tmp
+        .path()
+        .join("dummy")
+        .join("wal-00000000000000000000.log");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&seg0)
+            .unwrap();
+        f.write_all(&[0u8; 64]).unwrap();
+    }
+    let w2 = Wal::open(cfg(&tmp, 1024 * 1024)).await.unwrap();
+    let records: Vec<Vec<u8>> = w2.replay().unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(records, vec![b"good-record".to_vec()]);
+}
+
+#[tokio::test]
+async fn replay_fails_closed_on_corrupted_sealed_segment_before_later_segment() {
+    let tmp = TempDir::new().unwrap();
+    {
+        let mut w = Wal::open(cfg(&tmp, 1024 * 1024)).await.unwrap();
+        w.append(b"seg0-first").await.unwrap();
+        w.append(b"seg0-second").await.unwrap();
+        w.rotate().await.unwrap();
+        w.append(b"seg1-first").await.unwrap();
+        w.rotate().await.unwrap();
+    }
+    // Flip a byte in the second record of already-sealed seg 0.
+    let seg0 = tmp
+        .path()
+        .join("dummy")
+        .join("wal-00000000000000000000.log");
+    let mut bytes = std::fs::read(&seg0).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+    std::fs::write(&seg0, bytes).unwrap();
+
+    let w2 = Wal::open(cfg(&tmp, 1024 * 1024)).await.unwrap();
+    let mut replay = w2.replay().unwrap();
+    assert_eq!(replay.next().unwrap().unwrap(), b"seg0-first");
+    let err = replay.next().unwrap().unwrap_err();
+    assert!(
+        err.to_string().contains("sealed segment 0 failed CRC"),
+        "expected sealed-segment corruption error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn append_rejects_empty_payload() {
+    let tmp = TempDir::new().unwrap();
+    let mut w = Wal::open(cfg(&tmp, 1024 * 1024)).await.unwrap();
+    assert!(w.append(&[]).await.is_err());
+}

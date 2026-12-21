@@ -173,6 +173,9 @@ impl Wal {
     /// the frame is written so the per-segment cap is a soft ceiling,
     /// not a hard one.
     pub async fn append(&mut self, payload: &[u8]) -> Result<()> {
+        if payload.is_empty() {
+            anyhow::bail!("WAL payload must not be empty");
+        }
         if payload.len() > MAX_REPLAY_FRAME_BYTES as usize {
             anyhow::bail!(
                 "WAL payload exceeds replay limit of {} bytes",
@@ -209,8 +212,16 @@ impl Wal {
     /// passes this id to [`Wal::mark_uploaded`] to release the
     /// segments that fed the block.
     pub async fn rotate(&mut self) -> Result<SegmentId> {
-        // Flush the BufWriter so its in-memory bytes hit the OS.
+        // Flush userspace buffer and fsync the sealed segment BEFORE opening
+        // or swapping to the next segment, so a flush/fsync failure never
+        // leaves `self.current` pointing at a new file while `self.current_seq`
+        // still refers to the old segment.
         self.current.flush().await.context("WAL: flush on rotate")?;
+        self.current
+            .get_ref()
+            .sync_all()
+            .await
+            .context("WAL: fsync sealed segment")?;
 
         let sealed_seq = self.current_seq;
         let next_seq = sealed_seq + 1;
@@ -223,18 +234,8 @@ impl Wal {
             .with_context(|| format!("creating WAL segment {}", new_path.display()))?;
         let new_writer = BufWriter::with_capacity(64 * 1024, new_file);
 
-        // Swap, then fsync the sealed file's contents to disk and
-        // close it by dropping. fsync after flush is what makes the
-        // sealed segment durable — the BufWriter held bytes in
-        // userspace, then flush pushed them into the kernel, and
-        // sync_all now pushes them onto the platter.
         let old = std::mem::replace(&mut self.current, new_writer);
-        let old_file = old.into_inner();
-        old_file
-            .sync_all()
-            .await
-            .context("WAL: fsync sealed segment")?;
-        drop(old_file);
+        drop(old);
 
         self.current_seq = next_seq;
         self.current_bytes = 0;
@@ -355,6 +356,7 @@ impl Wal {
             seqs,
             cur_file: None,
             cur_seq: 0,
+            cur_is_sealed_before_later_data: false,
         })
     }
 
@@ -376,6 +378,33 @@ pub struct ReplayIter {
     seqs: Vec<u64>,
     cur_file: Option<std::io::BufReader<std::fs::File>>,
     cur_seq: u64,
+    cur_is_sealed_before_later_data: bool,
+}
+
+impl ReplayIter {
+    fn has_later_nonempty_segment(&self) -> bool {
+        self.seqs.iter().any(|&seq| {
+            std::fs::metadata(segment_path(&self.signal_dir, seq))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+        })
+    }
+}
+
+fn rest_is_all_zero(f: &mut impl std::io::Read) -> std::io::Result<bool> {
+    let mut buf = [0u8; 4096];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                if buf[..n].iter().any(|&b| b != 0) {
+                    return Ok(false);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 impl Iterator for ReplayIter {
@@ -390,6 +419,7 @@ impl Iterator for ReplayIter {
                 }
                 let seq = self.seqs.remove(0);
                 self.cur_seq = seq;
+                self.cur_is_sealed_before_later_data = self.has_later_nonempty_segment();
                 let path = segment_path(&self.signal_dir, seq);
                 let f = match std::fs::File::open(&path) {
                     Ok(f) => f,
@@ -403,7 +433,13 @@ impl Iterator for ReplayIter {
             let f = self.cur_file.as_mut().unwrap();
 
             let mut hdr = [0u8; FRAME_HEADER_SIZE];
-            match f.read(&mut hdr[..1]) {
+            let first = loop {
+                match f.read(&mut hdr[..1]) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    other => break other,
+                }
+            };
+            match first {
                 Ok(0) => {
                     // Exact frame boundary: clean end of this segment.
                     self.cur_file = None;
@@ -415,8 +451,14 @@ impl Iterator for ReplayIter {
             }
             if let Err(e) = f.read_exact(&mut hdr[1..]) {
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                    // Torn tail: the process was killed mid-header write.
-                    // Skip the rest of this segment and continue to the next.
+                    if self.cur_is_sealed_before_later_data {
+                        self.cur_file = None;
+                        return Some(Err(anyhow::anyhow!(
+                            "WAL replay: sealed segment {} has truncated header before later segment",
+                            self.cur_seq
+                        )));
+                    }
+                    // Torn tail on the last non-empty segment: process killed mid-header.
                     tracing::warn!(
                         seq = self.cur_seq,
                         "WAL replay: torn tail (truncated header), skipping rest of segment"
@@ -427,6 +469,27 @@ impl Iterator for ReplayIter {
                 return Some(Err(anyhow::Error::from(e)));
             }
             let (len, crc_expected) = decode_header(&hdr);
+            if len == 0 {
+                if hdr == [0u8; FRAME_HEADER_SIZE] && !self.cur_is_sealed_before_later_data {
+                    match rest_is_all_zero(f) {
+                        Ok(true) => {
+                            tracing::warn!(
+                                seq = self.cur_seq,
+                                "WAL replay: zero-filled tail, skipping rest of segment"
+                            );
+                            self.cur_file = None;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => return Some(Err(anyhow::Error::from(e))),
+                    }
+                }
+                self.cur_file = None;
+                return Some(Err(anyhow::anyhow!(
+                    "WAL replay: segment {} contains zero-length frame header",
+                    self.cur_seq
+                )));
+            }
             if len > MAX_REPLAY_FRAME_BYTES {
                 return Some(Err(anyhow::anyhow!(
                     "WAL replay: segment {} declares oversized frame of {} bytes (limit {})",
@@ -439,8 +502,14 @@ impl Iterator for ReplayIter {
             match f.read_exact(&mut buf) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    if self.cur_is_sealed_before_later_data {
+                        self.cur_file = None;
+                        return Some(Err(anyhow::anyhow!(
+                            "WAL replay: sealed segment {} has truncated payload before later segment",
+                            self.cur_seq
+                        )));
+                    }
                     // Torn tail: the process was killed mid-payload write.
-                    // Skip the rest of this segment and continue to the next.
                     tracing::warn!(
                         seq = self.cur_seq,
                         "WAL replay: torn tail (truncated payload), skipping rest of segment"
@@ -452,8 +521,15 @@ impl Iterator for ReplayIter {
             }
             let crc_actual = crc32fast::hash(&buf);
             if crc_actual != crc_expected {
-                // CRC mismatch on a complete frame is also a torn tail: the
-                // payload bytes were not fully flushed before the kill.
+                if self.cur_is_sealed_before_later_data {
+                    self.cur_file = None;
+                    return Some(Err(anyhow::anyhow!(
+                        "WAL replay: sealed segment {} failed CRC check before later segment",
+                        self.cur_seq
+                    )));
+                }
+                // CRC mismatch on the last non-empty segment: payload bytes were
+                // not fully flushed before the kill.
                 tracing::warn!(
                     seq = self.cur_seq,
                     "WAL replay: torn tail (CRC mismatch), skipping rest of segment"
