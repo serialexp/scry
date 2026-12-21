@@ -68,10 +68,21 @@ jobs:
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
 
-      - name: Install AWS CLI
+      # Ubuntu 24.04 dropped the awscli package; the official v2 installer also
+      # brings the put-object conditional flags init.sh's probe exercises.
+      - name: Install AWS CLI and Docker Compose
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y awscli
+          sudo apt-get install -y unzip
+          curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o "$RUNNER_TEMP/awscliv2.zip"
+          unzip -q "$RUNNER_TEMP/awscliv2.zip" -d "$RUNNER_TEMP"
+          sudo "$RUNNER_TEMP/aws/install" --update
+          aws --version
+          if ! docker compose version >/dev/null 2>&1; then
+            sudo apt-get install -y docker-compose-plugin || sudo apt-get install -y docker-compose-v2
+          fi
+          docker compose version
 
       - name: Start SeaweedFS
         run: scripts/dev-seaweedfs-up.sh
