@@ -75,27 +75,26 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+      # Plain buildx rather than docker/build-push-action: Gothab does not hand
+      # that action's `digest` output to later steps, so the digest is read
+      # from buildx's own metadata file instead. Recorded on dry runs too, so
+      # a dispatch exercises the manifest job's digest collection.
       - name: Build (and push by digest on a release)
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/${{ matrix.arch }}
-          # Supply-chain attestations: full provenance plus an SBOM, attached
-          # to the pushed manifest (Docker Scout's attestation policy).
-          provenance: mode=max
-          sbom: true
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
-      # Recorded on dry runs too, so a dispatch exercises the manifest job's
-      # digest collection.
-      - name: Record the digest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
-          test -n "$DIGEST"
+          # Supply-chain attestations: full provenance plus an SBOM, attached
+          # to the pushed manifest (Docker Scout's attestation policy).
+          docker buildx build . \
+            --platform "linux/${{ matrix.arch }}" \
+            --provenance mode=max \
+            --sbom true \
+            --output "type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=${PUBLISH}" \
+            --metadata-file "$RUNNER_TEMP/build-metadata.json"
+          digest=$(grep -oE '"containerimage\.digest": *"sha256:[0-9a-f]{64}"' \
+            "$RUNNER_TEMP/build-metadata.json" | grep -oE '[0-9a-f]{64}')
+          test -n "$digest"
           mkdir -p digests
-          touch "digests/${DIGEST#sha256:}"
+          touch "digests/${digest}"
       - uses: actions/upload-artifact@v4
         with:
           name: digest-${{ matrix.arch }}
