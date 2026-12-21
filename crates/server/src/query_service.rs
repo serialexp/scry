@@ -43,6 +43,7 @@ use arrow_ipc::writer::{write_message, DictionaryTracker, IpcDataGenerator, IpcW
 use datafusion::common::DataFusionError;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::object_store::DefaultObjectStoreRegistry;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_plan::metrics::{MetricValue, MetricsSet};
 use datafusion::physical_plan::{execute_stream, ExecutionPlan, SendableRecordBatchStream};
@@ -605,76 +606,31 @@ impl QueryService {
             "query service listening"
         );
 
+        let max_raw_connections = (self.query_active_permits.available_permits()
+            + self.query_wait_permits.available_permits()
+            + 64)
+            .max(128);
+        let raw_connection_permits = Arc::new(Semaphore::new(max_raw_connections));
         tokio::pin!(shutdown);
         let accept_loop = async {
             loop {
                 let (sock, peer) = listener.accept().await?;
                 let svc = self.clone();
-                let active = svc.query_active_permits.clone().try_acquire_owned();
-                match active {
-                    Ok(permit) => {
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            // Admitted immediately — no queue wait to report.
-                            if let Err(e) = svc.handle_connection(sock, peer, Duration::ZERO).await
-                            {
-                                warn!(%peer, error = %e, "connection ended with error");
-                            }
-                        });
+                let Ok(conn_permit) = raw_connection_permits.clone().try_acquire_owned() else {
+                    tokio::spawn(async move {
+                        if let Some(metrics) = svc.metrics.as_ref() {
+                            metrics.record_admission_rejected();
+                        }
+                        send_query_overload(sock, "query service connection limit reached").await;
+                    });
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _conn_permit = conn_permit;
+                    if let Err(e) = svc.handle_connection(sock, peer).await {
+                        warn!(%peer, error = %e, "connection ended with error");
                     }
-                    Err(_) => {
-                        let waiting = svc.query_wait_permits.clone().try_acquire_owned();
-                        match waiting {
-                            Ok(wait_permit) => tokio::spawn(async move {
-                                let wait_started =
-                                    svc.metrics.as_ref().map(|m| m.admission_wait_started());
-                                // Measured unconditionally, not just when the
-                                // status page is on: this is the interval a
-                                // query spends queued behind other work, and it
-                                // is invisible to the per-query `t0` (which only
-                                // starts once the request has been read). A slow
-                                // query that was actually a *waiting* query is
-                                // exactly the confusion QueryStats exists to end.
-                                let queued_at = Instant::now();
-                                let active = tokio::time::timeout(
-                                    svc.query_queue_timeout,
-                                    svc.query_active_permits.clone().acquire_owned(),
-                                )
-                                .await;
-                                let admission_wait = queued_at.elapsed();
-                                drop(wait_permit);
-                                if let (Some(metrics), Some(started)) =
-                                    (svc.metrics.as_ref(), wait_started)
-                                {
-                                    metrics.admission_wait_finished(started);
-                                }
-                                match active {
-                                    Ok(Ok(permit)) => {
-                                        let _permit = permit;
-                                        if let Err(e) =
-                                            svc.handle_connection(sock, peer, admission_wait).await
-                                        {
-                                            warn!(%peer, error = %e, "queued connection ended with error");
-                                        }
-                                    }
-                                    _ => {
-                                        if let Some(metrics) = svc.metrics.as_ref() {
-                                            metrics.record_admission_timeout();
-                                        }
-                                        send_query_overload(sock, "query queue wait timed out")
-                                            .await;
-                                    }
-                                }
-                            }),
-                            Err(_) => tokio::spawn(async move {
-                                if let Some(metrics) = svc.metrics.as_ref() {
-                                    metrics.record_admission_rejected();
-                                }
-                                send_query_overload(sock, "query service is saturated").await;
-                            }),
-                        };
-                    }
-                }
+                });
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
@@ -698,12 +654,55 @@ impl QueryService {
     /// straight away). It is threaded down to `run_query` because it happens
     /// entirely *before* the per-query stopwatch starts, so without it a query
     /// that merely waited its turn is indistinguishable from a slow one.
-    async fn handle_connection(
-        self: Arc<Self>,
-        sock: TcpStream,
-        peer: SocketAddr,
-        admission_wait: Duration,
-    ) -> Result<()> {
+    /// Build an attempt-scoped `RuntimeEnv` that shares the process-wide
+    /// memory pool, disk manager, and cache manager while isolating the object
+    /// store registry so concurrent queries never overwrite each other's
+    /// `EvictOnNotFound` wrapper.
+    fn attempt_runtime_env(&self) -> Arc<RuntimeEnv> {
+        Arc::new(RuntimeEnv {
+            memory_pool: self.runtime_env.memory_pool.clone(),
+            disk_manager: self.runtime_env.disk_manager.clone(),
+            cache_manager: self.runtime_env.cache_manager.clone(),
+            object_store_registry: Arc::new(DefaultObjectStoreRegistry::new()),
+        })
+    }
+
+    async fn acquire_query_admission(
+        &self,
+    ) -> std::result::Result<(tokio::sync::OwnedSemaphorePermit, Duration), &'static str> {
+        if let Ok(permit) = self.query_active_permits.clone().try_acquire_owned() {
+            return Ok((permit, Duration::ZERO));
+        }
+        let Ok(wait_permit) = self.query_wait_permits.clone().try_acquire_owned() else {
+            if let Some(metrics) = self.metrics.as_ref() {
+                metrics.record_admission_rejected();
+            }
+            return Err("query service is saturated");
+        };
+        let wait_started = self.metrics.as_ref().map(|m| m.admission_wait_started());
+        let queued_at = Instant::now();
+        let active = tokio::time::timeout(
+            self.query_queue_timeout,
+            self.query_active_permits.clone().acquire_owned(),
+        )
+        .await;
+        let admission_wait = queued_at.elapsed();
+        drop(wait_permit);
+        if let (Some(metrics), Some(started)) = (self.metrics.as_ref(), wait_started) {
+            metrics.admission_wait_finished(started);
+        }
+        match active {
+            Ok(Ok(permit)) => Ok((permit, admission_wait)),
+            _ => {
+                if let Some(metrics) = self.metrics.as_ref() {
+                    metrics.record_admission_timeout();
+                }
+                Err("query queue wait timed out")
+            }
+        }
+    }
+
+    async fn handle_connection(self: Arc<Self>, sock: TcpStream, peer: SocketAddr) -> Result<()> {
         sock.set_nodelay(true)?;
         let (rd, wr) = sock.into_split();
         let mut rd = BufReader::new(rd);
@@ -784,6 +783,18 @@ impl QueryService {
                 .await;
                 let _ = wr.flush().await;
                 warn!(%peer, "client did not send QueryRequest first ({name})");
+                return Ok(());
+            }
+        };
+
+        // Acquire an active query permit before executing a data query.
+        // Control-plane RPCs dispatched above bypass this queue so operators
+        // can inspect fleet health and cached labels even when queries saturate.
+        let (_active_permit, admission_wait) = match self.acquire_query_admission().await {
+            Ok(acquired) => acquired,
+            Err(message) => {
+                let _ = emit_stream_error(&mut wr, QUERY_ERR_RESOURCES, message).await;
+                let _ = wr.flush().await;
                 return Ok(());
             }
         };
@@ -929,6 +940,7 @@ impl QueryService {
             .map(|(candidates, _)| candidates)
     }
 
+    #[allow(clippy::type_complexity)]
     fn list_candidates_and_watermarks(
         &self,
         signal: Signal,
@@ -1257,7 +1269,7 @@ impl QueryService {
     > {
         let mut timings = PlanTimings::default();
         let ctx =
-            SessionContext::new_with_config_rt(SessionConfig::new(), self.runtime_env.clone());
+            SessionContext::new_with_config_rt(SessionConfig::new(), self.attempt_runtime_env());
 
         // ── Register the signal's table (sidecar GETs happen here) ────
         let register_started = Instant::now();
@@ -1729,7 +1741,50 @@ impl QueryService {
             (m.ts_max_present != 0).then_some(m.ts_max),
         );
         self.apply_default_window(&mut q);
-        let names = match self.collect_label_names(signal, &q).await {
+        let _active_permit = if signal == Signal::Traces {
+            match self.acquire_query_admission().await {
+                Ok((permit, _)) => Some(permit),
+                Err(message) => {
+                    let _ = emit_stream_error(wr, QUERY_ERR_RESOURCES, message).await;
+                    let _ = wr.flush().await;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        if signal == Signal::Traces {
+            if let Some(guard) = &self.memory_guard {
+                let (admission, outcome) = guard.clone().admit_new_query_with_outcome_async().await;
+                if let Some(metrics) = self.metrics.as_ref() {
+                    if let Some(stats) = metrics.memory_pressure_stats() {
+                        record_memory_admission_stats(stats, outcome.as_ref(), admission.is_ok());
+                    }
+                }
+                log_memory_admission(peer, outcome.as_ref(), admission.as_ref().err());
+                if let Err(error) = admission {
+                    let _ = emit_stream_error(wr, QUERY_ERR_RESOURCES, format!("{error:#}")).await;
+                    let _ = wr.flush().await;
+                    return Ok(());
+                }
+            }
+        }
+        let collected = if signal == Signal::Traces {
+            if let Some(guard) = &self.memory_guard {
+                tokio::select! {
+                    res = self.collect_label_names(signal, &q) => res,
+                    error = guard.wait_until_exhausted() => Err((
+                        QUERY_ERR_RESOURCES,
+                        format!("trace label-names scan cancelled: {:#}", error.error),
+                    )),
+                }
+            } else {
+                self.collect_label_names(signal, &q).await
+            }
+        } else {
+            self.collect_label_names(signal, &q).await
+        };
+        let names = match collected {
             Ok(n) => n,
             Err((code, msg)) => {
                 warn!(%peer, signal = signal_name(signal), code, %msg, "label-names request failed");
@@ -1766,7 +1821,50 @@ impl QueryService {
             (m.ts_max_present != 0).then_some(m.ts_max),
         );
         self.apply_default_window(&mut q);
-        let values = match self.collect_label_values(signal, &m.label_name, &q).await {
+        let _active_permit = if signal == Signal::Traces {
+            match self.acquire_query_admission().await {
+                Ok((permit, _)) => Some(permit),
+                Err(message) => {
+                    let _ = emit_stream_error(wr, QUERY_ERR_RESOURCES, message).await;
+                    let _ = wr.flush().await;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        if signal == Signal::Traces {
+            if let Some(guard) = &self.memory_guard {
+                let (admission, outcome) = guard.clone().admit_new_query_with_outcome_async().await;
+                if let Some(metrics) = self.metrics.as_ref() {
+                    if let Some(stats) = metrics.memory_pressure_stats() {
+                        record_memory_admission_stats(stats, outcome.as_ref(), admission.is_ok());
+                    }
+                }
+                log_memory_admission(peer, outcome.as_ref(), admission.as_ref().err());
+                if let Err(error) = admission {
+                    let _ = emit_stream_error(wr, QUERY_ERR_RESOURCES, format!("{error:#}")).await;
+                    let _ = wr.flush().await;
+                    return Ok(());
+                }
+            }
+        }
+        let collected = if signal == Signal::Traces {
+            if let Some(guard) = &self.memory_guard {
+                tokio::select! {
+                    res = self.collect_label_values(signal, &m.label_name, &q) => res,
+                    error = guard.wait_until_exhausted() => Err((
+                        QUERY_ERR_RESOURCES,
+                        format!("trace label-values scan cancelled: {:#}", error.error),
+                    )),
+                }
+            } else {
+                self.collect_label_values(signal, &m.label_name, &q).await
+            }
+        } else {
+            self.collect_label_values(signal, &m.label_name, &q).await
+        };
+        let values = match collected {
             Ok(v) => v,
             Err((code, msg)) => {
                 warn!(%peer, signal = signal_name(signal), code, %msg, "label-values request failed");
@@ -2021,7 +2119,7 @@ impl QueryService {
                         &self.catalog,
                         evict.clone(),
                         self.postings_cache.as_ref(),
-                        self.runtime_env.clone(),
+                        self.attempt_runtime_env(),
                         signal,
                         q,
                     )
@@ -2086,8 +2184,18 @@ impl QueryService {
             return Ok(0);
         }
         let mut warmed = 0usize;
-        for signal in [Signal::Metrics, Signal::Logs] {
+        'signals: for signal in [Signal::Metrics, Signal::Logs] {
             loop {
+                if let Some(guard) = &self.memory_guard {
+                    if let Err(error) = guard.check() {
+                        tracing::debug!(
+                            signal = signal_name(signal),
+                            error = %format!("{error:#}"),
+                            "pausing background label metadata warm under memory pressure"
+                        );
+                        break 'signals;
+                    }
+                }
                 let candidates = {
                     let catalog = self.catalog.lock().map_err(|e| {
                         (QUERY_ERR_INTERNAL, format!("catalog mutex poisoned: {e}"))
@@ -2110,9 +2218,19 @@ impl QueryService {
                 if count == 0 {
                     break;
                 }
-                self.label_metadata
+                if let Err((code, message)) = self
+                    .label_metadata
                     .warm_candidates(&self.catalog, self.store.clone(), signal, &candidates)
-                    .await?;
+                    .await
+                {
+                    warn!(
+                        signal = signal_name(signal),
+                        code,
+                        %message,
+                        "label metadata warm failed for signal; continuing with remaining signals"
+                    );
+                    break;
+                }
                 warmed += count;
                 if count < max_blocks_per_signal {
                     break;
@@ -2152,7 +2270,7 @@ impl QueryService {
                         &self.catalog,
                         evict.clone(),
                         self.postings_cache.as_ref(),
-                        self.runtime_env.clone(),
+                        self.attempt_runtime_env(),
                         signal,
                         name,
                         q,
@@ -2988,6 +3106,7 @@ impl QueryService {
     /// Emit the per-query `scan_complete` event with the same field
     /// shape as the pre-step-5 implementation, plus the v0.4 `signal`
     /// field so dashboards / log-parsing can split per-signal cleanly.
+    #[allow(clippy::too_many_arguments)]
     fn emit_scan_complete(
         &self,
         signal: Signal,
