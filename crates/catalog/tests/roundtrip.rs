@@ -1462,3 +1462,58 @@ fn backfill_scale() {
         started.elapsed()
     );
 }
+
+#[test]
+fn distinct_labels_chunk_over_large_block_sets() {
+    let tmp = TempDir::new().unwrap();
+    let cat = Catalog::open(&tmp.path().join("cat.sqlite"), "scry-dev").unwrap();
+    let mut ids = Vec::with_capacity(650);
+    for i in 0..650 {
+        let u = Uuid::now_v7();
+        ids.push(u);
+        if i == 0 || i == 649 {
+            cat.upsert_block_labels(
+                u,
+                &pairs(&[("service", &format!("svc-{i}")), (&format!("k-{i}"), "v")]),
+            )
+            .unwrap();
+        }
+    }
+
+    assert_eq!(
+        cat.distinct_label_names(&ids).unwrap(),
+        vec!["k-0", "k-649", "service"]
+    );
+    assert_eq!(
+        cat.distinct_label_values("service", &ids).unwrap(),
+        vec!["svc-0", "svc-649"]
+    );
+}
+
+#[test]
+fn out_of_order_ancestor_insert_marks_superseded_by_and_stages() {
+    let tmp = TempDir::new().unwrap();
+    let cat = Catalog::open(&tmp.path().join("cat.sqlite"), "scry-dev").unwrap();
+    let writer = Uuid::now_v7();
+    let ancestor = meta(Uuid::now_v7(), writer, 1_000_000_000, 10);
+    let mut descendant = meta(Uuid::now_v7(), writer, 1_000_000_000, 10);
+    descendant.level = 1;
+    descendant.compacted_from = vec![ancestor.uuid];
+
+    // Descendant arrives in catalog before ancestor (e.g. during out-of-order reconciliation).
+    cat.insert_block(&descendant).unwrap();
+    cat.insert_block(&ancestor).unwrap();
+
+    // Active query must not return the already-superseded ancestor.
+    let active = cat.list_blocks().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].meta.uuid, descendant.uuid);
+
+    // stage_unstaged_superseded must stage the ancestor with its descendant's UUID.
+    let staged = cat.stage_unstaged_superseded(5_000).unwrap();
+    assert_eq!(staged, 1);
+    let due = cat.list_pending_reaps(5_000).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].entry.meta.uuid, ancestor.uuid);
+    assert_eq!(due[0].output_uuid, descendant.uuid);
+}

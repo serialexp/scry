@@ -199,6 +199,8 @@ impl Catalog {
             .with_context(|| format!("opening sqlite at {}", path.display()))?;
         // WAL mode keeps reads and the occasional write from blocking
         // each other. Synchronous=NORMAL is the standard pairing.
+        conn.pragma_update(None, "busy_timeout", 5000i64)
+            .context("set busy_timeout=5000")?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .context("set journal_mode=WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")
@@ -233,6 +235,8 @@ impl Catalog {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
         )
         .with_context(|| format!("opening sqlite read-only at {}", path.display()))?;
+        conn.pragma_update(None, "busy_timeout", 5000i64)
+            .context("set read-only busy_timeout=5000")?;
         Ok(Self {
             conn,
             // Only meaningful for inserts, which a read-only handle cannot do.
@@ -547,7 +551,15 @@ impl Catalog {
               ?6, ?7, ?8, ?9,
               ?10, ?11,
               ?12, ?13,
-              ?14, ?15, NULL,
+              ?14, ?15,
+              (
+                SELECT l.descendant_uuid FROM block_lineage l
+                JOIN blocks d ON d.uuid = l.descendant_uuid
+                WHERE l.ancestor_uuid = ?1
+                  AND d.deleted_at IS NULL AND d.superseded = 0
+                ORDER BY l.descendant_uuid
+                LIMIT 1
+              ),
               CASE WHEN EXISTS (
                 SELECT 1 FROM block_lineage l
                 JOIN blocks d ON d.uuid = l.descendant_uuid
@@ -1109,6 +1121,22 @@ impl Catalog {
     /// preserved; only previously unstaged rows are filled.
     pub fn stage_unstaged_superseded(&self, eligible_at_unix_nano: u64) -> Result<usize> {
         let eligible = eligible_at_unix_nano.min(i64::MAX as u64) as i64;
+        // Backfill `superseded_by` from durable lineage when an older ancestor
+        // arrived after its live descendant (or was reconciled before this fix).
+        self.conn
+            .execute(
+                "UPDATE blocks SET superseded_by = ( \
+                   SELECT l.descendant_uuid FROM block_lineage l \
+                   JOIN blocks d ON d.uuid = l.descendant_uuid \
+                   WHERE l.ancestor_uuid = blocks.uuid \
+                     AND d.deleted_at IS NULL AND d.superseded = 0 \
+                   ORDER BY l.descendant_uuid \
+                   LIMIT 1 \
+                 ) \
+                 WHERE superseded = 1 AND deleted_at IS NULL AND superseded_by IS NULL",
+                [],
+            )
+            .context("backfill superseded_by from lineage")?;
         self.conn
             .execute(
                 "UPDATE blocks SET \
@@ -1361,47 +1389,57 @@ impl Catalog {
     /// Distinct label **names** across the given (warmed) blocks, sorted.
     /// Empty input → empty output.
     pub fn distinct_label_names(&self, blocks: &[Uuid]) -> Result<Vec<String>> {
+        const CHUNK_SIZE: usize = 500;
         if blocks.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = vec!["?"; blocks.len()].join(",");
-        let sql = format!(
-            "SELECT DISTINCT label_name FROM block_labels \
-             WHERE block_uuid IN ({placeholders}) ORDER BY label_name"
-        );
-        let ids: Vec<String> = blocks.iter().map(Uuid::to_string).collect();
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(ids.iter()), |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("distinct_label_names")?;
-        Ok(rows)
+        let mut names = std::collections::BTreeSet::new();
+        for chunk in blocks.chunks(CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT DISTINCT label_name FROM block_labels \
+                 WHERE block_uuid IN ({placeholders})"
+            );
+            let ids: Vec<String> = chunk.iter().map(Uuid::to_string).collect();
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .context("distinct_label_names")?;
+            names.extend(rows);
+        }
+        Ok(names.into_iter().collect())
     }
 
     /// Distinct **values** for `name` across the given (warmed) blocks, sorted.
     /// Empty input → empty output.
     pub fn distinct_label_values(&self, name: &str, blocks: &[Uuid]) -> Result<Vec<String>> {
+        const CHUNK_SIZE: usize = 500;
         if blocks.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = vec!["?"; blocks.len()].join(",");
-        let sql = format!(
-            "SELECT DISTINCT label_value FROM block_labels \
-             WHERE label_name = ? AND block_uuid IN ({placeholders}) ORDER BY label_value"
-        );
-        let mut binds: Vec<String> = Vec::with_capacity(blocks.len() + 1);
-        binds.push(name.to_string());
-        binds.extend(blocks.iter().map(Uuid::to_string));
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("distinct_label_values")?;
-        Ok(rows)
+        let mut values = std::collections::BTreeSet::new();
+        for chunk in blocks.chunks(CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT DISTINCT label_value FROM block_labels \
+                 WHERE label_name = ? AND block_uuid IN ({placeholders})"
+            );
+            let mut binds: Vec<String> = Vec::with_capacity(chunk.len() + 1);
+            binds.push(name.to_string());
+            binds.extend(chunk.iter().map(Uuid::to_string));
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .context("distinct_label_values")?;
+            values.extend(rows);
+        }
+        Ok(values.into_iter().collect())
     }
 
     /// Soft-delete a set of expired blocks and record **when their objects

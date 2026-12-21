@@ -304,6 +304,7 @@ impl ErrorsDb {
         let flags =
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
+        conn.pragma_update(None, "busy_timeout", 5000i64)?;
         let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if found != i64::from(ERRORS_SCHEMA_VERSION) {
             return Err(SqliteError::UnsupportedSchema {
@@ -337,6 +338,7 @@ impl ErrorsDb {
     }
 
     fn from_connection(mut conn: Connection, deployment_id: [u8; 16]) -> Result<Self, SqliteError> {
+        conn.pragma_update(None, "busy_timeout", 5000i64)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
