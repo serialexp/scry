@@ -1,16 +1,15 @@
-# Depot bake definition for the scry image.
+# Bake definition for building the scry image by hand (`depot bake` reads the
+# same file and the Depot project id from depot.json).
 #
-#   depot bake --push                              # build + push :latest
-#   TAG=v0.4.0 depot bake --push                   # push only :v0.4.0
-#   TAG=v0.4.0 PUSH_LATEST=true depot bake --push  # push :v0.4.0 AND :latest
+#   docker buildx bake --push                              # build + push :latest
+#   TAG=v0.4.0 docker buildx bake --push                   # push only :v0.4.0
+#   TAG=v0.4.0 PUSH_LATEST=true docker buildx bake --push  # push :v0.4.0 AND :latest
 #
-# CI (the tag-triggered release workflow) sets both TAG and PUSH_LATEST=true,
-# so a `vX.Y.Z` tag publishes both the version tag and :latest. A bare local
-# `TAG=… depot bake` only moves that one tag, never :latest, unless you opt in.
-#
-# Reads the Depot project id from depot.json. Pushing to docker.io/serialexp
-# requires registry auth on the machine running the bake (`docker login`, or
-# Depot-configured registry credentials).
+# Releases do not use this file: .gothab/workflows/release.yml builds each
+# architecture natively and tags the index :vX.Y.Z and :latest itself. A bare
+# local `TAG=… docker buildx bake` only moves that one tag, never :latest,
+# unless you opt in. Pushing to docker.io/serialexp requires registry auth on
+# the machine running the bake (`docker login`).
 
 variable "TAG" {
   default = "latest"

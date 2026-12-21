@@ -586,12 +586,14 @@ scripts/smoke-osreplay.sh         # OpenSearch replay → store → query
 
 ## Releases
 
-Releases are driven by conventional commits and `just-release`. On each push to
-`main`, `.github/workflows/release.yml` invokes just-release: ordinary commits
-create or update its release PR, while a merged `release: X.Y.Z` commit enters
-post-release mode. The latter builds and pushes the image and CLI archives first,
-then just-release creates the tag and GitHub Release automatically. Do not create
-or push release tags manually.
+Releases are driven by conventional commits and `just-release`, on Gothab
+Actions. On each push to `main`, `.gothab/workflows/release.yml` invokes
+just-release: ordinary commits create or update its release PR, while a merged
+`release: X.Y.Z` commit enters post-release mode. The latter builds and pushes
+the image and CLI archives first, then just-release creates the tag and Gothab
+release, and the workflow attaches the CLI archives to it. Do not create or push
+release tags manually. Dispatching the workflow by hand is a dry run that builds
+everything and publishes nothing (the command is in the workflow's header).
 
 Repository Actions settings must allow Actions to create pull requests. The
 release workflow intentionally has no `CARGO_REGISTRY_TOKEN`: Scry publishes

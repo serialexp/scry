@@ -1,8 +1,8 @@
 name: CI
 
 # Build + lint + test on every push to main and every PR. Release publication
-# is separately driven by a merged just-release PR.
-# Runs on Depot GitHub Actions runners, same as release.yml.
+# is separately driven by a merged just-release PR (release.yml).
+# Runs on Gothab's autoscaled runner pools.
 #
 # Scope: the core cargo workspace (the desktop crate is excluded from the
 # workspace and checked separately below). The ordinary Rust job is hermetic:
@@ -23,7 +23,8 @@ concurrency:
 jobs:
   # ── Rust workspace: build, clippy, test ────────────────────────────────
   rust:
-    runs-on: depot-ubuntu-22.04
+    # A cold workspace build + test needs the cores and the disk.
+    runs-on: 2xheavy
     steps:
       - uses: actions/checkout@v4
 
@@ -57,7 +58,7 @@ jobs:
 
   # ── S3 compatibility: real conditional create + ETag CAS ───────────────
   s3-compat:
-    runs-on: depot-ubuntu-22.04
+    runs-on: heavy
     steps:
       - uses: actions/checkout@v4
 
@@ -92,7 +93,7 @@ jobs:
 
   # ── Desktop app: TypeScript typecheck + frontend build ─────────────────
   desktop:
-    runs-on: depot-ubuntu-22.04
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: desktop

@@ -11,7 +11,7 @@
 # Point BINSCHEMA_DIR at:
 #   - a local checkout (dev machines: $HOME/Projects/binschema, the default), or
 #   - a `pnpm dlx binschema@<ver>`-materialized package in CI
-#     (see .github/workflows — note this needs a binschema npm build that
+#     (see .gothab/workflows — note this needs a binschema npm build that
 #      ships the TS runtime; see scripts/gen-proto-ts.sh header).
 #
 # Exit 0 = in sync. Exit non-zero = drift (and prints the diff).

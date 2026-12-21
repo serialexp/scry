@@ -1,0 +1,261 @@
+name: Release
+
+# just-release owns both phases. An ordinary commit to main creates or updates
+# its release PR; merging that PR lands a `release:` commit, which builds every
+# distributable first and only then lets just-release create the vX.Y.Z tag and
+# Gothab release, so nothing is published unless every artifact succeeded.
+#
+# just-release cannot fetch this run's artifacts through Gothab's API, so the
+# release job downloads the CLI tarballs itself and attaches them with
+# `gt release upload`.
+#
+# `workflow_dispatch` is a dry run: it builds the image (without pushing) and
+# every CLI tarball, and publishes nothing. Use it to check the pipeline:
+#
+#   gt api -X POST /repos/serialexp/scry/actions/dispatches \
+#     -b '{"workflow_path":".gothab/workflows/release.yml","ref":"main"}'
+#
+# Needs the DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+  artifacts: write
+
+# Two overlapping runs would race on the release branch and the image tags.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  IMAGE: docker.io/serialexp/scry
+  # True only for the merged release commit; dispatches build without
+  # publishing, ordinary commits only refresh the release PR.
+  PUBLISH: >-
+    ${{ github.event_name == 'push' && (
+      startsWith(github.event.head_commit.message, 'release:') ||
+      (startsWith(github.event.head_commit.message, 'Merge') && contains(github.event.head_commit.message, 'release/'))
+    ) }}
+
+jobs:
+  # One native build per architecture: compiling Rust under QEMU emulation
+  # would take hours. Each pushes an untagged image by digest; the manifest job
+  # below tags the multi-arch index only after both succeed.
+  image:
+    name: Image (${{ matrix.arch }})
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.head_commit.message, 'release:') ||
+      (startsWith(github.event.head_commit.message, 'Merge') && contains(github.event.head_commit.message, 'release/'))
+    runs-on: ${{ matrix.pool }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { arch: amd64, pool: 2xheavy }
+          - { arch: arm64, pool: 2xheavy-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build (and push by digest on a release)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          # Supply-chain attestations: full provenance plus an SBOM, attached
+          # to the pushed manifest (Docker Scout's attestation policy).
+          provenance: mode=max
+          sbom: true
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUBLISH }}
+      - name: Record the digest
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        if: env.PUBLISH == 'true'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests
+          if-no-files-found: error
+          retention-days: 1
+
+  # Tag the multi-arch index :vX.Y.Z and :latest from the per-arch digests.
+  manifest:
+    name: Image manifest
+    needs: image
+    if: >-
+      startsWith(github.event.head_commit.message, 'release:') ||
+      (startsWith(github.event.head_commit.message, 'Merge') && contains(github.event.head_commit.message, 'release/'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Create and push the tagged index
+        run: |
+          set -euo pipefail
+          version=$(awk '
+            /^\[workspace\.package\]$/ { in_section=1; next }
+            in_section && /^\[/ { exit }
+            in_section && /^version[[:space:]]*=/ {
+              sub(/^[^"]*"/, ""); sub(/".*/, ""); print; exit
+            }
+          ' Cargo.toml)
+          refs=()
+          for digest in digests/*; do
+            refs+=("${IMAGE}@sha256:$(basename "$digest")")
+          done
+          test "${#refs[@]}" -eq 2
+          docker buildx imagetools create -t "${IMAGE}:v${version}" -t "${IMAGE}:latest" "${refs[@]}"
+          docker buildx imagetools inspect "${IMAGE}:v${version}"
+
+  cli-linux:
+    name: CLI (${{ matrix.target }})
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.head_commit.message, 'release:') ||
+      (startsWith(github.event.head_commit.message, 'Merge') && contains(github.event.head_commit.message, 'release/'))
+    runs-on: 2xheavy
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, arch: x86_64 }
+          - { target: aarch64-unknown-linux-musl, arch: aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install bun
+        uses: oven-sh/setup-bun@v2
+      - name: Build web UI assets
+        working-directory: desktop
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      # cross builds the static musl binary inside its target container, which
+      # carries the C cross toolchain the zstd/aws-lc/jemalloc build scripts need.
+      - name: Install cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: Build static Linux binary
+        run: cross build --release -p scry --target ${{ matrix.target }}
+      - name: Package tarball and checksum
+        run: scripts/package-cli.sh ${{ matrix.target }} linux ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-linux-${{ matrix.arch }}
+          path: dist
+          if-no-files-found: error
+
+  cli-macos:
+    name: CLI (${{ matrix.target }})
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.head_commit.message, 'release:') ||
+      (startsWith(github.event.head_commit.message, 'Merge') && contains(github.event.head_commit.message, 'release/'))
+    # Persistent Apple Silicon runner: add targets, never change its default
+    # toolchain.
+    runs-on: [macos, arm64]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, arch: aarch64 }
+          - { target: x86_64-apple-darwin, arch: x86_64 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install bun
+        uses: oven-sh/setup-bun@v2
+      - name: Build web UI assets
+        working-directory: desktop
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Build native binary
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add ${{ matrix.target }}
+          cargo build --release -p scry --target ${{ matrix.target }}
+      - name: Package tarball and checksum
+        run: scripts/package-cli.sh ${{ matrix.target }} macos ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-macos-${{ matrix.arch }}
+          path: dist
+          if-no-files-found: error
+
+  release:
+    needs: [manifest, cli-linux, cli-macos]
+    # Runs on every push: ordinary commits refresh the release PR (the build
+    # jobs are skipped), a release commit publishes once every build passed.
+    if: >-
+      always() && !cancelled() && github.event_name == 'push' &&
+      (needs.manifest.result == 'success' || needs.manifest.result == 'skipped') &&
+      (needs.cli-linux.result == 'success' || needs.cli-linux.result == 'skipped') &&
+      (needs.cli-macos.result == 'success' || needs.cli-macos.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run just-release
+        run: npx --yes just-release@0.20.0
+        env:
+          CI: 1
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        if: env.PUBLISH == 'true'
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+      - name: Attach the CLI tarballs to the release
+        if: env.PUBLISH == 'true'
+        run: |
+          set -euo pipefail
+          version=$(awk '
+            /^\[workspace\.package\]$/ { in_section=1; next }
+            in_section && /^\[/ { exit }
+            in_section && /^version[[:space:]]*=/ {
+              sub(/^[^"]*"/, ""); sub(/".*/, ""); print; exit
+            }
+          ' Cargo.toml)
+          ls -l dist
+          gt release upload "v${version}" dist/* --clobber -R "$GITHUB_REPOSITORY"

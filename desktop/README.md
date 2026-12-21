@@ -102,8 +102,9 @@ instructions on Windows.
 
 ## Releases / CI
 
-Releases are automated by pinned `just-release@0.18.0` and conventional
-commits. An ordinary push to `main` runs `.github/workflows/release.yml`, where
+Releases are automated by pinned `just-release@0.20.0` and conventional
+commits on Gothab Actions. An ordinary push to `main` runs
+`.gothab/workflows/release.yml`, where
 just-release creates or updates a `release/YYYY-MM-DD` PR containing its
 calculated version bump and per-package changelogs. The workflow does not amend
 or force-push the generated commit after just-release creates it.
@@ -111,7 +112,8 @@ or force-push the generated commit after just-release creates it.
 Merge that PR to publish. The same workflow recognizes the merged
 `release: X.Y.Z` commit, builds and pushes `docker.io/serialexp/scry:vX.Y.Z`
 and `latest`, builds four CLI archives, and only then asks just-release to create
-the `vX.Y.Z` tag and GitHub Release with those assets. Desktop/Tauri bundles
+the `vX.Y.Z` tag and Gothab release, to which the workflow attaches those
+archives. Desktop/Tauri bundles
 remain disabled; the browser UI is embedded in the CLI/server binary.
 
 just-release recognizes both squash/rebase release commits and regular merges
@@ -120,10 +122,10 @@ release tags.
 
 **One-time prerequisites** (dashboard/secrets — not in code):
 
-1. Repository Settings → Actions → General must allow GitHub Actions to create
-   and approve pull requests.
-2. The `serialexp` org must have Depot runners enabled, and the Depot `scry`
-   project must trust this repository through GitHub OIDC.
+1. Repository Actions settings must allow Actions to create and approve pull
+   requests.
+2. The image and CLI jobs run on Gothab's `2xheavy`, `2xheavy-arm`,
+   `ubuntu-latest` and `[macos, arm64]` runner pools.
 3. Set `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` with write access to
    `docker.io/serialexp/scry`.
 

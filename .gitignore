@@ -12,3 +12,6 @@ perf.data.old
 # local, not tracked.
 /scry - Redesign (standalone).html
 /scry-source/
+
+# Release tarballs from scripts/package-cli.sh.
+/dist/
