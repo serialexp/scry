@@ -58,19 +58,18 @@ pub async fn proxy(
             "alert service is unavailable",
         );
     };
-    if path.is_empty() || path.split('/').any(|segment| segment == "..") {
+    if !is_safe_relative_alert_path(&path) {
         return text(StatusCode::BAD_REQUEST, "invalid alert path");
     }
+
+    let Some(url) = build_upstream_url(base, &path, original_uri.query()) else {
+        return text(StatusCode::BAD_REQUEST, "invalid alert path");
+    };
 
     let permit = match state.alertd_permits().clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => return text(StatusCode::SERVICE_UNAVAILABLE, "alert proxy is busy"),
     };
-    let mut url = format!("{base}/v1/{path}");
-    if let Some(query) = original_uri.query() {
-        url.push('?');
-        url.push_str(query);
-    }
     let mut request = state
         .alertd_client()
         .request(method, url)
@@ -139,6 +138,42 @@ pub async fn proxy(
                 .expect("upstream status and allowlisted headers are valid")
         }
     }
+}
+
+fn is_safe_relative_alert_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+        return false;
+    }
+    if path
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'?' | b'#' | b'@' | b'%'))
+    {
+        return false;
+    }
+    path.split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn build_upstream_url(base: &str, path: &str, query: Option<&str>) -> Option<reqwest::Url> {
+    let base_url = reqwest::Url::parse(base).ok()?;
+    let mut raw = format!("{base}/v1/{path}");
+    if let Some(query) = query {
+        raw.push('?');
+        raw.push_str(query);
+    }
+    let parsed = reqwest::Url::parse(&raw).ok()?;
+    if parsed.scheme() != base_url.scheme()
+        || parsed.host() != base_url.host()
+        || parsed.port_or_known_default() != base_url.port_or_known_default()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let expected_prefix = format!("{}/v1/", base_url.path().trim_end_matches('/'));
+    if !parsed.path().starts_with(&expected_prefix) {
+        return None;
+    }
+    Some(parsed)
 }
 
 enum ProxyError {

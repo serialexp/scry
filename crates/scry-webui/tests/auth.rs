@@ -195,3 +195,45 @@ async fn tampered_and_legacy_expiry_only_cookies_are_rejected() {
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 }
+
+#[tokio::test]
+async fn logout_requires_same_origin_and_clears_cookie() {
+    let app = state();
+    let cookie = login_cookie(app.clone()).await;
+
+    // Cross-site POST without same-origin headers is rejected and does not clear cookie.
+    let cross_site = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/logout")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "scry.example")
+                .header(header::ORIGIN, "https://evil.example")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+    assert!(cross_site.headers().get(header::SET_COOKIE).is_none());
+
+    // Same-origin POST (including default HTTPS port normalization) succeeds.
+    let ok = router(app)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/logout")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "SCRY.EXAMPLE:443")
+                .header(header::ORIGIN, "https://scry.example")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+    assert!(ok.headers().get(header::SET_COOKIE).is_some());
+}

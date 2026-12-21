@@ -214,3 +214,34 @@ async fn upstream_connection_errors_map_to_bad_gateway() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
 }
+
+#[tokio::test]
+async fn proxy_rejects_backslash_traversal_and_query_or_fragment_injection() {
+    let state = state(Some("http://127.0.0.1:1".into()), false);
+    let (cookie, _) = login(&state).await;
+    for uri in [
+        "/api/v1/alerts/..%5chealthz",
+        "/api/v1/alerts/monitors/..%5c..%5chealthz",
+        "/api/v1/alerts/monitors%3fextra=1",
+        "/api/v1/alerts/monitors%23frag",
+        "/api/v1/alerts/./monitors",
+        "/api/v1/alerts/monitors//sub",
+        "/api/v1/alerts/%2e%2e/healthz",
+    ] {
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {uri}"
+        );
+    }
+}

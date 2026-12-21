@@ -56,7 +56,9 @@ pub async fn login(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let expiry = chrono::Utc::now().timestamp() + state.session_ttl();
+    let expiry = chrono::Utc::now()
+        .timestamp()
+        .saturating_add(state.session_ttl());
     let mut nonce = [0u8; NONCE_BYTES];
     OsRng.fill_bytes(&mut nonce);
     let value = format!(
@@ -74,9 +76,18 @@ pub async fn login(
 }
 
 /// `POST /api/logout` — clear the session cookie.
-pub async fn logout(jar: SignedCookieJar) -> (SignedCookieJar, StatusCode) {
+///
+/// Requires browser same-origin metadata so a cross-site form POST cannot force
+/// a user out of their session.
+pub async fn logout(
+    headers: HeaderMap,
+    jar: SignedCookieJar,
+) -> Result<(SignedCookieJar, StatusCode), StatusCode> {
+    if !same_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let cleared = Cookie::build((COOKIE_NAME, "")).path("/").build();
-    (jar.remove(cleared), StatusCode::NO_CONTENT)
+    Ok((jar.remove(cleared), StatusCode::NO_CONTENT))
 }
 
 /// `GET /api/me` — 204 if the session is valid, else 401. The frontend uses
@@ -152,13 +163,28 @@ pub fn same_origin(headers: &HeaderMap) -> bool {
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<axum::http::Uri>().ok())
-        .and_then(|origin| {
-            origin
-                .authority()
-                .map(|authority| authority.as_str() == host)
-        })
-        .unwrap_or(false);
+        .is_some_and(|origin| origin_matches_host(&origin, host));
     fetch_site_matches && origin_matches
+}
+
+fn origin_matches_host(origin: &axum::http::Uri, host_header: &str) -> bool {
+    let Some(origin_auth) = origin.authority() else {
+        return false;
+    };
+    let Ok(host_auth) = host_header.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    if !origin_auth.host().eq_ignore_ascii_case(host_auth.host()) {
+        return false;
+    }
+    let default_port = match origin.scheme_str() {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        _ => None,
+    };
+    let origin_port = origin_auth.port_u16().or(default_port);
+    let host_port = host_auth.port_u16().or(default_port);
+    origin_port == host_port
 }
 
 /// Validate the double-submit CSRF header against the nonce held inside the
