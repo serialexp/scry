@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- drain ingest connections before flush, return ACK_THROTTLED on commit failure, preserve WAL batches, and box StructuredMetric tail payload
+- isolate per-attempt object-store registry, isolate query control-plane permits, guard trace label scans, and harden label warmer
+- fix worker replay window for fast-clock clients and avoid cloning replay map per handshake
+
+### Chores
+
+- satisfy Rust 1.99 clippy lints in server library and integration tests
+
 ## 0.24.1 (2026-09-26)
 
 ### Bug Fixes

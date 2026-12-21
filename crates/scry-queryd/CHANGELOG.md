@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- make tail relay reader cancel-safe, add timeouts, and cancel tasks on shutdown
+
 ## 0.24.1 (2026-09-26)
 
 ### Bug Fixes

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- add checked v1 batch wire-length validators and UTF-8 label truncation helpers
+
 ## 0.24.1 (2026-09-26)
 
 ### Chores

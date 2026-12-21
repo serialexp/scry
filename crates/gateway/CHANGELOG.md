@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- guard non-ASCII exemplar hex, charge work on failed OTLP log encodes, and satisfy clippy 1.99
+- preserve shared Scry TCP on client disconnect, map ACK_REJECTED to 400, and use checked batch encoders
+
 ## 0.24.2 (2026-12-03)
 
 ### Bug Fixes

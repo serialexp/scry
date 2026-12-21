@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- do not stamp random deployment manifest when expected_deployment_id is set
+- fence errors snapshot upload across multipart parts and commit
+
 ## 0.24.1 (2026-09-26)
 
 ### Bug Fixes

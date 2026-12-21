@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- backfill missing meta.json sizes during the full walk
+- shrink unfittable merges to the smallest inputs that fit and skip refused plans
+- refuse an unfittable merge whole instead of shrinking it
+
 ## 0.24.2 (2026-12-03)
 
 ### Bug Fixes

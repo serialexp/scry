@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- report zero-grace reaps and resource failures per pass
+- harden alertd proxy path checks and logout CSRF
+- enforce auth/admission middleware before JSON extraction, validate test_send intent first, and fix IPv6/multi-addr webhook pinning
+- honor configured compaction reap grace during catalog convergence
+- decouple --errors-db worker from --no-maintenance
+- make tail relay reader cancel-safe, add timeouts, and cancel tasks on shutdown
+- route tracing logs to stderr and allow scry list --no-reconcile without objstore env
+- close active tail streams on graceful shutdown and fix clippy 1.99 test lints
+- use capped exponential backoff when waiting on concurrent test_send results
+- honor --no-reconcile, avoid double cold-boot full_walk, and handle SIGTERM shutdown in leased mode
+
+### Chores
+
+- allow clippy double_must_use on async_trait traits
+
 ## 0.24.2 (2026-12-03)
 
 ### Bug Fixes

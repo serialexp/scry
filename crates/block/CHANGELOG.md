@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- backfill missing meta.json sizes during the full walk
+- estimate merge reader memory from pages, not whole row groups
+- reject invalid zero/oversized bloom headers and trailing bytes
+- eliminate O(S) stream scan, per-record v2 label/point allocs, v1 merge panic, and duplicate flush buffers
+
 ## 0.24.1 (2026-09-26)
 
 ### Bug Fixes

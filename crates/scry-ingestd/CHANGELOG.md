@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- decouple --errors-db worker from --no-maintenance
+
 ## 0.24.2 (2026-12-03)
 
 ### Bug Fixes

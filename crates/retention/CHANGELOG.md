@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- reconcile each watch iteration and survive transient pass errors
+
 ## 0.24.1 (2026-09-26)
 
 ### Bug Fixes

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- confirm batch acks, retry throttled batches, and bound status send
+- harden scrape annotations, UTF-8 escapes, queue backpressure, and status capacity
+- sanitize wire label lengths, detect CRI inode rotation/split UTF-8, and prune deleted pods on K8s watch relist
+
 ## 0.24.2 (2026-12-03)
 
 ### Bug Fixes

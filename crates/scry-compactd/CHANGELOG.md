@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- report zero-grace reaps and resource failures per pass
+- honor configured compaction reap grace during catalog convergence
+- honor --no-reconcile, avoid double cold-boot full_walk, and handle SIGTERM shutdown in leased mode
+
 ## 0.24.2 (2026-12-03)
 
 ### Bug Fixes

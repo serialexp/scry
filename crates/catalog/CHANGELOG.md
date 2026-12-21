@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.24.3 (2026-12-21)
+
+### Bug Fixes
+
+- backfill missing meta.json sizes during the full walk
+- add busy_timeout, chunk label IN queries, and populate out-of-order superseded_by
+- populate compacted_from from block_lineage in compaction_inputs
+
 ## 0.24.2 (2026-12-03)
 
 ### Bug Fixes
