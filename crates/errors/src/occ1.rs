@@ -7,6 +7,8 @@
 use std::str;
 
 const OCC_MAGIC: &[u8; 4] = b"OCC1";
+/// Maximum nesting depth for OCC1 values (arrays / maps).
+const MAX_VALUE_DEPTH: usize = 32;
 
 /// Error decoding OCC1 canonical bytes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -21,6 +23,8 @@ pub enum DecodeError {
     InvalidUtf8,
     #[error("unknown value type tag {0}")]
     UnknownValueType(u8),
+    #[error("OCC1 value nesting depth exceeded")]
+    DepthLimitExceeded,
 }
 
 /// Decoded OCC1 canonical record. Borrows from the input bytes.
@@ -239,21 +243,22 @@ impl<'a> Cursor<'a> {
     }
 
     fn value(&mut self) -> Result<DecodedValue<'a>, DecodeError> {
-        let payload_len = self.u32_val()? as usize;
-        let end = self.pos + payload_len;
-        if end > self.data.len() {
-            return Err(DecodeError::TooShort);
-        }
-        let result = self.decode_value_body()?;
-        // Ensure we consumed exactly the declared payload
-        if self.pos != end {
-            // Silently advance to the declared end for forward compatibility
-            self.pos = end;
-        }
-        Ok(result)
+        self.value_with_depth(0)
     }
 
-    fn decode_value_body(&mut self) -> Result<DecodedValue<'a>, DecodeError> {
+    fn value_with_depth(&mut self, depth: usize) -> Result<DecodedValue<'a>, DecodeError> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(DecodeError::DepthLimitExceeded);
+        }
+        let payload_len = self.u32_val()? as usize;
+        // Slice the declared payload into a bounded child cursor so inner reads
+        // can never overrun the declared length or rewind the outer cursor.
+        let payload = self.take(payload_len)?;
+        let mut child = Cursor::new(payload);
+        child.decode_value_body(depth)
+    }
+
+    fn decode_value_body(&mut self, depth: usize) -> Result<DecodedValue<'a>, DecodeError> {
         let type_tag = self.take(1)?[0];
         match type_tag {
             0 => Ok(DecodedValue::Null),
@@ -281,18 +286,28 @@ impl<'a> Cursor<'a> {
             }
             6 => {
                 let count = self.u32_val()? as usize;
+                // Each array element requires at least 4-byte length + 1-byte tag.
+                if count > self.remaining() / 5 {
+                    return Err(DecodeError::TooShort);
+                }
+                let next_depth = depth + 1;
                 let mut items = Vec::with_capacity(count.min(1024));
                 for _ in 0..count {
-                    items.push(self.value()?);
+                    items.push(self.value_with_depth(next_depth)?);
                 }
                 Ok(DecodedValue::Array(items))
             }
             7 => {
                 let count = self.u32_val()? as usize;
+                // Each map entry requires at least 4-byte key len + 5-byte value.
+                if count > self.remaining() / 9 {
+                    return Err(DecodeError::TooShort);
+                }
+                let next_depth = depth + 1;
                 let mut pairs = Vec::with_capacity(count.min(1024));
                 for _ in 0..count {
                     let key = self.str()?;
-                    let val = self.value()?;
+                    let val = self.value_with_depth(next_depth)?;
                     pairs.push((key, val));
                 }
                 Ok(DecodedValue::Map(pairs))
@@ -431,5 +446,54 @@ pub(crate) mod tests {
         assert_eq!(decoded.deployment_id, occ.deployment_id.as_bytes());
         assert_eq!(decoded.app_identity_digest, &occ.app.digest);
         assert_eq!(decoded.event_id, occ.event_id.as_bytes());
+    }
+
+    #[test]
+    fn zero_length_value_payload_cannot_rewind_cursor_or_amplify_memory() {
+        // An array claiming 1_000_000 elements whose element payload_len is 0
+        // followed by a Null tag used to decode the Null past end and then
+        // rewind `pos = end`, repeating 1_000_000 times on ~16 bytes of input.
+        let mut inner = Vec::new();
+        inner.push(6u8); // Array tag
+        inner.extend_from_slice(&1_000_000u32.to_be_bytes());
+        inner.extend_from_slice(&0u32.to_be_bytes()); // payload_len = 0
+        inner.push(0u8); // Null tag sitting outside declared 0-byte payload
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&inner);
+        let mut cursor = Cursor::new(&buf);
+        assert_eq!(cursor.value().unwrap_err(), DecodeError::TooShort);
+
+        // Even with count = 1, a 0-byte payload must fail inside the child
+        // cursor instead of borrowing the next byte from the parent buffer.
+        let mut inner_one = Vec::new();
+        inner_one.push(6u8);
+        inner_one.extend_from_slice(&1u32.to_be_bytes());
+        inner_one.extend_from_slice(&0u32.to_be_bytes());
+        inner_one.push(0u8);
+        let mut buf_one = Vec::new();
+        buf_one.extend_from_slice(&(inner_one.len() as u32).to_be_bytes());
+        buf_one.extend_from_slice(&inner_one);
+        let mut cursor_one = Cursor::new(&buf_one);
+        assert_eq!(cursor_one.value().unwrap_err(), DecodeError::TooShort);
+    }
+
+    #[test]
+    fn deeply_nested_values_hit_depth_limit() {
+        // Build nested single-element arrays deeper than MAX_VALUE_DEPTH.
+        let mut payload = vec![0u8]; // Null
+        for _ in 0..=(MAX_VALUE_DEPTH + 2) {
+            let mut next = Vec::with_capacity(1 + 4 + 4 + payload.len());
+            next.push(6u8); // Array
+            next.extend_from_slice(&1u32.to_be_bytes());
+            next.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            next.extend_from_slice(&payload);
+            payload = next;
+        }
+        let mut wrapped = Vec::with_capacity(4 + payload.len());
+        wrapped.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        wrapped.extend_from_slice(&payload);
+        let mut cursor = Cursor::new(&wrapped);
+        assert_eq!(cursor.value().unwrap_err(), DecodeError::DepthLimitExceeded);
     }
 }

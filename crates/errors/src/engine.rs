@@ -81,6 +81,7 @@ pub enum CatalogMode<'a> {
 const OCCURRENCE_CURSOR_PARTITION: &str = "occurrence-commits-v1";
 const RAW_META_CURSOR_PARTITION: &str = "raw-logs-meta-v1";
 const RAW_LOGS_CURSOR_PARTITION: &str = "raw-logs";
+const RAW_LOGS_SWEEP_CURSOR_PARTITION: &str = "raw-logs-sweep-v1";
 const MAX_COMMIT_BYTES: usize = 16 * 1024;
 const MAX_RAW_META_BYTES: usize = 1024 * 1024;
 const RAW_OBJECTS_PER_BLOCK: usize = 4;
@@ -299,15 +300,24 @@ pub async fn reconcile_once(
     // immutable object that cannot be processed is quarantined for this cycle; moving
     // the cursor prevents it from wedging later keys, while cyclic wrap makes it
     // retryable.
-    let cursor = db.cursor(RAW_LOGS_CURSOR_PARTITION).await?;
-    let (candidates, terminal_consistent) = select_source_page(
+    let tip_cursor = db.cursor(RAW_LOGS_CURSOR_PARTITION).await?;
+    let sweep_cursor = db.cursor(RAW_LOGS_SWEEP_CURSOR_PARTITION).await?;
+    let (candidates, terminal_consistent, sweeping) = select_source_page(
         catalog_path.to_path_buf(),
         bucket.to_owned(),
         owned,
-        cursor.map(|c| c.highest_key),
+        tip_cursor.map(|c| c.highest_key),
+        sweep_cursor
+            .map(|c| c.highest_key)
+            .filter(|k| !k.is_empty()),
         config.max_blocks,
     )
     .await?;
+    let cursor_partition = if sweeping {
+        RAW_LOGS_SWEEP_CURSOR_PARTITION
+    } else {
+        RAW_LOGS_CURSOR_PARTITION
+    };
     ensure!(
         candidates.iter().all(|entry| entry.bucket == bucket),
         "source catalog contains a live logs block for a different bucket"
@@ -362,7 +372,7 @@ pub async fn reconcile_once(
             }
         }
         db.set_cursor(ReconcileCursor {
-            partition: RAW_LOGS_CURSOR_PARTITION.to_owned(),
+            partition: cursor_partition.to_owned(),
             highest_key: source_entry_key(entry),
             updated_at_unix_nano: entry.meta.ts_max_unix_nano,
         })
@@ -383,10 +393,11 @@ async fn select_source_page(
     catalog_path: PathBuf,
     bucket: String,
     owned: bool,
-    after: Option<String>,
+    tip_after: Option<String>,
+    sweep_after: Option<String>,
     max_blocks: usize,
-) -> Result<(Vec<CatalogEntry>, Vec<bool>)> {
-    tokio::task::spawn_blocking(move || -> Result<(Vec<CatalogEntry>, Vec<bool>)> {
+) -> Result<(Vec<CatalogEntry>, Vec<bool>, bool)> {
+    tokio::task::spawn_blocking(move || -> Result<(Vec<CatalogEntry>, Vec<bool>, bool)> {
         let catalog = if owned {
             Catalog::open(&catalog_path, &bucket).with_context(|| {
                 format!("opening owned source catalog {}", catalog_path.display())
@@ -400,12 +411,19 @@ async fn select_source_page(
             })?
         };
         let mut candidates = catalog
-            .list_source_blocks("logs", 3, after.as_deref(), max_blocks)
+            .list_source_blocks("logs", 3, tip_after.as_deref(), max_blocks)
             .context("listing live logs-v3 source blocks")?;
-        if candidates.is_empty() && after.is_some() {
+        let mut sweeping = false;
+        if candidates.is_empty() && tip_after.is_some() {
+            sweeping = true;
             candidates = catalog
-                .list_source_blocks("logs", 3, None, max_blocks)
-                .context("listing live logs-v3 source blocks (wrap)")?;
+                .list_source_blocks("logs", 3, sweep_after.as_deref(), max_blocks)
+                .context("listing live logs-v3 source blocks (sweep)")?;
+            if candidates.is_empty() && sweep_after.is_some() {
+                candidates = catalog
+                    .list_source_blocks("logs", 3, None, max_blocks)
+                    .context("listing live logs-v3 source blocks (sweep wrap)")?;
+            }
         }
         let consistent = candidates
             .iter()
@@ -416,7 +434,7 @@ async fn select_source_page(
                     .unwrap_or(false)
             })
             .collect();
-        Ok((candidates, consistent))
+        Ok((candidates, consistent, sweeping))
     })
     .await
     .context("source catalog task panicked")?
@@ -2187,5 +2205,53 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("extractor generation"));
+    }
+
+    #[tokio::test]
+    async fn idle_pass_preserves_tip_cursor_and_picks_up_new_block_immediately() {
+        let fixture = fixture();
+        let catalog_path = fixture.directory.path().join("catalog.sqlite");
+        let errors_path = fixture.directory.path().join("errors.sqlite");
+        let catalog = Catalog::open(&catalog_path, "test-bucket").unwrap();
+        // Seed 3 blocks with ascending UUIDs (same date) and max_blocks = 1.
+        for id in [0x10u128, 0x20, 0x30] {
+            let meta = upload_block(&fixture, Uuid::from_u128(id)).await;
+            catalog.insert_block(&meta).unwrap();
+        }
+        drop(catalog);
+
+        let config = ReconcileConfig {
+            max_blocks: 1,
+            ..Default::default()
+        };
+        // Process all 3 blocks (3 passes).
+        for _ in 0..3 {
+            let report = reconcile(&fixture, &catalog_path, &errors_path, &config)
+                .await
+                .unwrap();
+            assert_eq!(report.processed_blocks, 1);
+        }
+
+        // Run an idle pass at the tip: it sweeps historical block 0x10 (already
+        // covered) without rewinding the tip cursor.
+        let idle = reconcile(&fixture, &catalog_path, &errors_path, &config)
+            .await
+            .unwrap();
+        assert_eq!(idle.processed_blocks, 0);
+        assert_eq!(idle.sources_already_covered, 1);
+
+        // Now add a new block 0x40 at the tip. Because the tip cursor was not
+        // rewound by the idle pass, the very next pass must process 0x40
+        // immediately rather than crawling 0x20 and 0x30 first.
+        let catalog = Catalog::open(&catalog_path, "test-bucket").unwrap();
+        let newest = upload_block(&fixture, Uuid::from_u128(0x40)).await;
+        catalog.insert_block(&newest).unwrap();
+        drop(catalog);
+
+        let next = reconcile(&fixture, &catalog_path, &errors_path, &config)
+            .await
+            .unwrap();
+        assert_eq!(next.processed_blocks, 1);
+        assert_eq!(next.occurrence_rows, 1);
     }
 }
