@@ -43,21 +43,22 @@ pub async fn ensure_deployment_manifest(
     let expected = expected_deployment_id
         .map(validate_deployment_id)
         .transpose()?;
+    // When the caller expects a specific deployment ID, verify an existing
+    // manifest without writing a random UUID into an empty bucket.
+    if let Some(expected) = expected {
+        let actual = read_deployment_manifest(store).await?;
+        verify_manifest(&actual, expected)?;
+        return Ok(actual);
+    }
     let proposed = DeploymentManifest::new(Uuid::new_v4());
     let bytes = serde_json::to_vec(&proposed).context("serializing deployment manifest")?;
     let path = Path::from(DEPLOYMENT_MANIFEST_PATH);
 
-    let actual = match crate::put_create(store, &path, PutPayload::from(bytes)).await {
-        Ok(_) => proposed,
-        Err(Error::AlreadyExists { .. }) => read_deployment_manifest(store).await?,
-        Err(error) => {
-            return Err(error).context("conditional create of deployment manifest failed")
-        }
-    };
-    if let Some(expected) = expected {
-        verify_manifest(&actual, expected)?;
+    match crate::put_create(store, &path, PutPayload::from(bytes)).await {
+        Ok(_) => Ok(proposed),
+        Err(Error::AlreadyExists { .. }) => read_deployment_manifest(store).await,
+        Err(error) => Err(error).context("conditional create of deployment manifest failed"),
     }
-    Ok(actual)
 }
 
 /// Require and verify an existing manifest without creating deployment identity.
@@ -172,6 +173,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("bucket deployment mismatch"));
+    }
+
+    #[tokio::test]
+    async fn expected_id_against_empty_bucket_does_not_stamp_random_manifest() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let err = ensure_deployment_manifest(store.as_ref(), Some(DEPLOYMENT_A))
+            .await
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains("bucket deployment mismatch"),
+            "unexpected mismatch error: {err}"
+        );
+        // Bucket must remain empty (no stray random manifest written).
+        assert!(store
+            .head(&Path::from(DEPLOYMENT_MANIFEST_PATH))
+            .await
+            .is_err());
     }
 
     #[test]
