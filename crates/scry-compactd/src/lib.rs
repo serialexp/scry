@@ -369,7 +369,8 @@ async fn run_leased(
     block_cfg: BlockBuilderConfig,
     resources: Arc<CompactResources>,
 ) -> Result<()> {
-    use scry_cluster::{apply_event, full_walk, poll_once, run_compaction_pass};
+    use scry_cluster::poll::full_walk_with_grace;
+    use scry_cluster::{apply_event_with_grace, poll_once, run_compaction_pass};
     use scry_server::{
         serve_status, CatalogGauge, CompactionResourceStats, FleetSource, LocalStatus,
         ServerMetrics, CATALOG_GAUGE_INTERVAL,
@@ -437,6 +438,7 @@ async fn run_leased(
         let cat = conv_catalog.clone();
         let url = valkey_url.to_string();
         let keys = valkey_keys.clone();
+        let grace = compact_cfg.grace;
         bg_tasks.push(tokio::spawn(async move {
             let mut subscribed = Some(tx);
             loop {
@@ -450,7 +452,9 @@ async fn run_leased(
                             match rx_chan.recv().await {
                                 Ok(msg) => {
                                     if let Some(env) = parse_envelope(&msg) {
-                                        if let Err(e) = apply_event(cat.as_ref(), &env.event) {
+                                        if let Err(e) =
+                                            apply_event_with_grace(cat.as_ref(), &env.event, grace)
+                                        {
                                             warn!(error = %e, "applying block event failed");
                                         }
                                     }
@@ -486,9 +490,10 @@ async fn run_leased(
     if needs_cold_seed {
         info!("catalog seed starting from bucket");
         let started = std::time::Instant::now();
-        let report = full_walk(store.as_ref(), catalog.as_ref(), &bucket)
-            .await
-            .context("seeding catalog from bucket")?;
+        let report =
+            full_walk_with_grace(store.as_ref(), catalog.as_ref(), &bucket, compact_cfg.grace)
+                .await
+                .context("seeding catalog from bucket")?;
         info!(
             seen = report.seen,
             inserted = report.inserted,
@@ -608,10 +613,11 @@ async fn run_leased(
         let store = store.clone();
         let bucket = bucket.clone();
         let cat = conv_catalog.clone();
+        let grace = compact_cfg.grace;
         let interval = Duration::from_secs(args.full_walk_interval.max(1));
         bg_tasks.push(tokio::spawn(async move {
             loop {
-                match full_walk(store.as_ref(), cat.as_ref(), &bucket).await {
+                match full_walk_with_grace(store.as_ref(), cat.as_ref(), &bucket, grace).await {
                     Ok(r) if r.inserted > 0 => info!(
                         inserted = r.inserted,
                         seen = r.seen,
