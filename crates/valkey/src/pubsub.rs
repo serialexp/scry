@@ -46,7 +46,8 @@ pub async fn subscribe_blocks(
     keys: &Keyspace,
     signals: &[&str],
 ) -> Result<(SubscriberClient, tokio::sync::broadcast::Receiver<Message>)> {
-    let config = Config::from_url(url).with_context(|| format!("parsing Valkey url {url}"))?;
+    let redacted = crate::client::redact_valkey_url(url);
+    let config = Config::from_url(url).with_context(|| format!("parsing Valkey url {redacted}"))?;
     let sub = Builder::from_config(config)
         .build_subscriber_client()
         .context("building Valkey subscriber")?;

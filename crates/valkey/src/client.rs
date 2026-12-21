@@ -9,12 +9,35 @@
 //! single-instance path (no pub/sub, no lease ⇒ maintenance pauses) rather
 //! than refusing to start.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use fred::prelude::*;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::keyspace::Keyspace;
+
+/// Default upper bound on any single Valkey command so non-lease commands
+/// (e.g. staged reap / status updates) fail promptly during a Valkey outage
+/// instead of stalling background convergence loops indefinitely.
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Redact credentials (`user:pass@` or `:pass@`) from a Valkey URL before
+/// logging or formatting into error messages.
+pub(crate) fn redact_valkey_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return "<redacted-valkey-url>".to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let host_and_tail = &rest[at_pos + 1..];
+    format!("{}://***@{host_and_tail}", &url[..scheme_end])
+}
 
 /// Environment variable naming the Valkey endpoint (e.g.
 /// `redis://127.0.0.1:6379`). Unset ⇒ Valkey-less degraded operation.
@@ -42,8 +65,13 @@ impl ValkeyClient {
     /// instance's stable id (reused across reconnects); `keys` is the
     /// deployment namespace every key is built under.
     pub async fn connect(url: &str, holder: Uuid, keys: Keyspace) -> Result<Self> {
-        let config = Config::from_url(url).with_context(|| format!("parsing Valkey url {url}"))?;
+        let redacted = redact_valkey_url(url);
+        let config =
+            Config::from_url(url).with_context(|| format!("parsing Valkey url {redacted}"))?;
         let client = Builder::from_config(config)
+            .with_performance_config(|perf| {
+                perf.default_command_timeout = DEFAULT_COMMAND_TIMEOUT;
+            })
             .build()
             .context("building Valkey client")?;
         client.init().await.context("connecting to Valkey")?;
@@ -51,7 +79,7 @@ impl ValkeyClient {
         let (tx, rx) = watch::channel(client.is_connected());
         spawn_health_watcher(&client, tx);
 
-        tracing::info!(%url, %holder, namespace = keys.namespace(), "connected to Valkey");
+        tracing::info!(url = %redacted, %holder, namespace = keys.namespace(), "connected to Valkey");
         Ok(Self {
             client,
             holder,
@@ -131,4 +159,29 @@ fn spawn_health_watcher(client: &Client, tx: watch::Sender<bool>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_valkey_url;
+
+    #[test]
+    fn redacts_password_and_user_from_valkey_urls() {
+        assert_eq!(
+            redact_valkey_url("redis://default:s3cr3t@valkey.internal:6379/0"),
+            "redis://***@valkey.internal:6379/0"
+        );
+        assert_eq!(
+            redact_valkey_url("rediss://:p@ss:word@10.0.0.5:6380?foo=bar"),
+            "rediss://***@10.0.0.5:6380?foo=bar"
+        );
+        assert_eq!(
+            redact_valkey_url("redis://127.0.0.1:6379/0"),
+            "redis://127.0.0.1:6379/0"
+        );
+        assert_eq!(
+            redact_valkey_url("not-a-url-secret"),
+            "<redacted-valkey-url>"
+        );
+    }
 }
