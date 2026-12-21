@@ -144,6 +144,23 @@ pub struct QueryResponse {
     pub stats: Option<QueryStatsOutput>,
 }
 
+/// Event delivered to [`QueryWireClient::query_streaming`] callers.
+#[derive(Debug)]
+pub enum QueryStreamEvent {
+    Batch(RecordBatch),
+    /// The server issued `ResponseSuperseded` and restarted the attempt; any
+    /// buffered prior batches should be discarded.
+    Reset,
+}
+
+/// Summary returned by [`QueryWireClient::query_streaming`] after all batches
+/// have been handed to the caller's callback.
+#[derive(Debug)]
+pub struct QueryStreamSummary {
+    pub total_rows: u64,
+    pub stats: Option<QueryStatsOutput>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum QueryScalar {
     Number(f64),
@@ -185,8 +202,40 @@ impl QueryWireClient {
     }
 
     pub async fn query(&self, request: QueryRequest) -> Result<QueryResponse, QueryClientError> {
+        let mut batches = Vec::new();
+        let summary = self
+            .query_streaming(request, |event| {
+                match event {
+                    QueryStreamEvent::Batch(batch) => batches.push(batch),
+                    QueryStreamEvent::Reset => batches.clear(),
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(QueryResponse {
+            batches,
+            total_rows: summary.total_rows,
+            stats: summary.stats,
+        })
+    }
+
+    /// Execute a query and deliver each decoded `RecordBatch` (or attempt reset)
+    /// to `on_event` as it arrives without retaining prior batches in memory.
+    pub async fn query_streaming<F>(
+        &self,
+        request: QueryRequest,
+        on_event: F,
+    ) -> Result<QueryStreamSummary, QueryClientError>
+    where
+        F: FnMut(QueryStreamEvent) -> Result<(), QueryClientError>,
+    {
         let deadline = Instant::now() + self.deadlines.total;
-        match timeout(self.deadlines.total, self.query_inner(request, deadline)).await {
+        match timeout(
+            self.deadlines.total,
+            self.query_inner(request, deadline, on_event),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(QueryClientError::Timeout {
                 phase: TimeoutPhase::Total,
@@ -199,11 +248,15 @@ impl QueryWireClient {
         scalar_from_batches(&response.batches)
     }
 
-    async fn query_inner(
+    async fn query_inner<F>(
         &self,
         request: QueryRequest,
         deadline: Instant,
-    ) -> Result<QueryResponse, QueryClientError> {
+        mut on_event: F,
+    ) -> Result<QueryStreamSummary, QueryClientError>
+    where
+        F: FnMut(QueryStreamEvent) -> Result<(), QueryClientError>,
+    {
         let socket = timeout(self.deadlines.connect, TcpStream::connect(&self.address))
             .await
             .map_err(|_| QueryClientError::Timeout {
@@ -227,7 +280,6 @@ impl QueryWireClient {
         .map_err(QueryClientError::transport)?;
 
         let mut decoder = StreamDecoder::new();
-        let mut batches = Vec::new();
         let mut final_rows = 0usize;
         let mut cumulative_rows = 0usize;
         let mut frames = 0usize;
@@ -259,7 +311,7 @@ impl QueryWireClient {
                     decode_ipc(
                         &mut decoder,
                         schema.ipc_bytes,
-                        &mut batches,
+                        &mut on_event,
                         &mut final_rows,
                         &mut cumulative_rows,
                         self.limits.max_rows,
@@ -273,7 +325,7 @@ impl QueryWireClient {
                     decode_ipc(
                         &mut decoder,
                         batch.ipc_bytes,
-                        &mut batches,
+                        &mut on_event,
                         &mut final_rows,
                         &mut cumulative_rows,
                         self.limits.max_rows,
@@ -290,7 +342,7 @@ impl QueryWireClient {
                     }
                     active_attempt = reset.next_attempt;
                     decoder = StreamDecoder::new();
-                    batches.clear();
+                    on_event(QueryStreamEvent::Reset)?;
                     final_rows = 0;
                     stats = None;
                     awaiting_schema = true;
@@ -308,8 +360,7 @@ impl QueryWireClient {
                             end.total_rows
                         )));
                     }
-                    return Ok(QueryResponse {
-                        batches,
+                    return Ok(QueryStreamSummary {
                         total_rows: end.total_rows,
                         stats,
                     });
@@ -386,14 +437,17 @@ where
         .map_err(QueryClientError::transport)
 }
 
-fn decode_ipc(
+fn decode_ipc<F>(
     decoder: &mut StreamDecoder,
     bytes: Vec<u8>,
-    batches: &mut Vec<RecordBatch>,
+    on_event: &mut F,
     final_rows: &mut usize,
     cumulative_rows: &mut usize,
     max_rows: usize,
-) -> Result<(), QueryClientError> {
+) -> Result<(), QueryClientError>
+where
+    F: FnMut(QueryStreamEvent) -> Result<(), QueryClientError>,
+{
     let mut buffer = Buffer::from(bytes);
     while !buffer.is_empty() {
         let before = buffer.len();
@@ -416,7 +470,7 @@ fn decode_ipc(
             }
             *cumulative_rows = observed;
             *final_rows = final_rows.saturating_add(batch.num_rows());
-            batches.push(batch);
+            on_event(QueryStreamEvent::Batch(batch))?;
         }
     }
     Ok(())

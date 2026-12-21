@@ -328,6 +328,34 @@ pub async fn run(args: Args) -> Result<()> {
         with_labels: args.with_labels,
     };
 
+    // ── Remote mode short-circuit ──────────────────────────────────
+    //
+    // Leave default unbounded queries open (`ts_min = None, ts_max = None`)
+    // when `--default-window-secs` is at its default so `queryd` applies its
+    // own 30s-bucketed default window and hits the result cache. If the user
+    // explicitly passed `--default-window-secs 0`, pass `ts_min = Some(0)` so
+    // `queryd` scans everything; for custom non-default windows, bucket to 30s.
+    if let Some(addr) = args.remote.as_deref() {
+        if q.ts_min.is_none() && q.ts_max.is_none() {
+            if args.default_window_secs == 0 {
+                q.ts_min = Some(0);
+            } else if args.default_window_secs != crate::DEFAULT_QUERY_WINDOW_SECS {
+                const CACHE_BUCKET_NANOS: u64 = 30 * 1_000_000_000;
+                let now_unix_nano = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                let bucketed = (now_unix_nano / CACHE_BUCKET_NANOS) * CACHE_BUCKET_NANOS;
+                crate::apply_default_window(
+                    &mut q,
+                    bucketed,
+                    args.default_window_secs.saturating_mul(1_000_000_000),
+                );
+            }
+        }
+        return run_remote(addr, signal, q, args.sql.clone(), args.limit, args.show).await;
+    }
+
     // Guard-rail (shared with the query daemon): a query with neither time
     // bound would scan every block in the bucket. Clamp the look-back to the
     // last `--default-window-secs` unless the caller was explicit. See D-059.
@@ -340,26 +368,12 @@ pub async fn run(args: Args) -> Result<()> {
         now_unix_nano,
         args.default_window_secs.saturating_mul(1_000_000_000),
     ) {
-        // Diagnostic to **stderr** — the shared `scry` tracing subscriber routes
-        // to stdout, which is `scry get`'s data channel (rows / label lists), so
-        // an `info!` here would corrupt the output the caller parses. Same
-        // rationale as `scry tail`'s deliberate `eprintln!`.
         eprintln!(
             "scry: no --from/--until; defaulting look-back to last {}s (ts_min={}). \
              Pass --from/--until or --default-window-secs 0 to scan everything.",
             args.default_window_secs,
             q.ts_min.unwrap_or(0),
         );
-    }
-
-    // ── Remote mode short-circuit ──────────────────────────────────
-    //
-    // The daemon owns everything (catalog, store, pool). We just
-    // serialize the request, drain the result stream, and print a
-    // degenerate trailer. Per-block scan stats live in the daemon's
-    // `scan_complete` log event.
-    if let Some(addr) = args.remote.as_deref() {
-        return run_remote(addr, signal, q, args.sql.clone(), args.limit, args.show).await;
     }
 
     let cfg = ObjStoreConfig::from_env()
@@ -642,19 +656,44 @@ async fn run_remote(
         // history+live view (D-054) is driven via the probe / a live client.
         live: false,
     };
-    let response = QueryWireClient::new(host_port)
-        .query(req)
+    // Stream batches directly instead of buffering the entire result in memory
+    // under the alert-evaluator's 64 MiB / 30s defaults.
+    let client = QueryWireClient::new(host_port)
+        .with_deadlines(crate::client::QueryDeadlines {
+            total: std::time::Duration::from_secs(300),
+            ..crate::client::QueryDeadlines::default()
+        })
+        .with_limits(crate::client::QueryLimits {
+            max_frames: usize::MAX,
+            max_bytes: usize::MAX,
+            max_rows: usize::MAX,
+        });
+    let summary = client
+        .query_streaming(req, |event| {
+            match event {
+                crate::client::QueryStreamEvent::Batch(batch) => {
+                    if show {
+                        print_batches(&[batch]).map_err(|e| {
+                            crate::client::QueryClientError::Protocol(format!("print batch: {e}"))
+                        })?;
+                    }
+                }
+                crate::client::QueryStreamEvent::Reset => {
+                    if show {
+                        eprintln!("# notice: query attempt superseded by compaction; re-streaming");
+                    }
+                }
+            }
+            Ok(())
+        })
         .await
         .context("remote query")?;
-    let server_total_rows = response.total_rows;
-    if show {
-        print_batches(&response.batches)?;
-    }
+    let server_total_rows = summary.total_rows;
 
     let signal_name = signal.name();
     eprintln!();
     eprintln!("# scan: {server_total_rows} {signal_name} rows total (via remote {host_port})");
-    if let Some(stats) = response.stats {
+    if let Some(stats) = summary.stats {
         print_remote_timing(&stats, wall_start.elapsed());
     }
     Ok(())
