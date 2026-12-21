@@ -290,13 +290,29 @@ fn parse_label_block(line: &str, start: usize) -> Option<(Vec<LabelPair>, usize)
                         return None;
                     }
                     match bytes[i] {
-                        b'\\' => value.push('\\'),
-                        b'"' => value.push('"'),
-                        b'n' => value.push('\n'),
-                        // Unknown escape: keep the escaped byte verbatim.
-                        other => value.push(other as char),
+                        b'\\' => {
+                            value.push('\\');
+                            i += 1;
+                        }
+                        b'"' => {
+                            value.push('"');
+                            i += 1;
+                        }
+                        b'n' => {
+                            value.push('\n');
+                            i += 1;
+                        }
+                        // Unknown escape: keep one complete UTF-8 char verbatim so
+                        // `i` stays on a char boundary for subsequent slices.
+                        _ => {
+                            let ch_start = i;
+                            i += 1;
+                            while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                                i += 1;
+                            }
+                            value.push_str(&line[ch_start..i]);
+                        }
                     }
-                    i += 1;
                 }
                 _ => {
                     // Copy one UTF-8 char (label values may be non-ASCII).
@@ -532,5 +548,14 @@ foo 42
         assert_eq!(m.name, "metric_name");
         assert_eq!(m.labels, lbl(&[("a", "1"), ("b", "2")]));
         assert_eq!(m.value, 3.0);
+    }
+
+    #[test]
+    fn unknown_escape_of_multibyte_utf8_does_not_panic() {
+        let body = "foo{a=\"\\é\",b=\"\\🚀x\"} 1\n";
+        let s = parse(body);
+        assert_eq!(s.skipped, 0);
+        assert_eq!(s.metrics.len(), 1);
+        assert_eq!(s.metrics[0].labels, lbl(&[("a", "é"), ("b", "🚀x")]));
     }
 }

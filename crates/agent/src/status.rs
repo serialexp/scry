@@ -2,8 +2,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
-const LOG_QUEUE_CAPACITY: usize = 8192;
-
 #[derive(Debug)]
 pub struct AgentRuntimeStats {
     started: Instant,
@@ -92,7 +90,7 @@ impl AgentRuntimeStats {
     }
 
     pub fn snapshot(&self, inputs: SnapshotInputs<'_>) -> serde_json::Value {
-        let log_depth = LOG_QUEUE_CAPACITY.saturating_sub(inputs.log_queue_remaining);
+        let log_depth = super::LOG_QUEUE_CAPACITY.saturating_sub(inputs.log_queue_remaining);
         let metrics_depth =
             super::METRICS_QUEUE_CAPACITY.saturating_sub(inputs.metric_queue_remaining);
         let profile_depth =
@@ -129,7 +127,7 @@ impl AgentRuntimeStats {
                 "metric_pending_samples": inputs.metric_pending_samples,
                 "metric_pending_bytes": inputs.metric_pending_bytes,
                 "log_queue_depth": log_depth,
-                "log_queue_capacity": LOG_QUEUE_CAPACITY,
+                "log_queue_capacity": super::LOG_QUEUE_CAPACITY,
                 "metric_queue_depth": metrics_depth,
                 "metric_queue_capacity": super::METRICS_QUEUE_CAPACITY,
                 "profile_queue_depth": profile_depth,
@@ -178,7 +176,7 @@ mod tests {
             log_pending_bytes: 90,
             metric_pending_samples: 4,
             metric_pending_bytes: 120,
-            log_queue_remaining: LOG_QUEUE_CAPACITY - 2,
+            log_queue_remaining: super::super::LOG_QUEUE_CAPACITY - 2,
             metric_queue_remaining: super::super::METRICS_QUEUE_CAPACITY - 1,
             profile_queue_remaining: super::super::PROFILE_QUEUE_CAPACITY,
             log_dropped: 5,

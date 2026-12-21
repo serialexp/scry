@@ -177,7 +177,10 @@ fn build_scrape_target(pod: &Pod, node: &str, jobs: &[PodScrapeJob]) -> Option<S
     if let Some(ann) = pod.metadata.annotations.as_ref() {
         if ann.get("prometheus.io/scrape").map(String::as_str) == Some("true") {
             let pod_ip = pod_ip?;
-            let port = ann.get("prometheus.io/port")?.clone();
+            let port: u16 = ann.get("prometheus.io/port")?.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
             let path = ensure_leading_slash(
                 ann.get("prometheus.io/path")
                     .map(String::as_str)
@@ -185,11 +188,15 @@ fn build_scrape_target(pod: &Pod, node: &str, jobs: &[PodScrapeJob]) -> Option<S
             );
             let scheme = ann
                 .get("prometheus.io/scheme")
-                .cloned()
-                .unwrap_or_else(|| "http".to_string());
+                .map(String::as_str)
+                .unwrap_or("http");
+            if !matches!(scheme, "http" | "https") {
+                return None;
+            }
+            let port = port.to_string();
             let job = derive_job(&pod_labels, pod);
             return Some(assemble_pod_target(
-                pod, node, &pod_ip, &port, &path, &scheme, job,
+                pod, node, &pod_ip, &port, &path, scheme, job,
             ));
         }
     }
@@ -250,7 +257,12 @@ fn assemble_pod_target(
     scheme: &str,
     job: String,
 ) -> ScrapeTarget {
-    let url = format!("{scheme}://{pod_ip}:{port}{path}");
+    let host = if pod_ip.contains(':') && !pod_ip.starts_with('[') {
+        format!("[{pod_ip}]")
+    } else {
+        pod_ip.to_string()
+    };
+    let url = format!("{scheme}://{host}:{port}{path}");
     let namespace = pod.metadata.namespace.clone().unwrap_or_default();
     let name = pod.metadata.name.clone().unwrap_or_default();
     let pod_labels = pod.metadata.labels.clone().unwrap_or_default();
@@ -378,7 +390,11 @@ pub fn build_profile_target(pod: &Pod, node: &str) -> Option<ProfileTarget> {
         .and_then(|s| s.container_id.clone());
     Some(ProfileTarget {
         key: format!("{uid}/{}", selected.name),
-        url: format!("{scheme}://{ip}:{port}{path}"),
+        url: if ip.contains(':') && !ip.starts_with('[') {
+            format!("{scheme}://[{ip}]:{port}{path}")
+        } else {
+            format!("{scheme}://{ip}:{port}{path}")
+        },
         labels: target_labels,
         container_id,
     })
@@ -619,14 +635,29 @@ fn spawn_scrape_task(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                sent = async {
+                keep_going = async {
                     ticker.tick().await;
-                    let Ok(slot) = tx.reserve().await else { return false; };
+                    if tx.is_closed() {
+                        return false;
+                    }
+                    // Skip starting a new scrape while the bounded outbound queue is full
+                    // (ingest outage), without holding a channel permit across HTTP I/O so
+                    // slow targets cannot starve healthy ones.
+                    if tx.capacity() == 0 {
+                        warn!(target = %target.url, "skipping scrape because outbound queue is full");
+                        return true;
+                    }
                     let result = scrape::scrape_once(&http, &target, scrape::now_unix_nano()).await;
-                    slot.send(result);
-                    true
+                    match tx.send_timeout(result, Duration::from_secs(1)).await {
+                        Ok(()) => true,
+                        Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                            warn!(target = %target.url, "dropping scrape result because outbound queue is full");
+                            true
+                        }
+                        Err(mpsc::error::SendTimeoutError::Closed(_)) => false,
+                    }
                 } => {
-                    if !sent {
+                    if !keep_going {
                         break; // batcher gone
                     }
                 }
@@ -872,5 +903,57 @@ mod tests {
         let t = build_scrape_target(&pod, "n", &jobs).unwrap();
         let job_lbl = t.labels.iter().find(|l| l.key == "job").unwrap();
         assert_eq!(job_lbl.value, "kube-state-metrics");
+    }
+
+    #[test]
+    fn scrape_annotations_reject_non_numeric_port_and_bad_scheme_and_bracket_ipv6() {
+        // Authority injection via port annotation must be rejected.
+        let ssrf = mk_pod(
+            "evil",
+            &[],
+            &[
+                ("prometheus.io/scrape", "true"),
+                ("prometheus.io/port", "80@169.254.169.254:80"),
+            ],
+            Some("10.0.0.5"),
+        );
+        assert!(build_scrape_target(&ssrf, "n", &[]).is_none());
+
+        // Port 0 and non-http(s) schemes must be rejected.
+        let zero = mk_pod(
+            "zero",
+            &[],
+            &[
+                ("prometheus.io/scrape", "true"),
+                ("prometheus.io/port", "0"),
+            ],
+            Some("10.0.0.5"),
+        );
+        assert!(build_scrape_target(&zero, "n", &[]).is_none());
+
+        let bad_scheme = mk_pod(
+            "ftp",
+            &[],
+            &[
+                ("prometheus.io/scrape", "true"),
+                ("prometheus.io/port", "9100"),
+                ("prometheus.io/scheme", "file"),
+            ],
+            Some("10.0.0.5"),
+        );
+        assert!(build_scrape_target(&bad_scheme, "n", &[]).is_none());
+
+        // IPv6 pod IPs must be bracketed in the constructed URL.
+        let v6 = mk_pod(
+            "v6",
+            &[],
+            &[
+                ("prometheus.io/scrape", "true"),
+                ("prometheus.io/port", "9100"),
+            ],
+            Some("fd00::1"),
+        );
+        let t = build_scrape_target(&v6, "n", &[]).unwrap();
+        assert_eq!(t.url, "http://[fd00::1]:9100/metrics");
     }
 }

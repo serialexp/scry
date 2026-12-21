@@ -110,12 +110,20 @@ fn spawn_pull_task(
             tokio::select! {
                 _ = async {
                     ticker.tick().await;
-                    let Ok(slot) = tx.try_reserve() else {
+                    // Avoid starting a pprof pull while the outbound queue is already full,
+                    // without holding a channel permit across the multi-second CPU profile
+                    // window (which would cap concurrent profiling to PROFILE_QUEUE_CAPACITY).
+                    if tx.capacity() == 0 {
                         stats.backpressure_drops.fetch_add(1, Ordering::Relaxed);
                         return;
-                    };
+                    }
                     match pull_once(&http, &target, duration, max_body_bytes).await {
-                        Ok(blob) => { slot.send(blob); }
+                        Ok(blob) => {
+                            if tx.try_send(blob).is_err() {
+                                stats.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(target = %target.key, "dropping profile because outbound queue is full");
+                            }
+                        }
                         Err(error) => {
                             stats.pull_failures.fetch_add(1, Ordering::Relaxed);
                             tracing::warn!(target = %target.key, %error, "pprof pull failed");
