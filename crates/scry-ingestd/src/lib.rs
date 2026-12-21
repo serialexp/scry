@@ -932,7 +932,51 @@ pub async fn run(args: Args) -> Result<()> {
             }));
         }
 
-        // 4. lease-guarded maintenance loop (compaction + retention). `full`
+        let lease_ttl = Duration::from_secs(args.lease_ttl.max(1));
+
+        // 4a. Error processing (D-074): its own lease-guarded task in `full`
+        // mode, independent of `--no-maintenance` (so operators running a
+        // dedicated compactd can pass `--no-maintenance` without silently
+        // disabling `--errors-db`). Readiness (capability probe + deployment
+        // manifest) is resolved inside the worker and fails closed without
+        // affecting ingest or maintenance.
+        let errors_worker_config = if args.mode == Mode::Full && !args.no_errors {
+            args.errors_db
+                .as_ref()
+                .map(|errors_db| errors_worker::ErrorsWorkerConfig {
+                    errors_db: errors_db.clone(),
+                    catalog_path: catalog_path.clone(),
+                    bucket: bucket.clone(),
+                    reconcile: scry_errors::engine::ReconcileConfig::default(),
+                    interval: Duration::from_secs(args.errors_interval.max(1)),
+                    snapshot_interval: args.catalog_snapshot_interval,
+                    lease_ttl,
+                    max_snapshot_bytes: scry_errors::snapshot::DEFAULT_MAX_SNAPSHOT_BYTES,
+                })
+        } else {
+            None
+        };
+        if let Some(config) = errors_worker_config {
+            match valkey.as_ref() {
+                Some(c) => {
+                    let provider = ValkeyLeaseProvider::new(c.clone());
+                    bg_tasks.push(tokio::spawn(
+                        errors_worker::ErrorsWorker::new(provider, store.clone(), config).run(),
+                    ));
+                }
+                None if args.allow_unfenced_maintenance => {
+                    let provider = LocalLeaseProvider::new();
+                    bg_tasks.push(tokio::spawn(
+                        errors_worker::ErrorsWorker::new(provider, store.clone(), config).run(),
+                    ));
+                }
+                None => info!(
+                    "no Valkey lease and no --allow-unfenced-maintenance: error processing paused"
+                ),
+            }
+        }
+
+        // 4b. lease-guarded maintenance loop (compaction + retention). `full`
         // mode only; pauses without a lease unless --allow-unfenced-maintenance.
         let maintenance_enabled = args.mode == Mode::Full && !args.no_maintenance;
         if maintenance_enabled {
@@ -1009,27 +1053,8 @@ pub async fn run(args: Args) -> Result<()> {
                 grace: Duration::from_secs(args.retention_grace.unwrap_or(retention_grace_default)),
                 apply: args.retention_apply,
             };
-            let lease_ttl = Duration::from_secs(args.lease_ttl.max(1));
             let compact_interval = Duration::from_secs(args.compact_interval.max(1));
             let retention_interval = Duration::from_secs(args.retention_interval.max(1));
-
-            // Error processing (D-074): its own lease-guarded task beside the
-            // maintenance loop, under the same lease provider. Readiness
-            // (capability probe + deployment manifest) is resolved inside the
-            // worker and fails closed without affecting ingest or maintenance.
-            let errors_worker_config = match args.errors_db.as_ref() {
-                Some(errors_db) if !args.no_errors => Some(errors_worker::ErrorsWorkerConfig {
-                    errors_db: errors_db.clone(),
-                    catalog_path: catalog_path.clone(),
-                    bucket: bucket.clone(),
-                    reconcile: scry_errors::engine::ReconcileConfig::default(),
-                    interval: Duration::from_secs(args.errors_interval.max(1)),
-                    snapshot_interval: args.catalog_snapshot_interval,
-                    lease_ttl,
-                    max_snapshot_bytes: scry_errors::snapshot::DEFAULT_MAX_SNAPSHOT_BYTES,
-                }),
-                _ => None,
-            };
 
             match valkey.as_ref() {
                 Some(c) => {
@@ -1037,12 +1062,6 @@ pub async fn run(args: Args) -> Result<()> {
                         metrics.configure_compaction(true, compact_cfg.grace);
                     }
                     let provider = ValkeyLeaseProvider::new(c.clone());
-                    if let Some(config) = errors_worker_config {
-                        bg_tasks.push(tokio::spawn(
-                            errors_worker::ErrorsWorker::new(provider.clone(), store.clone(), config)
-                                .run(),
-                        ));
-                    }
                     bg_tasks.push(tokio::spawn(run_maintenance_loop(
                         provider,
                         store,
@@ -1065,12 +1084,6 @@ pub async fn run(args: Args) -> Result<()> {
                     }
                     warn!("--allow-unfenced-maintenance: running maintenance under a local single-process lease; UNSAFE with >1 instance on one bucket");
                     let provider = LocalLeaseProvider::new();
-                    if let Some(config) = errors_worker_config {
-                        bg_tasks.push(tokio::spawn(
-                            errors_worker::ErrorsWorker::new(provider.clone(), store.clone(), config)
-                                .run(),
-                        ));
-                    }
                     bg_tasks.push(tokio::spawn(run_maintenance_loop(
                         provider,
                         store,
@@ -1088,7 +1101,7 @@ pub async fn run(args: Args) -> Result<()> {
                     )));
                 }
                 None => info!(
-                    "no Valkey lease and no --allow-unfenced-maintenance: maintenance and error processing paused (convergence still runs via polling)"
+                    "no Valkey lease and no --allow-unfenced-maintenance: maintenance paused (convergence still runs via polling)"
                 ),
             }
         }
