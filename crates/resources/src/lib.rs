@@ -482,7 +482,22 @@ fn limiting_descriptor_strict<'a>(
         let Some(leaf) = map_cgroup_path(&mount.mount_point, &mount.root, path) else {
             continue;
         };
-        let hierarchy = hierarchy_directories_from(&leaf, &mount.mount_point);
+        let mut hierarchy = hierarchy_directories_from(&leaf, &mount.mount_point);
+        // On Linux cgroup v2, the root cgroup (`/sys/fs/cgroup` when mount.root == "/")
+        // never exposes `memory.max` or `memory.high` (`CFL_NOT_ON_ROOT`). Omit it when
+        // neither control exists so host/systemd deployments still discover finite leaf
+        // or slice limits (and an unlimited root cgroup returns `Ok(None)`), while still
+        // failing closed if a non-root cgroup's controls are missing or malformed.
+        if version == CgroupVersion::V2
+            && mount.root == Path::new("/")
+            && hierarchy
+                .last()
+                .is_some_and(|dir| dir == &mount.mount_point)
+            && !mount.mount_point.join("memory.max").exists()
+            && !mount.mount_point.join("memory.high").exists()
+        {
+            hierarchy.pop();
+        }
         let Some((limit, directory)) = effective_limiting_directory_strict(&hierarchy, version)?
         else {
             continue;
@@ -1357,6 +1372,42 @@ mod tests {
             io::ErrorKind::NotFound,
             "an unreadable required control must not disable the guard"
         );
+    }
+
+    #[test]
+    fn strict_descriptor_discovery_handles_linux_root_cgroup_v2_without_memory_controls() {
+        let dir = TestDir::new();
+        let mount = dir.0.join("cgroup");
+        let leaf = mount.join("system.slice").join("scry.service");
+        fs::create_dir_all(&leaf).unwrap();
+        // Real Linux root cgroup (/sys/fs/cgroup with mount root "/") has no memory.max/memory.high.
+        fs::write(mount.join("system.slice").join("memory.max"), "max\n").unwrap();
+        fs::write(mount.join("system.slice").join("memory.high"), "max\n").unwrap();
+        fs::write(leaf.join("memory.max"), "536870912\n").unwrap();
+        fs::write(leaf.join("memory.high"), "max\n").unwrap();
+        fs::write(leaf.join("memory.current"), "100000000\n").unwrap();
+
+        let cgroup_file = dir.0.join("self.cgroup");
+        let mountinfo_file = dir.0.join("self.mountinfo");
+        fs::write(&cgroup_file, "0::/system.slice/scry.service\n").unwrap();
+        fs::write(
+            &mountinfo_file,
+            format!("30 20 0:27 / {} rw - cgroup2 cgroup rw\n", mount.display()),
+        )
+        .unwrap();
+        let paths = CgroupDiscoveryPaths {
+            proc_self_cgroup: cgroup_file,
+            proc_self_mountinfo: mountinfo_file,
+        };
+
+        let descriptor = try_detect_cgroup_memory_descriptor_with(&paths)
+            .expect("missing root cgroup controls must not fail discovery")
+            .expect("leaf finite limit must be discovered");
+        assert_eq!(descriptor.directory(), leaf.as_path());
+        let snapshot = descriptor
+            .snapshot()
+            .expect("snapshot must succeed without root cgroup memory.max");
+        assert_eq!(snapshot.limit_bytes, 536_870_912);
     }
 
     #[test]
