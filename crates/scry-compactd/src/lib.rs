@@ -71,7 +71,8 @@ pub struct Args {
     pub no_reconcile: bool,
 
     /// Loop forever, compacting every `--interval` seconds, instead of
-    /// running a single pass and exiting.
+    /// running a single pass and exiting (always on in leased `--valkey-url`
+    /// daemon mode).
     #[arg(long)]
     pub watch: bool,
 
@@ -487,7 +488,8 @@ async fn run_leased(
     }
 
     // ── Cold seed ───────────────────────────────────────────────────
-    if needs_cold_seed {
+    let mut ran_cold_full_walk = false;
+    if needs_cold_seed && !args.no_reconcile {
         info!("catalog seed starting from bucket");
         let started = std::time::Instant::now();
         let report =
@@ -501,6 +503,7 @@ async fn run_leased(
             elapsed_secs = started.elapsed().as_secs_f64(),
             "catalog seed complete"
         );
+        ran_cold_full_walk = true;
     }
 
     // Apply peers' staged deletions before starting compaction.
@@ -607,15 +610,21 @@ async fn run_leased(
         }));
     }
 
-    // Periodic full walk (sleep-after-completion per D-066).
-    {
+    // Periodic full walk (sleep-after-completion per D-066). Skipped when
+    // `--no-reconcile` is set; if a cold seed just completed, sleep one
+    // interval first instead of immediately running a second full walk.
+    if !args.no_reconcile {
         let staged_client = staged_client.clone();
         let store = store.clone();
         let bucket = bucket.clone();
         let cat = conv_catalog.clone();
         let grace = compact_cfg.grace;
         let interval = Duration::from_secs(args.full_walk_interval.max(1));
+        let skip_first = ran_cold_full_walk;
         bg_tasks.push(tokio::spawn(async move {
+            if skip_first {
+                tokio::time::sleep(interval).await;
+            }
             loop {
                 match full_walk_with_grace(store.as_ref(), cat.as_ref(), &bucket, grace).await {
                     Ok(r) if r.inserted > 0 => info!(
@@ -718,11 +727,16 @@ async fn run_leased(
 
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = scry_server::shutdown::wait(shutdown.clone()) => {
                 info!("shutdown signalled; exiting compaction loop");
                 break;
             }
         }
+    }
+
+    for task in bg_tasks {
+        task.abort();
+        let _ = task.await;
     }
 
     Ok(())
