@@ -67,8 +67,52 @@ struct MetricRow {
     ts: u64,
     value: Option<f64>,
     descriptor_id: Option<u32>,
-    descriptor: Option<MetricDescriptorV2>,
+    descriptor: Option<Arc<MetricDescriptorV2>>,
     point: Option<MetricPointV2>,
+}
+
+fn estimate_label_pairs_bytes(pairs: &[LabelPair]) -> usize {
+    pairs.iter().fold(0usize, |acc, pair| {
+        acc.saturating_add(pair.key.len())
+            .saturating_add(pair.value.len())
+            .saturating_add(16)
+    })
+}
+
+fn estimate_exemplars_bytes(exemplars: &[MetricExemplarV2]) -> usize {
+    exemplars.iter().fold(0usize, |acc, ex| {
+        acc.saturating_add(48)
+            .saturating_add(estimate_label_pairs_bytes(&ex.filtered_attrs))
+    })
+}
+
+fn estimate_sparse_buckets_bytes(buckets: &SparseBucketsV2) -> usize {
+    16usize
+        .saturating_add(buckets.deltas.len().saturating_mul(4))
+        .saturating_add(buckets.counts.len().saturating_mul(12))
+}
+
+fn estimate_metric_point_v2_bytes(point: &MetricPointV2) -> usize {
+    match &point.value {
+        MetricPointV2Value::ScalarPointV2(p) => 48usize
+            .saturating_add(estimate_label_pairs_bytes(&p.attributes))
+            .saturating_add(estimate_exemplars_bytes(&p.exemplars)),
+        MetricPointV2Value::HistogramPointV2(p) => 80usize
+            .saturating_add(estimate_label_pairs_bytes(&p.attributes))
+            .saturating_add(estimate_exemplars_bytes(&p.exemplars))
+            .saturating_add(p.explicit_bounds.len().saturating_mul(8))
+            .saturating_add(p.bucket_counts.len().saturating_mul(8)),
+        MetricPointV2Value::ExponentialHistogramPointV2(p) => 96usize
+            .saturating_add(estimate_label_pairs_bytes(&p.attributes))
+            .saturating_add(estimate_exemplars_bytes(&p.exemplars))
+            .saturating_add(estimate_sparse_buckets_bytes(&p.positive))
+            .saturating_add(estimate_sparse_buckets_bytes(&p.negative))
+            .saturating_add(p.custom_bounds.len().saturating_mul(8)),
+        MetricPointV2Value::SummaryPointV2(p) => 64usize
+            .saturating_add(estimate_label_pairs_bytes(&p.attributes))
+            .saturating_add(estimate_exemplars_bytes(&p.exemplars))
+            .saturating_add(p.quantiles.len().saturating_mul(16)),
+    }
 }
 
 fn fields(items: Vec<Field>) -> Fields {
@@ -720,7 +764,7 @@ pub struct MetricsBlockBuilder {
     // correctness).
     series_seen: HashSet<u64>,
     series_dict: Vec<OwnedSeries>,
-    descriptors: HashMap<u32, (MetricDescriptorV2, usize)>,
+    descriptors: HashMap<u32, (Arc<MetricDescriptorV2>, usize)>,
     v2_points: Vec<MetricRow>,
     bytes_est: u64,
     ts_min: u64,
@@ -927,7 +971,7 @@ impl MetricsV2Appender for MetricsBlockBuilder {
             .map_err(|e| format!("encode metric descriptor for sizing: {e}"))?
             .len();
         self.descriptors
-            .insert(descriptor.id, (descriptor.clone(), encoded_len));
+            .insert(descriptor.id, (Arc::new(descriptor.clone()), encoded_len));
         Ok(())
     }
 
@@ -973,19 +1017,19 @@ impl MetricsV2Appender for MetricsBlockBuilder {
         // actual wire encodings rather than a flat constant: descriptors with
         // large resource/scope attributes and histogram points otherwise let a
         // nominal 128 MiB block grow to multiple GiB before closing.
-        let retained_bytes = descriptor_bytes.saturating_add(
-            point
-                .encode()
-                .map_err(|e| format!("encode metric point for sizing: {e}"))?
-                .len(),
-        );
+        // Estimate retained bytes without re-encoding each point to a fresh
+        // heap Vec on the hot path. Descriptors are Arc-shared across points in
+        // memory, though Parquet still materializes one struct row per point,
+        // so charging the descriptor's serialized weight bounds encoded block
+        // size while avoiding deep descriptor clones per point.
+        let retained_bytes = descriptor_bytes.saturating_add(estimate_metric_point_v2_bytes(point));
         self.bytes_est = self.bytes_est.saturating_add(retained_bytes as u64);
         self.v2_points.push(MetricRow {
             fingerprint,
             ts,
             value,
             descriptor_id: Some(id),
-            descriptor: Some(descriptor.clone()),
+            descriptor: Some(Arc::clone(descriptor)),
             point: Some(point.clone()),
         });
         Ok(())
@@ -1080,10 +1124,17 @@ impl MetricsBlockBuilder {
         let descriptor_ids: ArrayRef = Arc::new(UInt32Array::from(
             rows.iter().map(|r| r.descriptor_id).collect::<Vec<_>>(),
         ));
-        let descriptor_rows: Vec<_> = rows.iter().map(|r| r.descriptor.as_ref()).collect();
+        let descriptor_rows: Vec<_> = rows.iter().map(|r| r.descriptor.as_deref()).collect();
         let point_rows: Vec<_> = rows.iter().map(|r| r.point.as_ref()).collect();
         let descriptors = build_descriptors(&descriptor_rows);
         let points = build_points(&point_rows).context("building metric point StructArray")?;
+        drop(descriptor_rows);
+        drop(point_rows);
+        drop(rows);
+        self.fingerprints = Vec::new();
+        self.ts = Vec::new();
+        self.values = Vec::new();
+        self.descriptors.clear();
 
         let main_batch = RecordBatch::try_new(
             main_schema.clone(),

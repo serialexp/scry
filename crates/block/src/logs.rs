@@ -46,7 +46,7 @@
 //! time. Same lesson as `dummy.rs` / `metrics.rs`; see CLAUDE.md
 //! § Performance.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -204,15 +204,13 @@ pub struct LogsBlockBuilder {
     // Reused while rendering typed values. Each completed String moves into its
     // durable column and this scratch retains capacity whenever no move is needed.
     text_scratch: String,
-    // Reused while assembling each record's canonical stream labels. The vector's
-    // allocation is retained when the stream was already observed; for a new
-    // stream its allocation becomes the owned dictionary entry.
-    label_scratch: Vec<(String, String)>,
-    // Per-stream dedup. `stream_seen` cheaply rejects duplicates;
-    // `stream_dict` keeps them in insertion order for stable
-    // postings output (mostly a test ergonomic; query correctness
-    // doesn't care).
-    stream_seen: HashSet<u64>,
+    // Reused contiguous buffer + index spans while assembling each record's
+    // canonical stream labels so already-known streams allocate zero Strings.
+    label_buf: String,
+    label_spans: Vec<((usize, usize), (usize, usize))>,
+    // Per-stream dedup + O(1) index into `stream_dict`. `stream_dict` keeps
+    // entries in insertion order for stable postings output.
+    stream_index: HashMap<u64, usize>,
     stream_dict: Vec<OwnedStream>,
     bytes_est: u64,
     ts_min: u64,
@@ -262,8 +260,9 @@ impl BlockBuilder for LogsBlockBuilder {
             received_ts: Vec::with_capacity(4096),
             schema: None,
             text_scratch: String::new(),
-            label_scratch: Vec::new(),
-            stream_seen: HashSet::with_capacity(256),
+            label_buf: String::new(),
+            label_spans: Vec::new(),
+            stream_index: HashMap::with_capacity(256),
             stream_dict: Vec::with_capacity(256),
             bytes_est: 0,
             ts_min: u64::MAX,
@@ -297,20 +296,19 @@ impl BlockBuilder for LogsBlockBuilder {
         if self.is_empty() {
             // Schema selection can precede the first row (v1 dictionaries and v2
             // begin_batch). No dictionary-only state belongs in the adopted block.
-            self.stream_seen.clear();
+            self.stream_index.clear();
             self.stream_dict.clear();
             self.schema = other.schema;
         } else {
             for incoming in &other.stream_dict {
-                if let Some(existing) = self
-                    .stream_dict
-                    .iter()
-                    .find(|stream| stream.fingerprint == incoming.fingerprint)
-                {
-                    assert_eq!(
-                        existing.labels, incoming.labels,
-                        "stream fingerprint collision with different exact labels"
-                    );
+                if let Some(&idx) = self.stream_index.get(&incoming.fingerprint) {
+                    let existing = &self.stream_dict[idx];
+                    if existing.labels != incoming.labels {
+                        tracing::warn!(
+                            fingerprint = incoming.fingerprint,
+                            "stream fingerprint collision with mismatched labels during merge; keeping existing stream labels"
+                        );
+                    }
                 }
             }
         }
@@ -333,13 +331,16 @@ impl BlockBuilder for LogsBlockBuilder {
         self.received_ts.append(&mut other.received_ts);
 
         // Stream dictionary: dedup against the *shared* builder's
-        // `stream_seen` (same policy as metrics' series dedup).
+        // `stream_index` (same policy as metrics' series dedup).
         for s in other.stream_dict.drain(..) {
-            if self.stream_seen.insert(s.fingerprint) {
+            let fp = s.fingerprint;
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.stream_index.entry(fp) {
+                let idx = self.stream_dict.len();
                 self.stream_dict.push(s);
+                slot.insert(idx);
             }
         }
-        other.stream_seen.clear();
+        other.stream_index.clear();
 
         self.bytes_est = self
             .bytes_est
@@ -371,8 +372,9 @@ impl BlockBuilder for LogsBlockBuilder {
         self.received_ts.clear();
         self.schema = None;
         self.text_scratch.clear();
-        self.label_scratch.clear();
-        self.stream_seen.clear();
+        self.label_buf.clear();
+        self.label_spans.clear();
+        self.stream_index.clear();
         self.stream_dict.clear();
         self.bytes_est = 0;
         self.ts_min = u64::MAX;
@@ -410,7 +412,7 @@ impl LogsAppender for LogsBlockBuilder {
             "cannot mix logs v1 and v2 callbacks"
         );
         self.schema = Some(LogsSchema::V1);
-        if !self.stream_seen.insert(fingerprint) {
+        if self.stream_index.contains_key(&fingerprint) {
             // Already accumulated this stream in an earlier batch.
             // Wire spec assumes labels are identical across batches
             // for a given fingerprint (the fingerprint is over the
@@ -429,10 +431,12 @@ impl LogsAppender for LogsBlockBuilder {
                 )
             })
             .collect();
+        let idx = self.stream_dict.len();
         self.stream_dict.push(OwnedStream {
             fingerprint,
             labels: owned,
         });
+        self.stream_index.insert(fingerprint, idx);
     }
 
     fn append_entry(
@@ -532,56 +536,86 @@ impl LogsV2Appender for LogsBlockBuilder {
             .map_iter()
             .ok_or_else(|| "attributes is not a map".to_string())?;
 
-        self.label_scratch.clear();
+        self.label_buf.clear();
+        self.label_spans.clear();
         self.text_scratch.clear();
         let mut has_scope_name = false;
         let mut has_scope_version = false;
         for (key, value) in resource {
             has_scope_name |= key == SCOPE_NAME_LABEL;
             has_scope_version |= key == SCOPE_VERSION_LABEL;
-            value.write_typed_canonical_text(&mut self.text_scratch);
-            self.label_scratch
-                .push((key.to_owned(), std::mem::take(&mut self.text_scratch)));
+            let k_start = self.label_buf.len();
+            self.label_buf.push_str(key);
+            let k_end = self.label_buf.len();
+            let v_start = k_end;
+            value.write_typed_canonical_text(&mut self.label_buf);
+            let v_end = self.label_buf.len();
+            self.label_spans.push(((k_start, k_end), (v_start, v_end)));
         }
         if !has_scope_name {
             if let Some(name) = record.scope_name.filter(|value| !value.is_empty()) {
-                self.label_scratch
-                    .push((SCOPE_NAME_LABEL.into(), name.to_owned()));
+                let k_start = self.label_buf.len();
+                self.label_buf.push_str(SCOPE_NAME_LABEL);
+                let k_end = self.label_buf.len();
+                let v_start = k_end;
+                self.label_buf.push_str(name);
+                let v_end = self.label_buf.len();
+                self.label_spans.push(((k_start, k_end), (v_start, v_end)));
             }
         }
         if !has_scope_version {
             if let Some(version) = record.scope_version.filter(|value| !value.is_empty()) {
-                self.label_scratch
-                    .push((SCOPE_VERSION_LABEL.into(), version.to_owned()));
+                let k_start = self.label_buf.len();
+                self.label_buf.push_str(SCOPE_VERSION_LABEL);
+                let k_end = self.label_buf.len();
+                let v_start = k_end;
+                self.label_buf.push_str(version);
+                let v_end = self.label_buf.len();
+                self.label_spans.push(((k_start, k_end), (v_start, v_end)));
             }
         }
-        self.label_scratch.sort_unstable();
-        for pair in self.label_scratch.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(format!("duplicate stream label {}", pair[0].0));
+        {
+            let buf = self.label_buf.as_str();
+            self.label_spans.sort_unstable_by(|a, b| {
+                (&buf[a.0 .0..a.0 .1], &buf[a.1 .0..a.1 .1])
+                    .cmp(&(&buf[b.0 .0..b.0 .1], &buf[b.1 .0..b.1 .1]))
+            });
+            for pair in self.label_spans.windows(2) {
+                let k0 = &buf[pair[0].0 .0..pair[0].0 .1];
+                let k1 = &buf[pair[1].0 .0..pair[1].0 .1];
+                if k0 == k1 {
+                    return Err(format!("duplicate stream label {k0}"));
+                }
             }
         }
         // Logs-v2 identity is length-delimited: canonical strings may contain
         // NUL, so the legacy `key\0value\0` byte stream is ambiguous here.
         let mut hasher = XxHash64::with_seed(0);
-        for (key, value) in &self.label_scratch {
+        for &((ks, ke), (vs, ve)) in &self.label_spans {
+            let key = &self.label_buf[ks..ke];
+            let value = &self.label_buf[vs..ve];
             hasher.write(&(key.len() as u64).to_be_bytes());
             hasher.write(key.as_bytes());
             hasher.write(&(value.len() as u64).to_be_bytes());
             hasher.write(value.as_bytes());
         }
         let fingerprint = hasher.finish();
-        let stream_is_new = !self.stream_seen.contains(&fingerprint);
-        if !stream_is_new {
-            let existing = self
-                .stream_dict
-                .iter()
-                .find(|stream| stream.fingerprint == fingerprint)
-                .expect("stream_seen and stream_dict remain in sync");
-            if existing.labels != self.label_scratch {
+        let stream_is_new = if let Some(&idx) = self.stream_index.get(&fingerprint) {
+            let existing = &self.stream_dict[idx];
+            let labels_match = existing.labels.len() == self.label_spans.len()
+                && existing.labels.iter().zip(&self.label_spans).all(
+                    |((ek, ev), &((ks, ke), (vs, ve)))| {
+                        ek.as_str() == &self.label_buf[ks..ke]
+                            && ev.as_str() == &self.label_buf[vs..ve]
+                    },
+                );
+            if !labels_match {
                 return Err("stream fingerprint collision with different exact labels".into());
             }
-        }
+            false
+        } else {
+            true
+        };
 
         let mut attrs = Vec::with_capacity(attrs_iter.len());
         for (key, value) in attrs_iter {
@@ -594,11 +628,7 @@ impl LogsV2Appender for LogsBlockBuilder {
         self.schema = Some(record_schema);
         self.ts_min = self.ts_min.min(ts);
         self.ts_max = self.ts_max.max(ts);
-        let label_bytes: usize = self
-            .label_scratch
-            .iter()
-            .map(|(key, value)| key.len() + value.len())
-            .sum();
+        let label_bytes: usize = self.label_buf.len();
         let attr_bytes: usize = attrs
             .iter()
             .map(|(key, value)| key.len() + value.len())
@@ -637,14 +667,26 @@ impl LogsV2Appender for LogsBlockBuilder {
         self.raw_records.push(Some(record.encoded.to_vec()));
         self.received_ts.push(record.received_time_unix_nano);
         if stream_is_new {
-            assert!(self.stream_seen.insert(fingerprint));
+            let labels = self
+                .label_spans
+                .iter()
+                .map(|&((ks, ke), (vs, ve))| {
+                    (
+                        self.label_buf[ks..ke].to_owned(),
+                        self.label_buf[vs..ve].to_owned(),
+                    )
+                })
+                .collect();
+            let idx = self.stream_dict.len();
             self.stream_dict.push(OwnedStream {
                 fingerprint,
-                labels: std::mem::take(&mut self.label_scratch),
+                labels,
             });
-        } else {
-            self.label_scratch.clear();
+            let prev = self.stream_index.insert(fingerprint, idx);
+            assert!(prev.is_none());
         }
+        self.label_buf.clear();
+        self.label_spans.clear();
         Ok(())
     }
 }
@@ -811,6 +853,15 @@ impl LogsBlockBuilder {
         self.severities = Vec::new();
         self.bodies = Vec::new();
         self.attributes = Vec::new();
+        self.observed_ts = Vec::new();
+        self.severity_texts = Vec::new();
+        self.event_names = Vec::new();
+        self.trace_ids = Vec::new();
+        self.span_ids = Vec::new();
+        self.trace_flags = Vec::new();
+        self.raw_record_versions = Vec::new();
+        self.raw_records = Vec::new();
+        self.received_ts = Vec::new();
 
         let main_batch = RecordBatch::try_new(main_schema.clone(), columns)
             .context("constructing logs main RecordBatch")?;
@@ -1350,5 +1401,26 @@ mod schema_tests {
         assert_eq!(builder.content_schema_key(), Some(2));
         builder.reset();
         assert_eq!(builder.content_schema_key(), None);
+    }
+
+    #[test]
+    fn v1_merge_collision_with_mismatched_labels_does_not_panic() {
+        let mut target = LogsBlockBuilder::new(Uuid::nil(), BlockBuilderConfig::default());
+        target.observe_stream(42, vec![(b"service".to_vec(), b"alpha".to_vec())]);
+        target.append_entry(100, 42, 0, b"first".to_vec(), vec![]);
+
+        let mut source = LogsBlockBuilder::new(Uuid::nil(), BlockBuilderConfig::default());
+        source.observe_stream(42, vec![(b"service".to_vec(), b"beta".to_vec())]);
+        source.append_entry(200, 42, 0, b"second".to_vec(), vec![]);
+
+        target.merge(&mut source);
+
+        assert_eq!(target.bodies.len(), 2);
+        assert_eq!(target.stream_dict.len(), 1);
+        assert_eq!(target.stream_dict[0].fingerprint, 42);
+        assert_eq!(
+            target.stream_dict[0].labels,
+            vec![("service".to_string(), "alpha".to_string())]
+        );
     }
 }
