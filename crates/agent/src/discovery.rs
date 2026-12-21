@@ -78,6 +78,7 @@ pub fn spawn_pod_watcher(
         info!(node = %node_name, "starting pod watch");
 
         let mut stream = watcher(api, cfg).default_backoff().boxed();
+        let mut relist_seen: Option<std::collections::HashSet<String>> = None;
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -85,7 +86,7 @@ pub fn spawn_pod_watcher(
                 }
                 next = stream.try_next() => {
                     match next {
-                        Ok(Some(event)) => apply_event(&registry, &targets, &profile_targets, &node_name, &scrape_pods, event).await,
+                        Ok(Some(event)) => apply_event(&registry, &targets, &profile_targets, &node_name, &scrape_pods, &mut relist_seen, event).await,
                         Ok(None) => break,
                         Err(e) => {
                             warn!(error = %e, "pod watch error; backing off");
@@ -105,11 +106,18 @@ async fn apply_event(
     profile_targets: &ProfileTargetRegistry,
     node: &str,
     scrape_pods: &[PodScrapeJob],
+    relist_seen: &mut Option<std::collections::HashSet<String>>,
     event: watcher::Event<Pod>,
 ) {
     match event {
+        watcher::Event::Init => {
+            *relist_seen = Some(std::collections::HashSet::new());
+        }
         watcher::Event::Apply(pod) | watcher::Event::InitApply(pod) => {
             if let Some(uid) = pod.metadata.uid.clone() {
+                if let Some(seen) = relist_seen.as_mut() {
+                    seen.insert(uid.clone());
+                }
                 let labels = pod.metadata.labels.clone().unwrap_or_default();
                 registry.write().await.insert(uid.clone(), labels);
                 // A pod that opts in via annotations — or matches a configured
@@ -153,7 +161,18 @@ async fn apply_event(
                     .retain(|_, target| !target.key.starts_with(&format!("{uid}/")));
             }
         }
-        watcher::Event::Init | watcher::Event::InitDone => {}
+        watcher::Event::InitDone => {
+            if let Some(seen) = relist_seen.take() {
+                registry.write().await.retain(|uid, _| seen.contains(uid));
+                targets.write().await.retain(|uid, _| seen.contains(uid));
+                profile_targets.write().await.retain(|_, target| {
+                    target
+                        .key
+                        .split_once('/')
+                        .is_some_and(|(uid, _)| seen.contains(uid))
+                });
+            }
+        }
     }
 }
 
@@ -955,5 +974,92 @@ mod tests {
         );
         let t = build_scrape_target(&v6, "n", &[]).unwrap();
         assert_eq!(t.url, "http://[fd00::1]:9100/metrics");
+    }
+
+    #[tokio::test]
+    async fn watch_relist_prunes_pods_missing_from_init_done() {
+        let registry: PodRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let targets: ScrapeTargetRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let profile_targets: ProfileTargetRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let mut relist_seen = None;
+
+        let kept = mk_pod(
+            "kept",
+            &[("app", "a")],
+            &[
+                ("prometheus.io/scrape", "true"),
+                ("prometheus.io/port", "9100"),
+            ],
+            Some("10.0.0.1"),
+        );
+        let gone = mk_pod(
+            "gone",
+            &[("app", "b")],
+            &[
+                ("prometheus.io/scrape", "true"),
+                ("prometheus.io/port", "9100"),
+            ],
+            Some("10.0.0.2"),
+        );
+
+        apply_event(
+            &registry,
+            &targets,
+            &profile_targets,
+            "n",
+            &[],
+            &mut relist_seen,
+            watcher::Event::Apply(kept.clone()),
+        )
+        .await;
+        apply_event(
+            &registry,
+            &targets,
+            &profile_targets,
+            "n",
+            &[],
+            &mut relist_seen,
+            watcher::Event::Apply(gone),
+        )
+        .await;
+        assert_eq!(registry.read().await.len(), 2);
+        assert_eq!(targets.read().await.len(), 2);
+
+        // Simulate a relist where "gone" vanished while watch was disconnected.
+        apply_event(
+            &registry,
+            &targets,
+            &profile_targets,
+            "n",
+            &[],
+            &mut relist_seen,
+            watcher::Event::Init,
+        )
+        .await;
+        apply_event(
+            &registry,
+            &targets,
+            &profile_targets,
+            "n",
+            &[],
+            &mut relist_seen,
+            watcher::Event::InitApply(kept),
+        )
+        .await;
+        apply_event(
+            &registry,
+            &targets,
+            &profile_targets,
+            "n",
+            &[],
+            &mut relist_seen,
+            watcher::Event::InitDone,
+        )
+        .await;
+
+        assert_eq!(registry.read().await.len(), 1);
+        assert!(registry.read().await.contains_key("uid-kept"));
+        assert_eq!(targets.read().await.len(), 1);
+        assert!(targets.read().await.contains_key("uid-kept"));
     }
 }

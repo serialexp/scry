@@ -883,9 +883,8 @@ fn metrics_batch_would_overflow(
 }
 
 fn encode_redacted_logs(batch: LogsBatch) -> Result<Vec<u8>> {
-    let payload = batch
-        .encode()
-        .expect("LogsBatch encode is infallible for well-formed inputs");
+    let payload = scry_proto::validate::encode_logs_batch_checked(&batch)
+        .context("validating and encoding LogsBatch")?;
     Ok(redact_logs_v1(&payload)
         .context("redacting generated LogsBatch")?
         .into_owned())
@@ -912,7 +911,14 @@ async fn flush(
     let record_count = pending.record_count;
     let (ts_min, ts_max) = (pending.ts_min, pending.ts_max);
 
-    let payload = encode_redacted_logs(LogsBatch { streams })?;
+    let payload = match encode_redacted_logs(LogsBatch { streams }) {
+        Ok(payload) => payload,
+        Err(error) => {
+            warn!(%error, records = record_count, "dropping unencodable log batch");
+            pending.reset();
+            return Ok(());
+        }
+    };
     let uncompressed_size = payload.len() as u32;
     let compressed = zstd::encode_all(payload.as_slice(), ZSTD_LEVEL)
         .expect("zstd encode_all is infallible on Vec input");
@@ -957,16 +963,28 @@ async fn flush_metrics(
     if pending.record_count == 0 {
         return Ok(());
     }
-    let series: Vec<SeriesDictEntry> = pending.series.drain().map(|(_, v)| v).collect();
+    let mut series: Vec<SeriesDictEntry> = pending.series.drain().map(|(_, v)| v).collect();
+    for s in &mut series {
+        for pair in &mut s.labels {
+            scry_proto::validate::sanitize_label_pair(pair);
+        }
+    }
     let samples = std::mem::take(&mut pending.samples);
     let record_count = pending.record_count;
     let (ts_min, ts_max) = (pending.ts_min, pending.ts_max);
 
     let series_count = series.len();
     let encode_started = Instant::now();
-    let payload = MetricsBatch { series, samples }
-        .encode()
-        .expect("MetricsBatch encode is infallible for well-formed inputs");
+    let payload =
+        match scry_proto::validate::encode_metrics_batch_checked(&MetricsBatch { series, samples })
+        {
+            Ok(payload) => payload,
+            Err(error) => {
+                warn!(%error, records = record_count, "dropping unencodable metrics batch");
+                pending.reset();
+                return Ok(());
+            }
+        };
     let uncompressed_size = payload.len() as u32;
     let compressed = zstd::encode_all(payload.as_slice(), ZSTD_LEVEL)
         .expect("zstd encode_all is infallible on Vec input");
@@ -1010,14 +1028,16 @@ fn signal_mask(metrics: bool, profiles: bool) -> u8 {
         | if profiles { SIGNAL_BIT_PROFILES } else { 0 }
 }
 
-fn build_profile_frame(blob: ProfileBlob, batch_id: u64) -> (scry_proto::Frame, u32, usize) {
+fn build_profile_frame(mut blob: ProfileBlob, batch_id: u64) -> (scry_proto::Frame, u32, usize) {
+    for pair in &mut blob.labels {
+        scry_proto::validate::sanitize_label_pair(pair);
+    }
     let ts_min = blob.ts_unix_nano;
     let ts_max = blob.ts_unix_nano.saturating_add(blob.duration_nano);
-    let payload = ProfilesBatch {
+    let payload = scry_proto::validate::encode_profiles_batch_checked(&ProfilesBatch {
         samples: vec![blob],
-    }
-    .encode()
-    .expect("ProfilesBatch encode is infallible for well-formed inputs");
+    })
+    .expect("sanitized single-blob ProfilesBatch fits wire limits");
     let uncompressed_size = payload.len() as u32;
     let compressed = zstd::encode_all(payload.as_slice(), ZSTD_LEVEL)
         .expect("zstd encode_all is infallible on Vec input");

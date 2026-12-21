@@ -15,6 +15,8 @@
 //! logical entry.
 
 use std::io::SeekFrom;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -105,17 +107,22 @@ pub struct RawLog {
     pub body: String,
 }
 
-/// Parse a single CRI line into `(ts_unix_nano, stream, is_full, message)`.
-/// Returns `None` if the line doesn't match the 4-field CRI shape.
-fn parse_line(line: &str) -> Option<(u64, Stream, bool, &str)> {
-    let mut it = line.splitn(4, ' ');
-    let ts_str = it.next()?;
-    let stream = Stream::parse(it.next()?)?;
-    let tag = it.next()?;
-    let msg = it.next().unwrap_or("");
+/// Parse a single CRI line's ASCII header on raw bytes into
+/// `(ts_unix_nano, stream, is_full, raw_message_bytes)`.
+///
+/// Parsing the header on raw bytes allows multi-byte UTF-8 codepoints that
+/// kubelet split across 16 KiB `P`/`F` fragments to be reassembled before
+/// UTF-8 decoding.
+fn parse_line_bytes(line: &[u8]) -> Option<(u64, Stream, bool, &[u8])> {
+    let mut parts = line.splitn(4, |&b| b == b' ');
+    let ts_str = std::str::from_utf8(parts.next()?).ok()?;
+    let stream_str = std::str::from_utf8(parts.next()?).ok()?;
+    let stream = Stream::parse(stream_str)?;
+    let tag = parts.next()?;
+    let msg = parts.next().unwrap_or(&[]);
     let is_full = match tag {
-        "F" => true,
-        "P" => false,
+        b"F" => true,
+        b"P" => false,
         _ => return None,
     };
     let ts = chrono::DateTime::parse_from_rfc3339(ts_str).ok()?;
@@ -123,10 +130,19 @@ fn parse_line(line: &str) -> Option<(u64, Stream, bool, &str)> {
     Some((nanos, stream, is_full, msg))
 }
 
-/// Per-stream accumulator for partial (`P`) lines.
+#[cfg(test)]
+fn parse_line(line: &str) -> Option<(u64, Stream, bool, &str)> {
+    let (ts, stream, is_full, msg) = parse_line_bytes(line.as_bytes())?;
+    let msg = std::str::from_utf8(msg).ok()?;
+    Some((ts, stream, is_full, msg))
+}
+
+/// Per-stream accumulator for partial (`P`) lines. Stored as raw bytes so
+/// multi-byte UTF-8 sequences split across CRI `P`/`F` fragments reassemble
+/// intact before UTF-8 conversion.
 #[derive(Default)]
 struct PartialLog {
-    body: String,
+    body: Vec<u8>,
     discarded: bool,
 }
 
@@ -172,8 +188,12 @@ pub fn spawn_tailer(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut offset: u64 = 0;
+        let mut file_id: Option<FileId> = None;
         if !from_start {
-            offset = current_len(&path).await.unwrap_or(0);
+            if let Ok((len, id)) = current_state(&path).await {
+                offset = len;
+                file_id = id;
+            }
         }
         let mut chunk = vec![0; READ_CHUNK];
         let mut leftover = LineBuffer::default();
@@ -182,7 +202,7 @@ pub fn spawn_tailer(
         loop {
             // Drain everything currently available, in bounded chunks.
             loop {
-                match read_new(&path, &mut offset, &mut chunk).await {
+                match read_new(&path, &mut offset, &mut file_id, &mut chunk).await {
                     Ok(Some((n, reset))) => {
                         if reset {
                             leftover.bytes.clear();
@@ -221,15 +241,40 @@ pub fn spawn_tailer(
     })
 }
 
-async fn current_len(path: &Path) -> Result<u64> {
-    Ok(tokio::fs::metadata(path).await?.len())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
-/// Read newly appended bytes into reusable scratch and report truncation so
-/// the caller can discard partial lines from the previous file contents.
+fn file_id_from_meta(_meta: &std::fs::Metadata) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        Some(FileId {
+            dev: _meta.dev(),
+            ino: _meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+async fn current_state(path: &Path) -> Result<(u64, Option<FileId>)> {
+    let meta = tokio::fs::metadata(path).await?;
+    Ok((meta.len(), file_id_from_meta(&meta)))
+}
+
+/// Read newly appended bytes into reusable scratch and report truncation or
+/// rename-and-replace rotation (`(dev, ino)` change) so the caller resets
+/// partial lines from the previous file contents.
 async fn read_new(
     path: &Path,
     offset: &mut u64,
+    file_id: &mut Option<FileId>,
     chunk: &mut [u8],
 ) -> Result<Option<(usize, bool)>> {
     let mut f = match File::open(path).await {
@@ -237,8 +282,15 @@ async fn read_new(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).context("open log file"),
     };
-    let len = f.metadata().await?.len();
-    let reset = len < *offset;
+    let meta = f.metadata().await?;
+    let len = meta.len();
+    let current_id = file_id_from_meta(&meta);
+    let rotated = match (*file_id, current_id) {
+        (Some(prev), Some(curr)) => prev != curr,
+        _ => false,
+    };
+    *file_id = current_id;
+    let reset = rotated || len < *offset;
     if reset {
         *offset = 0;
     }
@@ -303,8 +355,7 @@ async fn process_chunk(
 }
 
 fn parse_record(pod: &Arc<PodPath>, raw: &[u8], partial: &mut PartialBufs) -> Option<RawLog> {
-    let line = std::str::from_utf8(raw).ok()?;
-    let (ts, stream, is_full, msg) = parse_line(line)?;
+    let (ts, stream, is_full, msg) = parse_line_bytes(raw)?;
     let buf = partial.buf(stream);
     if buf.discarded || buf.body.len() + msg.len() > MAX_LOG_BYTES {
         buf.body.clear();
@@ -317,13 +368,15 @@ fn parse_record(pod: &Arc<PodPath>, raw: &[u8], partial: &mut PartialBufs) -> Op
             let capacity = next_line_capacity(buf.body.capacity(), needed);
             buf.body.reserve_exact(capacity - buf.body.len());
         }
-        buf.body.push_str(msg);
+        buf.body.extend_from_slice(msg);
         if !is_full {
             return None;
         }
-        std::mem::take(&mut buf.body)
+        let bytes = std::mem::take(&mut buf.body);
+        String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     } else {
-        msg.to_owned()
+        String::from_utf8_lossy(msg).into_owned()
     };
     Some(RawLog {
         pod: Arc::clone(pod),
@@ -437,5 +490,69 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap().body.len(), payload.len());
         sender.await.unwrap();
         assert_eq!(rx.len(), crate::LOG_QUEUE_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn reassembles_multibyte_utf8_split_across_partial_fragments() {
+        let pod = Arc::new(PodPath {
+            namespace: "ns".into(),
+            pod: "pod".into(),
+            uid: "uid".into(),
+            container: "c".into(),
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut partial = PartialBufs::default();
+        // Split 4-byte UTF-8 emoji '🦀' ([0xF0, 0x9F, 0xA6, 0x80]) across P and F.
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(b"2024-10-01T12:00:00.000000000Z stdout P hi ");
+        chunk.extend_from_slice(&[0xF0, 0x9F]);
+        chunk.push(b'\n');
+        chunk.extend_from_slice(b"2024-10-01T12:00:00.000000000Z stdout F ");
+        chunk.extend_from_slice(&[0xA6, 0x80]);
+        chunk.extend_from_slice(b"!\n");
+
+        process_chunk(&pod, &chunk, &mut LineBuffer::default(), &mut partial, &tx).await;
+        let rec = rx.try_recv().unwrap();
+        assert_eq!(rec.body, "hi 🦀!");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_new_detects_inode_rotation_even_when_new_file_is_larger() {
+        let dir =
+            std::env::temp_dir().join(format!("scry-agent-cri-rotation-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("0.log");
+        let rotated = dir.join("0.log.1");
+        std::fs::write(&path, b"old-1\n").unwrap();
+
+        let mut offset = 0u64;
+        let mut file_id = None;
+        let mut buf = vec![0u8; 64];
+
+        let (n, reset) = read_new(&path, &mut offset, &mut file_id, &mut buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!reset);
+        assert_eq!(&buf[..n], b"old-1\n");
+        assert_eq!(offset, 6);
+
+        // Rename old file aside and write a brand-new larger file at the same path.
+        std::fs::rename(&path, &rotated).unwrap();
+        std::fs::write(&path, b"new-longer-line\n").unwrap();
+
+        let (n, reset) = read_new(&path, &mut offset, &mut file_id, &mut buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            reset,
+            "inode change must trigger reset even when len >= offset"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(&buf[..n], b"new-longer-line\n");
+        assert_eq!(offset, 16);
     }
 }

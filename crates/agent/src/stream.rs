@@ -11,7 +11,13 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use scry_proto::{fingerprint::fingerprint, LabelPair};
+use scry_proto::{
+    fingerprint::fingerprint,
+    validate::{
+        sanitize_label_pair, truncate_utf8_bytes, MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES,
+    },
+    LabelPair,
+};
 
 use crate::config::LogPipeline;
 use crate::cri::PodPath;
@@ -49,11 +55,16 @@ pub fn stream_labels(
 
     if let Some(m) = pod_labels {
         for (k, v) in m {
-            labels.push(LabelPair {
+            let mut pair = LabelPair {
                 key: format!("k8s_{k}"),
                 value: v.clone(),
-            });
+            };
+            sanitize_label_pair(&mut pair);
+            labels.push(pair);
         }
+    }
+    for pair in &mut labels {
+        sanitize_label_pair(pair);
     }
 
     let fp = fingerprint(&labels);
@@ -111,7 +122,11 @@ pub fn enrich_labels(
 
     let labels: Vec<LabelPair> = map
         .into_iter()
-        .map(|(key, value)| LabelPair { key, value })
+        .map(|(key, value)| {
+            let mut pair = LabelPair { key, value };
+            sanitize_label_pair(&mut pair);
+            pair
+        })
         .collect();
     let fp = fingerprint(&labels);
     (fp, labels)
@@ -135,8 +150,8 @@ pub fn enrich_entry(
         for field in &j.metadata {
             if let Some(v) = obj.get(field).and_then(json_attr) {
                 attrs.push(LabelPair {
-                    key: field.clone(),
-                    value: v,
+                    key: truncate_utf8_bytes(field, MAX_LABEL_KEY_BYTES).to_owned(),
+                    value: truncate_utf8_bytes(&v, MAX_LABEL_VALUE_BYTES).to_owned(),
                 });
             }
         }
@@ -350,5 +365,32 @@ mod tests {
         assert_eq!(body, "line");
         assert_eq!(attrs.len(), 1);
         assert_eq!(attrs[0].key, "stream");
+    }
+
+    #[test]
+    fn oversized_k8s_label_keys_are_truncated_to_wire_limit() {
+        let pod = PodPath {
+            namespace: "ns".into(),
+            pod: "pod".into(),
+            uid: "uid".into(),
+            container: "c".into(),
+        };
+        let long_key = format!("{}/{}", "a".repeat(253), "b".repeat(63));
+        assert!(long_key.len() > 255);
+        let mut pod_labels = BTreeMap::new();
+        pod_labels.insert(long_key, "v".repeat(70_000));
+        let (_fp, labels) = stream_labels(&pod, "node-1", Some(&pod_labels));
+        for pair in &labels {
+            assert!(pair.key.len() <= MAX_LABEL_KEY_BYTES);
+            assert!(pair.value.len() <= MAX_LABEL_VALUE_BYTES);
+        }
+        let batch = scry_proto::LogsBatch {
+            streams: vec![scry_proto::LogStream {
+                fingerprint: 1,
+                labels,
+                entries: vec![],
+            }],
+        };
+        scry_proto::validate::encode_logs_batch_checked(&batch).unwrap();
     }
 }
