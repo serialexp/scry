@@ -141,28 +141,6 @@ pub async fn run(args: Args) -> Result<()> {
     let catalog = Catalog::open(&args.catalog, &bucket)
         .with_context(|| format!("opening catalog at {}", args.catalog.display()))?;
 
-    if !args.no_reconcile {
-        let report = catalog.reconcile_from_bucket(store.as_ref()).await?;
-        tracing::info!(
-            seen = report.seen,
-            inserted = report.inserted,
-            already_present = report.already_present,
-            failed = report.failed,
-            unapplied = report.unapplied,
-            "reconcile complete"
-        );
-        // Unlike compaction, retention stays safe on an incomplete catalog:
-        // it deletes only blocks it knows about, each on its own TTL, so a
-        // block it missed is merely not reaped until a later run sees it.
-        if !report.is_complete() {
-            tracing::warn!(
-                unapplied = report.unapplied,
-                "reconcile could not apply every committed block; retention proceeds, but \
-                 those blocks are not reaped this run"
-            );
-        }
-    }
-
     if args.apply {
         tracing::warn!("--apply set: expired blocks WILL be deleted");
     } else {
@@ -176,7 +154,14 @@ pub async fn run(args: Args) -> Result<()> {
             "starting retention watch loop (Ctrl-C to stop)"
         );
         loop {
-            run_pass(&store, &catalog, &cfg).await?;
+            if !args.no_reconcile {
+                if let Err(e) = reconcile_catalog(store.as_ref(), &catalog).await {
+                    tracing::warn!(error = %e, "retention watch: catalog reconcile failed; will retry next interval");
+                }
+            }
+            if let Err(e) = run_pass(&store, &catalog, &cfg).await {
+                tracing::warn!(error = %e, "retention watch: pass failed; will retry next interval");
+            }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(args.interval)) => {}
                 _ = tokio::signal::ctrl_c() => {
@@ -186,9 +171,35 @@ pub async fn run(args: Args) -> Result<()> {
             }
         }
     } else {
+        if !args.no_reconcile {
+            reconcile_catalog(store.as_ref(), &catalog).await?;
+        }
         run_pass(&store, &catalog, &cfg).await?;
     }
 
+    Ok(())
+}
+
+async fn reconcile_catalog(store: &dyn object_store::ObjectStore, catalog: &Catalog) -> Result<()> {
+    let report = catalog.reconcile_from_bucket(store).await?;
+    tracing::info!(
+        seen = report.seen,
+        inserted = report.inserted,
+        already_present = report.already_present,
+        failed = report.failed,
+        unapplied = report.unapplied,
+        "reconcile complete"
+    );
+    // Unlike compaction, retention stays safe on an incomplete catalog:
+    // it deletes only blocks it knows about, each on its own TTL, so a
+    // block it missed is merely not reaped until a later run sees it.
+    if !report.is_complete() {
+        tracing::warn!(
+            unapplied = report.unapplied,
+            "reconcile could not apply every committed block; retention proceeds, but \
+             those blocks are not reaped this run"
+        );
+    }
     Ok(())
 }
 
