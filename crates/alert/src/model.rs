@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::NotificationTargetId;
+
 pub const MONITOR_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -127,6 +129,11 @@ pub struct Monitor {
     pub execution_error: ExecutionErrorPolicy,
     pub labels: Vec<(String, String)>,
     pub annotations: Vec<(String, String)>,
+    /// Notification targets told when this monitor starts firing. Whoever was
+    /// told is also told when that incident resolves, whatever this list says
+    /// by then.
+    #[serde(default)]
+    pub notification_target_ids: Vec<NotificationTargetId>,
     #[serde(with = "crate::serde_u64")]
     pub created_at_unix_nano: u64,
     #[serde(with = "crate::serde_u64")]

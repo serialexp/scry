@@ -8,7 +8,7 @@ use sqlparser::{
 };
 use thiserror::Error;
 
-use crate::{Monitor, MONITOR_SCHEMA_VERSION};
+use crate::{Monitor, MAX_MONITOR_NOTIFICATION_TARGETS, MONITOR_SCHEMA_VERSION};
 
 pub const MAX_NAME_BYTES: usize = 256;
 pub const MAX_TARGET_ID_BYTES: usize = 64;
@@ -85,6 +85,17 @@ pub fn validate_monitor(monitor: &Monitor) -> Result<(), ValidationError> {
     }
     validate_map(&monitor.labels)?;
     validate_map(&monitor.annotations)?;
+    let targets = &monitor.notification_target_ids;
+    if targets.len() > MAX_MONITOR_NOTIFICATION_TARGETS {
+        return Err(ValidationError::Invalid("too many notification targets"));
+    }
+    if targets
+        .iter()
+        .enumerate()
+        .any(|(index, id)| targets[..index].contains(id))
+    {
+        return Err(ValidationError::Invalid("duplicate notification target"));
+    }
     if !monitor.condition.threshold.is_finite() {
         return Err(ValidationError::Invalid("threshold must be finite"));
     }
@@ -254,6 +265,7 @@ mod tests {
             execution_error: ExecutionErrorPolicy::Error,
             labels: vec![],
             annotations: vec![],
+            notification_target_ids: vec![],
             created_at_unix_nano: 1,
             updated_at_unix_nano: 1,
         }

@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     AlertState, AlertStatus, EncryptedSecretEnvelope, LogicalSecretId, Monitor, MonitorId,
-    NotificationTarget, NotificationTargetId, Observation,
+    NotificationIntent, NotificationTarget, NotificationTargetId, Observation,
 };
 
 /// Schema of rule/target/secret control records and their heads.
@@ -155,8 +155,18 @@ pub struct TransitionRecord {
     pub resumed: bool,
     pub state: AlertState,
     pub previous_transition_key: Option<String>,
-    /// Reserved atomic commit surface for the next delivery slice.
-    pub notification_intents: Vec<NotificationIntentPlaceholder>,
+    /// One intent per notified target. Embedding them makes the state head's
+    /// CAS the single commit point of the status change and its notifications.
+    pub notification_intents: Vec<NotificationIntent>,
+    /// Wall-clock commit time. The other timestamps are evaluation-slot times,
+    /// which can lag it by a whole interval, so only this one can bound a walk
+    /// back along the chain by age. Zero in records older than the field.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub created_at_unix_nano: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl TransitionRecord {
@@ -168,6 +178,7 @@ impl TransitionRecord {
             slot_id: self.slot_id,
             status: self.state.status,
             sha256: sha256_hex(&canonical_json(self)?),
+            created_at_unix_nano: self.created_at_unix_nano,
         })
     }
 }
@@ -190,13 +201,6 @@ impl From<Observation> for DurableObservation {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NotificationIntentPlaceholder {
-    pub schema_version: u32,
-    pub event_id: String,
-}
-
 /// Identity and digest of the latest [`TransitionRecord`] reachable from a
 /// state head. The object key is derived, never stored, so it cannot disagree
 /// with the fields it is built from.
@@ -208,6 +212,9 @@ pub struct TransitionRef {
     pub slot_id: u64,
     pub status: AlertStatus,
     pub sha256: String,
+    /// Copied from the record, so readers can skip an old one without a GET.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub created_at_unix_nano: u64,
 }
 
 impl TransitionRef {
@@ -236,6 +243,10 @@ pub struct StateHead {
     pub monitor_id: MonitorId,
     pub state: AlertState,
     pub latest_transition: TransitionRef,
+    /// Targets told that the current incident is firing, and so owed its
+    /// Resolved. Empty when no incident is open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_notification_targets: Vec<NotificationTargetId>,
     pub updated_at_unix_nano: u64,
 }
 
@@ -263,6 +274,9 @@ impl StateHead {
             > (self.state.monitor_revision, self.state.last_slot_id)
         {
             return Err("state head is older than its latest transition");
+        }
+        if !self.open_notification_targets.is_empty() && !self.state.is_active() {
+            return Err("state head owes notifications without an open incident");
         }
         Ok(())
     }
@@ -499,6 +513,7 @@ mod tests {
             state,
             previous_transition_key: None,
             notification_intents: vec![],
+            created_at_unix_nano: 3,
         }
     }
 
@@ -513,6 +528,7 @@ mod tests {
             // Later slots advance the head without a new transition.
             state: state(1, AlertStatus::Firing, 1, 9),
             latest_transition: transition.reference().unwrap(),
+            open_notification_targets: vec![],
             updated_at_unix_nano: 9,
         };
         head.validate("deployment", id).unwrap();
@@ -523,6 +539,13 @@ mod tests {
         let mut tampered = transition.clone();
         tampered.observation = DurableObservation::Value { value: 1.0 };
         assert!(head.verify_transition(&tampered).is_err());
+
+        let mut owed = head.clone();
+        owed.open_notification_targets = vec![NotificationTargetId::new()];
+        owed.validate("deployment", id).unwrap();
+        owed.state.status = AlertStatus::Inactive;
+        owed.latest_transition.status = AlertStatus::Inactive;
+        assert!(owed.validate("deployment", id).is_err());
 
         let mut changed_status = head.clone();
         changed_status.state.status = AlertStatus::Inactive;

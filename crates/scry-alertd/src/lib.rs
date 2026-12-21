@@ -37,6 +37,9 @@ pub use scheduler::{SchedulerConfig, MAX_CONCURRENT_EVALUATIONS};
 
 pub const TOKEN_ENV: &str = "SCRY_ALERTD_TOKEN";
 const MAX_CONTROL_REQUEST_BODY_BYTES: usize = 256 * 1024;
+/// Wall clock in Unix nanoseconds, injected so tests can control time.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 const EVALUATION_LEASE_TTL: Duration = Duration::from_secs(45);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const VALKEY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -75,6 +78,10 @@ pub struct Args {
         value_parser = clap::value_parser!(u64).range(0..=3_600)
     )]
     pub evaluation_delay: u64,
+    /// Browser base URL, such as `https://scry.example.com`. Notifications
+    /// link to `<url>/alerts?monitor=<id>`; without it they carry no link.
+    #[arg(long, value_name = "URL", env = "SCRY_PUBLIC_URL", value_parser = parse_public_url)]
+    pub public_url: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -206,6 +213,8 @@ pub async fn run(args: Args) -> Result<()> {
                 query_targets,
                 executor: Arc::new(QueryWireExecutor),
                 lease_ttl: EVALUATION_LEASE_TTL,
+                public_url: args.public_url,
+                clock: Arc::new(scheduler::unix_nanos_now),
             });
             let config = SchedulerConfig {
                 evaluation_delay: Duration::from_secs(args.evaluation_delay),
@@ -801,6 +810,20 @@ fn require_known_target<'a>(
         .ok_or_else(|| ApiError::BadRequest("unknown query target ID".into()))
 }
 
+/// Accept an absolute http(s) base URL and drop its trailing slashes.
+fn parse_public_url(value: &str) -> Result<String, String> {
+    let url = url::Url::parse(value).map_err(|error| error.to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("must be an http(s) URL without credentials, query, or fragment".into());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
 fn parse_query_targets(values: &[String]) -> Result<Vec<QueryTarget>> {
     let mut targets = Vec::with_capacity(values.len());
     for value in values {
@@ -995,6 +1018,26 @@ mod tests {
             "must exceed ingestd's default --block-max-age-secs"
         );
         assert!(Args::try_parse_from(["alert", "--evaluation-delay", "3601", "serve"]).is_err());
+    }
+
+    #[test]
+    fn public_url_is_a_bare_http_base() {
+        for (value, expected) in [
+            ("https://scry.example.com/", "https://scry.example.com"),
+            ("http://10.0.0.1:8080", "http://10.0.0.1:8080"),
+            ("https://example.com/scry//", "https://example.com/scry"),
+        ] {
+            assert_eq!(parse_public_url(value).unwrap(), expected);
+        }
+        for value in [
+            "scry.example.com",
+            "ftp://example.com",
+            "https://user:pass@example.com",
+            "https://example.com/?a=b",
+            "https://example.com/#x",
+        ] {
+            assert!(parse_public_url(value).is_err(), "{value}");
+        }
     }
 
     #[tokio::test]

@@ -5,16 +5,17 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    AlertState, AlertStatus, Monitor, MonitorId, NotificationTarget, NotificationTargetId,
-    NotificationTargetProjection,
+    outbox::OUTBOX_SCHEMA, AlertState, AlertStatus, Monitor, MonitorId, NotificationTarget,
+    NotificationTargetId, NotificationTargetProjection,
 };
 
-/// Version 3 drops the never-read `transitions` table (state heads embed the
-/// current state, so the projection keeps only `current_state`), keeps local
-/// deletion tombstones for monitors and targets, orders state by
-/// `(monitor_revision, last_slot_id)`, and stores the scheduling fields as
+/// Version 4 adds the notification outbox ([`crate::DeliveryFilter`] and
+/// friends). Version 3 dropped the never-read `transitions` table (state heads embed the
+/// current state, so the projection keeps only `current_state`), kept local
+/// deletion tombstones for monitors and targets, ordered state by
+/// `(monitor_revision, last_slot_id)`, and stored the scheduling fields as
 /// columns. Older projections are dropped and rebuilt from object storage.
-pub const ALERTS_SCHEMA_VERSION: u32 = 3;
+pub const ALERTS_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Error)]
 pub enum AlertsDbError {
@@ -34,7 +35,7 @@ pub enum AlertsDbError {
 /// `(monitor_revision, last_slot_id)` order, and a deletion leaves a local
 /// tombstone row that a stale live record cannot resurrect.
 pub struct AlertsDb {
-    conn: Connection,
+    pub(crate) conn: Connection,
     deployment_id: Uuid,
     /// Last stamped `local_seq`; see [`AlertsDb::projection_epoch`].
     local_seq: u64,
@@ -202,6 +203,11 @@ impl AlertsDb {
         )?;
         tx.execute(
             "DELETE FROM monitors WHERE monitor_id = ?1",
+            [id.0.as_bytes().as_slice()],
+        )?;
+        // Outbox events stay: they are committed notifications, not monitor state.
+        tx.execute(
+            "DELETE FROM notification_frontier WHERE monitor_id = ?1",
             [id.0.as_bytes().as_slice()],
         )?;
         tx.commit()?;
@@ -552,7 +558,7 @@ impl AlertsDb {
     }
 }
 
-const SCHEMA_V3: &str = "
+const SCHEMA: &str = "
      CREATE TABLE monitors (
        monitor_id BLOB PRIMARY KEY CHECK(length(monitor_id) = 16), revision INTEGER NOT NULL,
        deleted INTEGER NOT NULL, enabled INTEGER NOT NULL, every_seconds INTEGER NOT NULL,
@@ -582,9 +588,9 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
     if version == ALERTS_SCHEMA_VERSION {
         return Ok(());
     }
-    // The projection is a rebuildable fold of object storage, so versions 1
-    // and 2 are replaced wholesale rather than migrated row by row. Only the
-    // deployment binding is carried forward.
+    // The projection is a rebuildable fold of object storage, so older
+    // versions are replaced wholesale rather than migrated row by row. Only
+    // the deployment binding is carried forward.
     let reset = if version == 0 {
         "CREATE TABLE projection_meta (
            singleton INTEGER PRIMARY KEY CHECK(singleton = 1), deployment_id TEXT NOT NULL
@@ -593,12 +599,16 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
         "DROP TABLE IF EXISTS transitions;
          DROP TABLE IF EXISTS current_state;
          DROP TABLE IF EXISTS monitors;
-         DROP TABLE IF EXISTS notification_targets;"
+         DROP TABLE IF EXISTS notification_targets;
+         DROP TABLE IF EXISTS notification_frontier;
+         DROP TABLE IF EXISTS outbox;
+         DROP TABLE IF EXISTS delivery_results;"
     };
     conn.execute_batch(&format!(
         "BEGIN IMMEDIATE;
          {reset}
-         {SCHEMA_V3}
+         {SCHEMA}
+         {OUTBOX_SCHEMA}
          PRAGMA user_version = {ALERTS_SCHEMA_VERSION};
          COMMIT;"
     ))
@@ -692,6 +702,7 @@ mod tests {
             execution_error: ExecutionErrorPolicy::Error,
             labels: vec![],
             annotations: vec![],
+            notification_target_ids: vec![],
             created_at_unix_nano: 1,
             updated_at_unix_nano: 1,
         }
@@ -889,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_schema_two_to_three_dropping_the_transition_projection() {
+    fn older_schemas_are_rebuilt_dropping_the_transition_projection() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("alerts.sqlite");
         let deployment = Uuid::new_v4();
@@ -914,7 +925,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, ALERTS_SCHEMA_VERSION);
         let transitions: u32 = db
             .conn
             .query_row(

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ExecutionErrorPolicy, Monitor, NoDataPolicy};
+use crate::{ExecutionErrorPolicy, Monitor, NoDataPolicy, NotificationKind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +82,12 @@ impl AlertState {
         }
     }
 
+    /// Whether an incident is open: Firing, Recovering, or an outage that
+    /// interrupted either.
+    pub fn is_active(&self) -> bool {
+        self.active().is_some()
+    }
+
     /// Whether this durable state already reflects evaluating `slot_id` under
     /// monitor `revision` — or something newer.
     ///
@@ -115,6 +121,10 @@ pub struct StateChange {
     /// Recovering status the outage interrupted. The alert never resolved, so
     /// delivery must treat it as a continuation, not a new Firing.
     pub resumed: bool,
+    /// The notification this change calls for. Only the edges of an incident
+    /// notify: Recovering, outages, and resuming from either are the same
+    /// incident, and disabling a monitor deliberately sends no Resolved.
+    pub notification: Option<NotificationKind>,
 }
 
 /// Fold one observation for `slot_id` into the prior durable state.
@@ -165,6 +175,7 @@ pub fn evaluate(
                 current: prior.status,
                 transitioned: false,
                 resumed: false,
+                notification: None,
             },
         );
     }
@@ -200,6 +211,12 @@ pub fn evaluate(
         _ => None,
     };
     let transitioned = previous != Some(status);
+    let was_active = prior.is_some_and(AlertState::is_active);
+    let notification = match status {
+        AlertStatus::Firing if !was_active => Some(NotificationKind::Firing),
+        AlertStatus::Inactive if was_active => Some(NotificationKind::Resolved),
+        _ => None,
+    };
     let sequence = prior.map_or(0, |state| state.transition_sequence) + u64::from(transitioned);
     let state = AlertState {
         monitor_revision: monitor.revision,
@@ -220,6 +237,7 @@ pub fn evaluate(
             current: status,
             transitioned,
             resumed: transitioned && resumed,
+            notification,
         },
     )
 }
@@ -358,6 +376,7 @@ mod tests {
             execution_error: ExecutionErrorPolicy::KeepLast,
             labels: vec![],
             annotations: vec![],
+            notification_target_ids: vec![],
             created_at_unix_nano: 1,
             updated_at_unix_nano: 1,
         }

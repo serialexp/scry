@@ -5,6 +5,8 @@
 //! deterministic behavior those adapters share.
 
 pub mod model;
+pub mod notification;
+pub mod outbox;
 pub mod records;
 pub mod schedule;
 pub mod secret;
@@ -17,6 +19,8 @@ pub mod template;
 pub mod validation;
 
 pub use model::*;
+pub use notification::*;
+pub use outbox::*;
 pub use records::*;
 pub use schedule::*;
 pub use secret::*;

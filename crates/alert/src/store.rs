@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::{
     path::Path, Error as ObjectError, GetOptions, ObjectMeta, ObjectStore, PutPayload,
     UpdateVersion,
@@ -7,16 +7,22 @@ use object_store::{
 use serde::{de::DeserializeOwned, Serialize};
 use thiserror::Error;
 
+use uuid::Uuid;
+
 use crate::{
-    canonical_json, is_rule_revision_key, is_target_revision_key, rule_head, rule_head_key,
-    rule_mutation_receipt_key, rule_tombstone_key, secret_generation_key, secret_head_key,
-    state_head_key, target_head, target_head_key, target_mutation_receipt_key,
-    target_tombstone_key, LogicalSecretId, Monitor, MonitorId, NotificationTarget,
+    canonical_json, delivery_results_prefix, is_rule_revision_key, is_target_revision_key,
+    rule_head, rule_head_key, rule_mutation_receipt_key, rule_tombstone_key, secret_generation_key,
+    secret_head_key, state_head_key, target_head, target_head_key, target_mutation_receipt_key,
+    target_tombstone_key, DeliveryResult, LogicalSecretId, Monitor, MonitorId, NotificationTarget,
     NotificationTargetId, RuleHead, RuleMutationReceipt, RuleTombstone, SecretGenerationRecord,
     SecretHead, StateHead, TargetHead, TargetMutationReceipt, TargetTombstone, TransitionRecord,
+    TransitionRef, DELIVERY_RESULT_SCHEMA_VERSION, STATE_RECORD_SCHEMA_VERSION,
 };
 
 pub const MAX_CONTROL_OBJECT_BYTES: u64 = 1024 * 1024;
+/// Results read for one event. At most eight attempts are scheduled; only
+/// workers that lose their lease mid-send can add a few more.
+pub const MAX_DELIVERY_RESULTS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum AlertStoreError {
@@ -260,14 +266,30 @@ impl<'a> AlertStore<'a> {
                 message: "target head does not name one of its revisions",
             });
         }
+        self.read_pinned_target(head.target_id, head.revision, &head.revision_key)
+            .await
+    }
+
+    /// Read an exact target revision pinned by a head or a notification
+    /// intent, whether or not it is still current.
+    pub async fn read_pinned_target(
+        &self,
+        id: NotificationTargetId,
+        revision: u64,
+        revision_key: &str,
+    ) -> Result<Versioned<NotificationTarget>, AlertStoreError> {
+        let corrupt = |message| AlertStoreError::Corrupt {
+            path: revision_key.to_owned(),
+            message,
+        };
+        if !is_target_revision_key(id, revision_key) {
+            return Err(corrupt("key is not a revision of its notification target"));
+        }
         let target = self
-            .read_versioned::<NotificationTarget>(&head.revision_key)
+            .read_versioned::<NotificationTarget>(revision_key)
             .await?;
-        if target.value.id != head.target_id || target.value.revision != head.revision {
-            return Err(AlertStoreError::Corrupt {
-                path: head.revision_key.clone(),
-                message: "target revision does not match its head",
-            });
+        if target.value.id != id || target.value.revision != revision {
+            return Err(corrupt("target revision does not match its reference"));
         }
         Ok(target)
     }
@@ -446,6 +468,96 @@ impl<'a> AlertStore<'a> {
         head.verify_transition(&transition.value)
             .map_err(|message| AlertStoreError::Corrupt { path: key, message })?;
         Ok(transition)
+    }
+
+    /// Read a transition of `monitor_id` by key alone (a `previous_transition_key`
+    /// or a create collision), checking that the record belongs at that key.
+    pub async fn read_transition(
+        &self,
+        monitor_id: MonitorId,
+        deployment_id: &str,
+        key: &str,
+    ) -> Result<(TransitionRecord, TransitionRef), AlertStoreError> {
+        let record = self.read_versioned::<TransitionRecord>(key).await?.value;
+        let reference = record.reference()?;
+        if record.schema_version != STATE_RECORD_SCHEMA_VERSION
+            || record.deployment_id != deployment_id
+            || record.monitor_id != monitor_id
+            || record.monitor_revision != record.state.monitor_revision
+            || record.slot_id != record.state.last_slot_id
+            || reference.key(monitor_id) != key
+        {
+            return Err(AlertStoreError::Corrupt {
+                path: key.to_owned(),
+                message: "transition record does not match its key",
+            });
+        }
+        Ok((record, reference))
+    }
+
+    /// Read a transition by reference and verify its digest.
+    pub async fn read_referenced_transition(
+        &self,
+        monitor_id: MonitorId,
+        deployment_id: &str,
+        reference: &TransitionRef,
+    ) -> Result<TransitionRecord, AlertStoreError> {
+        let key = reference.key(monitor_id);
+        let (record, found) = self
+            .read_transition(monitor_id, deployment_id, &key)
+            .await?;
+        if found != *reference {
+            return Err(AlertStoreError::Corrupt {
+                path: key,
+                message: "transition record does not match its reference",
+            });
+        }
+        Ok(record)
+    }
+
+    pub async fn record_delivery_result(
+        &self,
+        result: &DeliveryResult,
+    ) -> Result<(), AlertStoreError> {
+        self.create_identical(&result.key(), result).await
+    }
+
+    /// Every durable result of one event, oldest first, with the number of
+    /// invalid records skipped. Skipping one can at worst repeat a delivery,
+    /// which at-least-once permits; failing on it would strand the event.
+    pub async fn list_delivery_results(
+        &self,
+        event_id: Uuid,
+    ) -> Result<(Vec<DeliveryResult>, usize), AlertStoreError> {
+        let prefix = delivery_results_prefix(event_id);
+        let mut keys: Vec<String> = self
+            .store
+            .list(Some(&Path::from(prefix.as_str())))
+            .take(MAX_DELIVERY_RESULTS)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .map_err(|source| AlertStoreError::Object {
+                path: prefix,
+                source,
+            })?;
+        keys.sort_unstable();
+        let mut results = Vec::with_capacity(keys.len());
+        let mut skipped = 0;
+        for key in keys {
+            match self.read_versioned::<DeliveryResult>(&key).await {
+                Ok(result)
+                    if result.value.schema_version == DELIVERY_RESULT_SCHEMA_VERSION
+                        && result.value.event_id == event_id
+                        && result.value.key() == key =>
+                {
+                    results.push(result.value);
+                }
+                Err(error) if error.is_transient() => return Err(error),
+                Ok(_) | Err(_) => skipped += 1,
+            }
+        }
+        Ok((results, skipped))
     }
 
     /// Create-if-absent an auxiliary immutable record. Identical bytes already
@@ -676,6 +788,7 @@ mod tests {
             execution_error: ExecutionErrorPolicy::Error,
             labels: vec![],
             annotations: vec![],
+            notification_target_ids: vec![],
             created_at_unix_nano: 1,
             updated_at_unix_nano: revision,
         }
@@ -729,12 +842,14 @@ mod tests {
             state: state.clone(),
             previous_transition_key: None,
             notification_intents: vec![],
+            created_at_unix_nano: 0,
         };
         let head = StateHead {
             schema_version: STATE_RECORD_SCHEMA_VERSION,
             deployment_id: DEPLOYMENT.into(),
             monitor_id: rule.id,
             latest_transition: record.reference().unwrap(),
+            open_notification_targets: vec![],
             updated_at_unix_nano: state.last_slot_id,
             state,
         };

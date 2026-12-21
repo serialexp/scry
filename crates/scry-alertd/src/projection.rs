@@ -19,11 +19,13 @@ use anyhow::{Context, Result};
 use futures::StreamExt;
 use object_store::{path::Path as ObjectPath, ObjectStore};
 use scry_alert::{
-    validate_monitor, AlertState, AlertStore, AlertStoreError, AlertsDb, LocalRevision, Monitor,
-    MonitorId, NotificationTarget, NotificationTargetId,
+    validate_monitor, AlertStore, AlertStoreError, AlertsDb, LocalRevision, Monitor, MonitorId,
+    NotificationTarget, NotificationTargetId, StateHead,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+use crate::scheduler::unix_nanos_now;
 
 const RULES_PREFIX: &str = "_scry/alerts/v1/rules/";
 const TARGETS_PREFIX: &str = "_scry/alerts/v1/targets/";
@@ -35,6 +37,11 @@ const CHUNK: usize = 256;
 const CONCURRENT_READS: usize = 16;
 const TRANSIENT_ATTEMPTS: u32 = 3;
 const RETRY_BACKOFF: Duration = Duration::from_millis(100);
+/// How far back notification deliveries are projected and listed.
+pub const DELIVERY_HISTORY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How long after a deletion its state head is still re-read: an evaluation
+/// that had already passed its rule check may commit one last transition.
+const DELETION_SETTLE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ProjectionReport {
@@ -74,13 +81,17 @@ impl ProjectionReport {
 
 enum Loaded<T> {
     /// `record` is `None` when the local projection already has this revision.
+    /// `state` is only ever set for monitors.
     Live {
         record: Option<T>,
-        state: Option<AlertState>,
+        state: Option<Box<StateHead>>,
     },
     Deleted {
         revision: u64,
         deleted_at_unix_nano: u64,
+        /// Read only while notifications committed before the deletion may
+        /// still need delivering or listing.
+        state: Option<Box<StateHead>>,
     },
     /// No durable head (never published or lost): not part of the listing.
     Absent,
@@ -172,16 +183,21 @@ pub async fn reconcile_monitors(
                     if let Some(monitor) = record {
                         db.fold_rule(&monitor)?;
                     }
-                    if let Some(state) = state {
-                        db.fold_state(id, &state)?;
+                    if let Some(head) = state {
+                        db.fold_state(id, &head.state)?;
+                        db.fold_frontier(id, &head.latest_transition)?;
                     }
                 }
                 Loaded::Deleted {
                     revision,
                     deleted_at_unix_nano,
+                    state,
                 } => {
                     report.deleted += 1;
                     db.tombstone_monitor(id, revision, deleted_at_unix_nano)?;
+                    if let Some(head) = state {
+                        db.fold_frontier(id, &head.latest_transition)?;
+                    }
                 }
                 Loaded::Quarantined(reason) => {
                     report.quarantined += 1;
@@ -227,9 +243,17 @@ async fn load_monitor(
         Err(error) => return Err(error),
     };
     if head.deleted {
+        let age = Duration::from_nanos(unix_nanos_now().saturating_sub(head.updated_at_unix_nano));
+        let folded = local.is_some_and(|local| local.deleted);
+        let state = if age < DELETION_SETTLE || (!folded && age < DELIVERY_HISTORY) {
+            read_state(alert_store, id, deployment_id).await?
+        } else {
+            None
+        };
         return Ok(Loaded::Deleted {
             revision: head.revision,
             deleted_at_unix_nano: head.updated_at_unix_nano,
+            state,
         });
     }
     let have_revision =
@@ -243,11 +267,17 @@ async fn load_monitor(
         }
         Some(monitor)
     };
-    let state = alert_store
-        .read_state_head(id, deployment_id)
-        .await?
-        .map(|head| head.value.state);
+    let state = read_state(alert_store, id, deployment_id).await?;
     Ok(Loaded::Live { record, state })
+}
+
+async fn read_state(
+    alert_store: &AlertStore<'_>,
+    id: MonitorId,
+    deployment_id: &str,
+) -> Result<Option<Box<StateHead>>, AlertStoreError> {
+    let head = alert_store.read_state_head(id, deployment_id).await?;
+    Ok(head.map(|head| Box::new(head.value)))
 }
 
 pub async fn reconcile_targets(
@@ -289,6 +319,7 @@ pub async fn reconcile_targets(
                 Loaded::Deleted {
                     revision,
                     deleted_at_unix_nano,
+                    ..
                 } => {
                     report.deleted += 1;
                     db.tombstone_notification_target(id, revision, deleted_at_unix_nano)?;
@@ -338,6 +369,7 @@ async fn load_target(
         return Ok(Loaded::Deleted {
             revision: head.revision,
             deleted_at_unix_nano: head.updated_at_unix_nano,
+            state: None,
         });
     }
     if local.is_some_and(|local| !local.deleted && local.revision >= head.revision) {
@@ -418,6 +450,7 @@ mod tests {
             execution_error: ExecutionErrorPolicy::Error,
             labels: vec![],
             annotations: vec![],
+            notification_target_ids: vec![],
             created_at_unix_nano: 1,
             updated_at_unix_nano: 1,
         }

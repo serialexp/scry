@@ -6,8 +6,9 @@ use async_trait::async_trait;
 use object_store::ObjectStore;
 use scry_alert::{
     evaluate, validate_monitor, AlertState, AlertStore, AlertStoreError, AlertsDb,
-    DurableObservation, Monitor, MonitorId, Observation, RuleHead, StateHead, TransitionRecord,
-    Versioned, STATE_RECORD_SCHEMA_VERSION,
+    DurableObservation, IntentContext, Monitor, MonitorId, NotificationIntent, NotificationKind,
+    NotificationTarget, NotificationTargetId, Observation, RuleHead, StateHead, TransitionRecord,
+    TransitionRef, Versioned, STATE_RECORD_SCHEMA_VERSION,
 };
 use scry_cluster::{LeaseGuard, LeaseProvider};
 use scry_query::client::{
@@ -15,7 +16,7 @@ use scry_query::client::{
 };
 use tokio::sync::Mutex;
 
-use crate::QueryTarget;
+use crate::{Clock, QueryTarget};
 
 /// Executes a monitor's scalar query for one slot window.
 ///
@@ -137,6 +138,18 @@ pub struct EvaluationContext {
     pub query_targets: Arc<Vec<QueryTarget>>,
     pub executor: Arc<dyn ScalarExecutor>,
     pub lease_ttl: Duration,
+    /// Browser base URL without a trailing slash, for links in notifications.
+    pub public_url: Option<String>,
+    pub clock: Clock,
+}
+
+impl EvaluationContext {
+    fn monitor_url(&self, id: MonitorId) -> String {
+        self.public_url
+            .as_ref()
+            .map(|base| format!("{base}/alerts?monitor={id}"))
+            .unwrap_or_default()
+    }
 }
 
 /// What happened to one requested slot.
@@ -209,6 +222,9 @@ pub async fn evaluate_monitor_slot<L: LeaseProvider>(
 /// Design steps 2–7: re-read durable rule and state *before* querying, so a
 /// stale, deleted, or already-covered slot never costs a query; then query,
 /// compute, recheck revision and fence, and commit metadata-last.
+///
+/// Notification intents are part of the transition they announce, so they are
+/// durable exactly when the status change is, before anything is sent.
 async fn evaluate_under_guard(
     fence: &dyn scry_block::Fence,
     context: &EvaluationContext,
@@ -230,11 +246,11 @@ async fn evaluate_under_guard(
     if let Some(head) = &prior_head {
         let state = &head.value.state;
         if state.monitor_revision > monitor.revision {
-            fold_state(context, monitor.id, state).await?;
+            fold_head(context, &head.value).await?;
             return Ok(SlotOutcome::Superseded);
         }
         if state.covers(monitor.revision, slot_id) {
-            fold_state(context, monitor.id, state).await?;
+            fold_head(context, &head.value).await?;
             return Ok(SlotOutcome::AlreadyCovered(state.clone()));
         }
     }
@@ -261,14 +277,30 @@ async fn evaluate_under_guard(
         Observation::NoData
     };
 
-    let prior_state = prior_head.as_ref().map(|head| &head.value.state);
+    let prior = prior_head.as_ref().map(|head| &head.value);
     let (next, change) = evaluate(
         monitor,
-        prior_state,
+        prior.map(|head| &head.state),
         observation.clone(),
         slot_id,
         slot_end_unix_nano,
     );
+    // Reads come before the fence check, which then directly precedes the
+    // commit. A target that cannot be read right now fails the evaluation: the
+    // slot is retried, where committing would silently drop a notification.
+    let recipients = match change.notification {
+        Some(NotificationKind::Firing) => monitor.notification_target_ids.as_slice(),
+        Some(NotificationKind::Resolved) => {
+            prior.map_or(&[][..], |head| head.open_notification_targets.as_slice())
+        }
+        None => &[],
+    };
+    let recipients = futures::future::try_join_all(
+        recipients
+            .iter()
+            .map(|id| read_recipient(&alert_store, monitor.id, *id)),
+    )
+    .await?;
 
     fence
         .check()
@@ -277,45 +309,67 @@ async fn evaluate_under_guard(
         return Ok(SlotOutcome::Superseded);
     }
 
-    let transition = change.transitioned.then(|| TransitionRecord {
-        schema_version: STATE_RECORD_SCHEMA_VERSION,
-        deployment_id: context.deployment_id.clone(),
-        monitor_id: monitor.id,
-        monitor_revision: monitor.revision,
-        slot_id,
-        evaluated_at_unix_nano: slot_end_unix_nano,
-        observation: DurableObservation::from(observation),
-        previous_status: change.previous,
-        resumed: change.resumed,
-        state: next.clone(),
-        previous_transition_key: prior_head
-            .as_ref()
-            .map(|head| head.value.latest_transition.key(monitor.id)),
-        notification_intents: vec![],
+    let transition = change.transitioned.then(|| {
+        let created_at_unix_nano = (context.clock)();
+        let scry_url = context.monitor_url(monitor.id);
+        let notification_intents = change.notification.map_or_else(Vec::new, |kind| {
+            let intents = IntentContext {
+                deployment_id: &context.deployment_id,
+                monitor,
+                transition_sequence: next.transition_sequence,
+                kind,
+                status: next.status,
+                value: match &observation {
+                    Observation::Value(value) => Some(*value),
+                    Observation::NoData | Observation::Error { .. } => None,
+                },
+                scry_url: &scry_url,
+                created_at_unix_nano,
+            };
+            recipients
+                .iter()
+                .flatten()
+                .map(|recipient| recipient.intent(&intents))
+                .collect()
+        });
+        TransitionRecord {
+            schema_version: STATE_RECORD_SCHEMA_VERSION,
+            deployment_id: context.deployment_id.clone(),
+            monitor_id: monitor.id,
+            monitor_revision: monitor.revision,
+            slot_id,
+            evaluated_at_unix_nano: slot_end_unix_nano,
+            observation: DurableObservation::from(observation),
+            previous_status: change.previous,
+            resumed: change.resumed,
+            state: next.clone(),
+            previous_transition_key: prior.map(|head| head.latest_transition.key(monitor.id)),
+            notification_intents,
+            created_at_unix_nano,
+        }
     });
-    let latest_transition = match (&transition, &prior_head) {
-        (Some(record), _) => record.reference().map_err(AlertStoreError::from)?,
-        (None, Some(head)) => head.value.latest_transition.clone(),
-        (None, None) => {
-            return Err(anyhow::anyhow!("a first state must be a transition").into());
+    let expected = prior_head.as_ref().map(|head| head.version.clone());
+    let commit = match transition {
+        Some(record) => Commit::transition(context, prior, record)?,
+        None => {
+            let prior =
+                prior.ok_or_else(|| anyhow::anyhow!("a first state must be a transition"))?;
+            Commit::unchanged(context, prior, next)
         }
     };
-    let head = StateHead {
-        schema_version: STATE_RECORD_SCHEMA_VERSION,
-        deployment_id: context.deployment_id.clone(),
-        monitor_id: monitor.id,
-        state: next.clone(),
-        latest_transition,
-        updated_at_unix_nano: slot_end_unix_nano,
+    let result = commit.write(&alert_store, expected.clone()).await;
+    let (commit, result) = match (result, &commit.transition) {
+        // An earlier attempt at this slot wrote its transition but not the
+        // head. It is as valid as this one and immutable, so finish it.
+        (Err(AlertStoreError::Collision { .. }), Some((record, reference))) => {
+            let staged = adopt_staged_transition(&alert_store, record, reference).await?;
+            let commit = Commit::transition(context, prior, staged)?;
+            let result = commit.write(&alert_store, expected).await;
+            (commit, result)
+        }
+        (result, _) => (commit, result),
     };
-    match alert_store
-        .commit_state(
-            &head,
-            transition.as_ref(),
-            prior_head.map(|head| head.version),
-        )
-        .await
-    {
+    match result {
         Ok(()) => {}
         Err(AlertStoreError::Conflict { .. }) => {
             // A concurrent writer advanced the head (only possible after a
@@ -324,14 +378,166 @@ async fn evaluate_under_guard(
                 .read_state_head(monitor.id, &context.deployment_id)
                 .await?
             {
-                fold_state(context, monitor.id, &winner.value.state).await?;
+                fold_head(context, &winner.value).await?;
             }
             return Ok(SlotOutcome::Superseded);
         }
         Err(error) => return Err(error.into()),
     }
-    fold_state(context, monitor.id, &next).await?;
-    Ok(SlotOutcome::Committed(next))
+    let mut db = context.db.lock().await;
+    db.fold_state(monitor.id, &commit.head.state)?;
+    if let Some((record, reference)) = &commit.transition {
+        db.fold_transition(record, reference)?;
+    }
+    drop(db);
+    Ok(SlotOutcome::Committed(commit.head.state))
+}
+
+/// One state-head advance and the transition it publishes, if any.
+struct Commit {
+    head: StateHead,
+    transition: Option<(TransitionRecord, TransitionRef)>,
+}
+
+impl Commit {
+    fn unchanged(context: &EvaluationContext, prior: &StateHead, state: AlertState) -> Self {
+        Self {
+            head: StateHead {
+                updated_at_unix_nano: state.last_evaluated_at_unix_nano,
+                state,
+                deployment_id: context.deployment_id.clone(),
+                ..prior.clone()
+            },
+            transition: None,
+        }
+    }
+
+    fn transition(
+        context: &EvaluationContext,
+        prior: Option<&StateHead>,
+        record: TransitionRecord,
+    ) -> Result<Self, EvaluationError> {
+        let reference = record.reference().map_err(AlertStoreError::from)?;
+        let firing: Vec<_> = record
+            .notification_intents
+            .iter()
+            .filter(|intent| intent.kind == NotificationKind::Firing)
+            .map(|intent| intent.target_id)
+            .collect();
+        let open_notification_targets = if !record.state.is_active() {
+            Vec::new()
+        } else if firing.is_empty() {
+            // Still the same incident, or one that nobody was told about.
+            prior.map_or_else(Vec::new, |head| head.open_notification_targets.clone())
+        } else {
+            firing
+        };
+        Ok(Self {
+            head: StateHead {
+                schema_version: STATE_RECORD_SCHEMA_VERSION,
+                deployment_id: context.deployment_id.clone(),
+                monitor_id: record.monitor_id,
+                state: record.state.clone(),
+                latest_transition: reference.clone(),
+                open_notification_targets,
+                updated_at_unix_nano: record.evaluated_at_unix_nano,
+            },
+            transition: Some((record, reference)),
+        })
+    }
+
+    async fn write(
+        &self,
+        alert_store: &AlertStore<'_>,
+        expected: Option<object_store::UpdateVersion>,
+    ) -> Result<(), AlertStoreError> {
+        let record = self.transition.as_ref().map(|(record, _)| record);
+        alert_store.commit_state(&self.head, record, expected).await
+    }
+}
+
+/// The transition already stored at `ours`' key, if it continues the same
+/// prior state. The two can only differ in what they observed and when.
+async fn adopt_staged_transition(
+    alert_store: &AlertStore<'_>,
+    ours: &TransitionRecord,
+    reference: &TransitionRef,
+) -> Result<TransitionRecord, EvaluationError> {
+    let key = reference.key(ours.monitor_id);
+    let (staged, _) = alert_store
+        .read_transition(ours.monitor_id, &ours.deployment_id, &key)
+        .await?;
+    if staged.previous_transition_key != ours.previous_transition_key
+        || staged.previous_status != ours.previous_status
+    {
+        return Err(anyhow::anyhow!("transition `{key}` does not follow the current state").into());
+    }
+    tracing::info!(monitor_id = %ours.monitor_id, slot = ours.slot_id, "finishing an interrupted alert transition");
+    Ok(staged)
+}
+
+/// A target to notify, as its durable head currently defines it.
+enum Recipient {
+    Target(Box<NotificationTarget>, String),
+    /// The head is valid but the revision it names is not.
+    Unreadable {
+        id: NotificationTargetId,
+        revision: u64,
+        revision_key: String,
+    },
+}
+
+impl Recipient {
+    fn intent(&self, context: &IntentContext<'_>) -> NotificationIntent {
+        match self {
+            Self::Target(target, revision_key) => context.intent(target, revision_key),
+            Self::Unreadable {
+                id,
+                revision,
+                revision_key,
+            } => context.unreadable_target_intent(*id, *revision, revision_key),
+        }
+    }
+}
+
+/// `None` when there is nothing to address an intent to: the target was
+/// deleted, or its head is corrupt.
+async fn read_recipient(
+    alert_store: &AlertStore<'_>,
+    monitor_id: MonitorId,
+    id: NotificationTargetId,
+) -> Result<Option<Recipient>, AlertStoreError> {
+    let head = match alert_store.read_target_head(id).await {
+        Ok(head) => head.value,
+        Err(error) if error.is_transient() => return Err(error),
+        Err(error) => {
+            tracing::error!(%monitor_id, target_id = %id, error = %error, "notification target is unusable; not notifying it");
+            return Ok(None);
+        }
+    };
+    if head.deleted {
+        tracing::warn!(%monitor_id, target_id = %id, "monitor selects a deleted notification target; not notifying it");
+        return Ok(None);
+    }
+    let reason = match alert_store.read_target_revision(&head).await {
+        Ok(target) => match target.value.validate() {
+            Ok(()) => {
+                return Ok(Some(Recipient::Target(
+                    Box::new(target.value),
+                    head.revision_key,
+                )))
+            }
+            Err(error) => error.to_string(),
+        },
+        Err(error) if error.is_transient() => return Err(error),
+        Err(error) => error.to_string(),
+    };
+    tracing::error!(%monitor_id, target_id = %id, reason, "notification target revision is invalid; its notification will fail");
+    Ok(Some(Recipient::Unreadable {
+        id,
+        revision: head.revision,
+        revision_key: head.revision_key,
+    }))
 }
 
 /// Whether `monitor`'s revision is still the durable current revision. A
@@ -377,11 +583,9 @@ async fn rule_is_current(
     Ok(false)
 }
 
-async fn fold_state(
-    context: &EvaluationContext,
-    id: MonitorId,
-    state: &AlertState,
-) -> Result<(), EvaluationError> {
-    context.db.lock().await.fold_state(id, state)?;
+async fn fold_head(context: &EvaluationContext, head: &StateHead) -> Result<(), EvaluationError> {
+    let mut db = context.db.lock().await;
+    db.fold_state(head.monitor_id, &head.state)?;
+    db.fold_frontier(head.monitor_id, &head.latest_transition)?;
     Ok(())
 }

@@ -37,6 +37,7 @@ fn monitor() -> Monitor {
         execution_error: ExecutionErrorPolicy::Error,
         labels: vec![],
         annotations: vec![],
+        notification_target_ids: vec![],
         created_at_unix_nano: 1,
         updated_at_unix_nano: 1,
     }

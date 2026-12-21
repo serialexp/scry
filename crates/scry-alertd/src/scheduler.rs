@@ -416,6 +416,7 @@ mod tests {
             execution_error: ExecutionErrorPolicy::Error,
             labels: vec![],
             annotations: vec![],
+            notification_target_ids: vec![],
             created_at_unix_nano: 1,
             updated_at_unix_nano: 1,
         }
@@ -446,6 +447,8 @@ mod tests {
             }]),
             executor,
             lease_ttl: Duration::from_secs(5),
+            public_url: None,
+            clock: Arc::new(unix_nanos_now),
         });
         Scheduler::new(
             context,

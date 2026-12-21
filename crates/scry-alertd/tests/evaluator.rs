@@ -9,11 +9,13 @@ use std::{
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
-use object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStore};
+use object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStore, ObjectStoreExt};
 use scry_alert::{
-    AlertStatus, AlertStore, AlertsDb, Comparator, ExecutionErrorPolicy, Monitor, MonitorId,
-    NoDataPolicy, Observation, RuleTombstone, ScalarCondition, ScalarQuery, Signal,
-    ALERT_RECORD_SCHEMA_VERSION, MONITOR_SCHEMA_VERSION,
+    AlertStatus, AlertStore, AlertsDb, BuiltInTargetFormat, Comparator, DeliveryFilter,
+    ExecutionErrorPolicy, IntentBody, LogicalSecretId, Monitor, MonitorId, NoDataPolicy,
+    NotificationKind, NotificationTarget, NotificationTargetId, NotificationTargetKind,
+    Observation, RuleTombstone, ScalarCondition, ScalarQuery, Signal, StateHead, TargetFormat,
+    TargetTombstone, TransitionRecord, ALERT_RECORD_SCHEMA_VERSION, MONITOR_SCHEMA_VERSION,
 };
 use scry_alertd::{
     evaluate_monitor_slot, EvaluationContext, QueryTarget, ScalarExecutor, SlotOutcome,
@@ -23,6 +25,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const S: u64 = 1_000_000_000;
+const CREATED_AT: u64 = 1_800_000_000 * S;
 
 /// Replays scripted observations and counts queries.
 #[derive(Default)]
@@ -78,6 +81,7 @@ fn monitor(enabled: bool) -> Monitor {
         execution_error: ExecutionErrorPolicy::Error,
         labels: vec![],
         annotations: vec![],
+        notification_target_ids: vec![],
         created_at_unix_nano: 1,
         updated_at_unix_nano: 1,
     }
@@ -114,6 +118,8 @@ impl Harness {
             }]),
             executor: executor.clone(),
             lease_ttl: Duration::from_secs(5),
+            public_url: Some("https://scry.example".into()),
+            clock: Arc::new(|| CREATED_AT),
         };
         Self {
             store,
@@ -348,4 +354,264 @@ async fn an_interval_change_keeps_evaluating_and_the_old_revision_cannot_write()
     );
     assert_eq!(harness.projected_state(original.id).await, Some(after));
     assert_eq!(harness.executor.calls(), 2);
+}
+
+fn target(name: &str) -> NotificationTarget {
+    NotificationTarget {
+        schema_version: ALERT_RECORD_SCHEMA_VERSION,
+        id: NotificationTargetId::new(),
+        revision: 1,
+        name: name.into(),
+        enabled: true,
+        kind: NotificationTargetKind::GenericWebhook {
+            url: "https://example.com/hook".into(),
+            headers: vec![],
+        },
+        format: TargetFormat::BuiltIn {
+            format: BuiltInTargetFormat::GenericJson,
+        },
+        timeout_millis: 1_000,
+        logical_secret_id: LogicalSecretId::new(),
+        secret_generation: 1,
+        created_at_unix_nano: 1,
+        updated_at_unix_nano: 1,
+    }
+}
+
+impl Harness {
+    async fn save_target(&self, target: &NotificationTarget) {
+        AlertStore::new(self.store.as_ref())
+            .create_target_revision(target, &Uuid::new_v4().to_string(), None)
+            .await
+            .unwrap();
+    }
+
+    async fn head(&self, id: MonitorId) -> StateHead {
+        AlertStore::new(self.store.as_ref())
+            .read_state_head(id, &self.deployment)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+    }
+
+    /// Evaluate `value` at `slot` and return the transition it published.
+    async fn observe(&self, monitor: &Monitor, slot: u64, value: f64) -> Option<TransitionRecord> {
+        let before = self.transition_count(monitor.id).await;
+        self.executor.push(Observation::Value(value));
+        committed(self.evaluate(monitor, slot).await);
+        if self.transition_count(monitor.id).await == before {
+            return None;
+        }
+        let head = self.head(monitor.id).await;
+        let transition = AlertStore::new(self.store.as_ref())
+            .read_latest_transition(&head)
+            .await
+            .unwrap();
+        Some(transition.value)
+    }
+}
+
+fn recipients(record: &TransitionRecord, kind: NotificationKind) -> Vec<NotificationTargetId> {
+    assert!(record
+        .notification_intents
+        .iter()
+        .all(|intent| intent.kind == kind));
+    record
+        .notification_intents
+        .iter()
+        .map(|intent| intent.target_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_incident_notifies_once_per_edge_and_resolves_whom_it_fired_at() {
+    let (pager, chat) = (target("pager"), target("chat"));
+    let mut rule = monitor(true);
+    rule.recover_for_seconds = 60;
+    rule.notification_target_ids = vec![pager.id];
+    let harness = Harness::new(&rule).await;
+    harness.save_target(&pager).await;
+    harness.save_target(&chat).await;
+
+    let quiet = harness.observe(&rule, 1, 1.0).await.unwrap();
+    assert!(quiet.notification_intents.is_empty());
+
+    let firing = harness.observe(&rule, 2, 20.0).await.unwrap();
+    assert_eq!(recipients(&firing, NotificationKind::Firing), [pager.id]);
+    let intent = &firing.notification_intents[0];
+    assert_eq!(intent.created_at_unix_nano, CREATED_AT);
+    let IntentBody::Rendered { json } = &intent.body else {
+        panic!("unrenderable: {intent:?}");
+    };
+    let body: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(body["value"], "20");
+    assert_eq!(body["event_id"], intent.event_id.to_string());
+    assert_eq!(
+        body["scry_url"],
+        format!("https://scry.example/alerts?monitor={}", rule.id)
+    );
+    assert_eq!(
+        harness.head(rule.id).await.open_notification_targets,
+        [pager.id]
+    );
+
+    // Mid-incident the selection changes; the open incident keeps its audience.
+    rule.revision = 2;
+    rule.notification_target_ids = vec![chat.id];
+    AlertStore::new(harness.store.as_ref())
+        .create_rule_revision(&rule, &Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    harness.db.lock().await.fold_rule(&rule).unwrap();
+    let recovering = harness.observe(&rule, 3, 1.0).await.unwrap();
+    assert_eq!(recovering.state.status, AlertStatus::Recovering);
+    assert!(recovering.notification_intents.is_empty());
+    let again = harness.observe(&rule, 4, 20.0).await.unwrap();
+    assert!(again.notification_intents.is_empty(), "same incident");
+    harness.observe(&rule, 5, 1.0).await.unwrap();
+    let resolved = harness.observe(&rule, 6, 1.0).await.unwrap();
+    assert_eq!(resolved.state.status, AlertStatus::Inactive);
+    assert_eq!(
+        recipients(&resolved, NotificationKind::Resolved),
+        [pager.id]
+    );
+    assert_eq!(
+        resolved.notification_intents[0].notification_id,
+        intent.notification_id
+    );
+    assert!(harness
+        .head(rule.id)
+        .await
+        .open_notification_targets
+        .is_empty());
+
+    // The next incident uses the new selection.
+    let next = harness.observe(&rule, 7, 20.0).await.unwrap();
+    assert_eq!(recipients(&next, NotificationKind::Firing), [chat.id]);
+
+    // Everything committed is already in the local outbox.
+    let outbox = harness
+        .db
+        .lock()
+        .await
+        .list_deliveries(DeliveryFilter::Monitor(rule.id), None, 10)
+        .unwrap();
+    assert_eq!(outbox.len(), 3);
+    assert!(harness
+        .db
+        .lock()
+        .await
+        .frontier_gaps(None, 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn deleted_targets_are_skipped_and_disabled_or_corrupt_ones_are_not() {
+    let (deleted, mut disabled, corrupt) = (target("deleted"), target("off"), target("corrupt"));
+    disabled.enabled = false;
+    let mut rule = monitor(true);
+    rule.notification_target_ids = vec![deleted.id, disabled.id, corrupt.id];
+    let harness = Harness::new(&rule).await;
+    let alerts = AlertStore::new(harness.store.as_ref());
+    for target in [&deleted, &disabled, &corrupt] {
+        harness.save_target(target).await;
+    }
+    let head = alerts.read_target_head(deleted.id).await.unwrap();
+    alerts
+        .tombstone_target(
+            &TargetTombstone {
+                schema_version: ALERT_RECORD_SCHEMA_VERSION,
+                target_id: deleted.id,
+                revision: 1,
+                command_id: Uuid::new_v4().to_string(),
+                deleted_at_unix_nano: 2,
+            },
+            head.version,
+        )
+        .await
+        .unwrap();
+    let head = alerts.read_target_head(corrupt.id).await.unwrap().value;
+    harness
+        .store
+        .put_opts(
+            &ObjectPath::from(head.revision_key.as_str()),
+            "{".into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let firing = harness.observe(&rule, 1, 20.0).await.unwrap();
+    assert_eq!(
+        recipients(&firing, NotificationKind::Firing),
+        [disabled.id, corrupt.id]
+    );
+    assert!(matches!(
+        &firing.notification_intents[1].body,
+        IntentBody::Unrenderable { error_class } if error_class == "target_revision_corrupt"
+    ));
+}
+
+#[tokio::test]
+async fn disabling_a_firing_monitor_owes_nobody_a_resolved() {
+    let pager = target("pager");
+    let mut rule = monitor(true);
+    rule.notification_target_ids = vec![pager.id];
+    let harness = Harness::new(&rule).await;
+    harness.save_target(&pager).await;
+    harness.observe(&rule, 1, 20.0).await.unwrap();
+
+    rule.revision = 2;
+    rule.enabled = false;
+    AlertStore::new(harness.store.as_ref())
+        .create_rule_revision(&rule, &Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    harness.db.lock().await.fold_rule(&rule).unwrap();
+    let state = committed(harness.evaluate(&rule, 2).await);
+    assert_eq!(state.status, AlertStatus::Disabled);
+    let head = harness.head(rule.id).await;
+    assert!(head.open_notification_targets.is_empty());
+    let record = AlertStore::new(harness.store.as_ref())
+        .read_latest_transition(&head)
+        .await
+        .unwrap();
+    assert!(record.value.notification_intents.is_empty());
+}
+
+/// A crash after the transition was written but before the head advanced. The
+/// retry observes another value at another time, so it cannot rewrite those
+/// immutable bytes; it must finish the staged transition instead.
+#[tokio::test]
+async fn an_interrupted_transition_is_finished_by_the_retry() {
+    let pager = target("pager");
+    let mut rule = monitor(true);
+    rule.notification_target_ids = vec![pager.id];
+    let harness = Harness::new(&rule).await;
+    harness.save_target(&pager).await;
+    let staged = harness.observe(&rule, 1, 20.0).await.unwrap();
+    let head = ObjectPath::from(scry_alert::state_head_key(rule.id));
+    harness.store.delete(&head).await.unwrap();
+
+    let mut context = harness.context;
+    context.clock = Arc::new(|| CREATED_AT + S);
+    harness.executor.push(Observation::Value(99.0));
+    let outcome = evaluate_monitor_slot(&harness.leases, &context, &rule, 1, 120 * S)
+        .await
+        .unwrap();
+    assert_eq!(outcome, SlotOutcome::Committed(staged.state.clone()));
+    let alerts = AlertStore::new(harness.store.as_ref());
+    let head = alerts
+        .read_state_head(rule.id, &harness.deployment)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(head.open_notification_targets, [pager.id]);
+    assert_eq!(
+        alerts.read_latest_transition(&head).await.unwrap().value,
+        staged
+    );
 }
