@@ -312,7 +312,9 @@ work is tracked below.
 - [x] Compaction admission rejected ~99% of planned merges on gothab (compactd:
       1,003,655 `RequestTooLarge` vs 16,248 merges in 8.6 days); the planner kept
       re-proposing the same `fanout` smallest inputs, so these partitions never
-      progressed. A merge now shrinks to the smallest inputs that fit (D-079).
+      progressed. The cause was the 12–62× `main_read` overestimate below; a
+      merge is still all-or-nothing (D-079 rejects shrinking it, which would
+      erode what a level means).
 - [x] `main_read` charged every input its largest row group's full *uncompressed*
       size, 12–62× the measured peak. It now charges the compressed chunks plus
       one decoded page per column (page limits pinned in `scry_block`), measured
@@ -327,21 +329,29 @@ work is tracked below.
       skipped for `REFUSED_PLAN_RETRY` before the lease (D-079).
 - [x] `scry get --remote ... --show` printed no rows; `--show` is now honoured on
       the remote path too.
+- [ ] Page-granular merge reads. Each merge input reader fetches one row
+      group's whole compressed column chunks; that term (`main_read`) is most
+      of a merge's memory and scales with fanout. Fetching a page at a time
+      (via the offset index) would cut it to about one page per column per
+      input. Weigh the extra range GETs per merge, and rerun
+      `compact/tests/merge_memory.rs` (2026-12-21, 8-way metrics: estimate
+      242 / 283–299 / 296 MiB, measured 72–83 / 85–98 / 128 MiB for
+      L0→L1 / L1→L2 / L2→L3).
 
 ## Codebase review follow-ups (found 2026-12-21)
 
 ### Critical
 
-- [ ] `scry-alloc`: `purge_all_arenas()` reads/writes `arena.4096.{dirty,muzzy}_decay_ms`,
+- [x] `scry-alloc`: `purge_all_arenas()` reads/writes `arena.4096.{dirty,muzzy}_decay_ms`,
       which passes `4096` straight to `arena_get(&arenas[4096])` past `MALLOCX_ARENA_LIMIT`
       (4095) — C UB and failed multi-arena purge. Switch to `arena.4096.purge`
       (`crates/alloc/src/lib.rs:13-15,87-127`).
-- [ ] `scry-client` / `scry-agent`: `Client::send_batch` ignores non-accepted `BatchAck`
+- [x] `scry-client` / `scry-agent`: `Client::send_batch` ignores non-accepted `BatchAck`
       statuses (`ACK_THROTTLED` from `gateway --listen-wire`, `ACK_REJECTED` from `ingestd`)
       and returns `Ok(())`, so `scry-agent` clears pending buffers and silently drops 100% of
       batches during upstream outages (`crates/client/src/lib.rs:380-408,436-449`,
       `crates/agent/src/lib.rs:927-936`).
-- [ ] Untrusted-input panics & OOM amplification:
+- [x] Untrusted-input panics & OOM amplification:
       - `LogsBlockBuilder::merge` panics (`assert_eq!`) on untrusted v1 fingerprint collisions
         under the pipeline mutex (`crates/block/src/logs.rs:304-315`).
       - `gateway::promwrite::decode_hex` panics on even-length non-ASCII UTF-8 exemplar IDs
@@ -355,39 +365,39 @@ work is tracked below.
 
 ### High — Security, Data Safety & Consistency
 
-- [ ] `scry-webui` `alertd` proxy: percent-decoded `Path(path)` only checks `/` segments for
+- [x] `scry-webui` `alertd` proxy: percent-decoded `Path(path)` only checks `/` segments for
       `".."`, allowing `..%5c` backslash traversal out of `/v1/` with the service bearer token
       and `%3f`/`%23` query/fragment injection (`crates/scry-webui/src/alertd.rs:61-78`).
-- [ ] `scry-agent` pod discovery: `prometheus.io/port` and `prometheus.io/scheme` annotations
+- [x] `scry-agent` pod discovery: `prometheus.io/port` and `prometheus.io/scheme` annotations
       are interpolated unvalidated into `{scheme}://{pod_ip}:{port}{path}`, enabling SSRF / URL
       authority injection (`crates/agent/src/discovery.rs:178-194,244-254`).
-- [ ] `scry-alertd` control API: JSON deserialization and template compilation run before
+- [x] `scry-alertd` control API: JSON deserialization and template compilation run before
       `authenticate()` and `admit_control()`, bypassing `--max-control-requests` and leaking
       serde schema errors (`crates/scry-alertd/src/lib.rs:573-623`,
       `crates/scry-alertd/src/targets.rs:443-486`).
-- [ ] `scry-catalog`: out-of-order descendant-before-ancestor `insert_block` marks ancestors
+- [x] `scry-catalog`: out-of-order descendant-before-ancestor `insert_block` marks ancestors
       `superseded = 1` with `superseded_by = NULL`, permanently orphaning them from both
       compaction reaping and retention (`crates/catalog/src/lib.rs:537-559,1110-1139`).
-- [ ] `scry-compactd`: `full_walk` and pub/sub `apply_event` use `Duration::ZERO` instead of
+- [x] `scry-compactd`: `full_walk` and pub/sub `apply_event` use `Duration::ZERO` instead of
       `compact_cfg.grace`, immediately reaping blocks out from under in-flight `queryd` scans
       (`crates/scry-compactd/src/lib.rs:453,489,614`).
-- [ ] `scry-wal`: `Wal::rotate` swaps `self.current` before `old_file.sync_all()` and updating
+- [x] `scry-wal`: `Wal::rotate` swaps `self.current` before `old_file.sync_all()` and updating
       `current_seq` (corrupting future rotations on error/cancel); `ReplayIter` silently skips
       truncated/corrupt sealed segments and emits phantom frames on zero-filled tails
       (`crates/wal/src/lib.rs:188-243,405-464`).
-- [ ] `scry-objstore`: `ensure_deployment_manifest` writes a random UUID manifest to an empty
+- [x] `scry-objstore`: `ensure_deployment_manifest` writes a random UUID manifest to an empty
       bucket before checking `expected_deployment_id` (`crates/objstore/src/manifest.rs:39-61`).
-- [ ] `scry-server` ingest shutdown: `serve_with_shutdown` flushes shards without stopping or
+- [x] `scry-server` ingest shutdown: `serve_with_shutdown` flushes shards without stopping or
       draining active connection tasks, allowing concurrent/post-flush WAL appends and ACKs
       (`crates/server/src/server.rs:350-383`).
-- [ ] `scry-server` ingest ACK classification: WAL/rotate I/O failures return `ACK_REJECTED`
+- [x] `scry-server` ingest ACK classification: WAL/rotate I/O failures return `ACK_REJECTED`
       (`REJECT_BAD_SCHEMA`) instead of retryable throttling, and `spawn_upload` failure rejects
       already-WAL-committed records (`crates/server/src/server.rs:1343-1361`,
       `crates/server/src/pipeline.rs:661-677`).
 
 ### High — Compaction, Query, Errors, Alerts & Resources
 
-- [ ] `scry-resources`: strict cgroup v2 discovery reads `memory.max`/`memory.high` on every
+- [x] `scry-resources`: strict cgroup v2 discovery reads `memory.max`/`memory.high` on every
       hierarchy directory including `/sys/fs/cgroup`, failing with `ENOENT` on standard Linux
       hosts (`crates/resources/src/lib.rs:472-540`).
 - [ ] `scry-compact`: minimum valid envelope (`128 MiB`) sets `non_datafusion_memory_bytes` and
@@ -396,54 +406,54 @@ work is tracked below.
 - [ ] `scry-compact` / `scry-catalog`: `row_to_entry` hardcodes `compacted_from: Vec::new()`,
       making `CompactionPlan::oversized` and `report_stuck_partitions` dead code against SQLite
       (`crates/compact/src/policy.rs:147-178`, `crates/catalog/src/lib.rs:1957`).
-- [ ] `scry-valkey`: non-lease Valkey commands lack timeouts (`default_command_timeout = 0`),
+- [x] `scry-valkey`: non-lease Valkey commands lack timeouts (`default_command_timeout = 0`),
       stalling bucket convergence (`poll_once` / `full_walk`) during Valkey outages
       (`crates/valkey/src/staged.rs:190-250`, `crates/scry-compactd/src/lib.rs:502,623-628`).
-- [ ] `scry-server` / `scry-query`: concurrent queries overwrite each other's `EvictOnNotFound`
+- [x] `scry-server` / `scry-query`: concurrent queries overwrite each other's `EvictOnNotFound`
       in the shared `RuntimeEnv` object-store registry, breaking 404 repair and supersession
       (`crates/server/src/query_service.rs:1259-1260,2296-2297`).
-- [ ] `scry-query` caches (`PostingsCache` & `BloomCache`): `weight.swap` outside `state.lock()`
+- [x] `scry-query` caches (`PostingsCache` & `BloomCache`): `weight.swap` outside `state.lock()`
       corrupts `bytes_in`; error-path `map.remove` lacks `Arc::ptr_eq`; cancelled fetches leak
       zero-weight slots forever (`crates/query/src/postings_cache.rs:486-538`,
       `crates/query/src/bloom_cache.rs:380-435`).
-- [ ] `scry-query` `MetricsTable::scan`: passes v2/v3 `WHERE` filters verbatim onto v1/v2
+- [x] `scry-query` `MetricsTable::scan`: passes v2/v3 `WHERE` filters verbatim onto v1/v2
       branches (schema error) and omits Parquet column projection pushdown
       (`crates/query/src/table.rs:289-364`).
-- [ ] `scry-queryd` `tail_relay`: polls non-cancel-safe `read_frame` inside `tokio::select!`,
+- [x] `scry-queryd` `tail_relay`: polls non-cancel-safe `read_frame` inside `tokio::select!`,
       desyncing/killing tail sessions; missing Subscribe/write timeouts and shutdown cleanup
       (`crates/scry-queryd/src/tail_relay.rs:64-91,169,313-348`).
-- [ ] `scry-server` query control-plane isolation: `LabelValuesRequest` for `Traces` runs a
+- [x] `scry-server` query control-plane isolation: `LabelValuesRequest` for `Traces` runs a
       full DataFusion scan before D-075 memory admission/cancellation, while real control-plane
       RPCs still queue behind `query_active_permits`; label warmer ignores memory pressure and
       aborts logs warming on a single metrics 404 (`crates/server/src/query_service.rs:613-676,739-758,2080-2123`).
-- [ ] `scry-errors`: idle cursor wrap-and-crawl resets `RAW_LOGS_CURSOR_PARTITION` to the
+- [x] `scry-errors`: idle cursor wrap-and-crawl resets `RAW_LOGS_CURSOR_PARTITION` to the
       oldest 128 already-covered blocks on every idle pass, blinding reconciliation to new
       blocks until the entire live catalog is crawled (`crates/errors/src/engine.rs:302-370,402-409`).
-- [ ] `scry-alert`: `Recovering -> NoData/Error -> Firing` drops `resumed = true` (duplicate
+- [x] `scry-alert`: `Recovering -> NoData/Error -> Firing` drops `resumed = true` (duplicate
       Firing notification), and `Recovering -> NoData/Error -> Inactive` counts outage duration
       as healthy `recover_for_seconds` hold time (`crates/alert/src/state.rs:177-216,289-312`).
-- [ ] `scry-alertd`: `test_send` returns cached `TestResult` before verifying `TestIntent`,
+- [x] `scry-alertd`: `test_send` returns cached `TestResult` before verifying `TestIntent`,
       allowing cross-target/revision idempotency bypass (`crates/scry-alertd/src/targets.rs:942-967`).
-- [ ] SQLite operational limits: missing `PRAGMA busy_timeout` on `Catalog` and `ErrorsDb`
+- [x] SQLite operational limits: missing `PRAGMA busy_timeout` on `Catalog` and `ErrorsDb`
       connections (`crates/catalog/src/lib.rs:197-241`, `crates/errors/src/sqlite.rs:291-353`);
       `distinct_label_names`/`distinct_label_values` exceed SQLite's 32,766 variable limit on
       large catalogs (`crates/catalog/src/lib.rs:1363-1405`).
-- [ ] `scry-retention`: standalone `scry retention --watch` only reconciles from the bucket
+- [x] `scry-retention`: standalone `scry retention --watch` only reconciles from the bucket
       once at startup and exits on any single transient pass error
       (`crates/retention/src/lib.rs:144-190`).
-- [ ] `scry-agent`: `00c13d9` holds `capacity = 2` channel permits across 10s scrapes and
+- [x] `scry-agent`: `00c13d9` holds `capacity = 2` channel permits across 10s scrapes and
       10-30s pprof pulls (starving healthy targets), and `status.rs` kept stale
       `LOG_QUEUE_CAPACITY = 8192` vs `256` (`crates/agent/src/discovery.rs:621-627`,
       `crates/agent/src/profile.rs:111-123`, `crates/agent/src/status.rs:5`).
-- [ ] `scry-gateway`: `otlp_logs::map_logs` skips charging `encoded_work` when record encoding
+- [x] `scry-gateway`: `otlp_logs::map_logs` skips charging `encoded_work` when record encoding
       fails (`crates/gateway/src/otlp_logs.rs:409-423`).
 - [ ] `scry-proto` / `scry-agent` / `scry-gateway`: binschema `as u8`/`as u16` length
       truncation silently corrupts batches on >255-byte K8s label keys or >65,535-entry
       resources/scopes, crash-looping `scry-agent` (`crates/proto/src/generated.rs:2357-2369`,
       `crates/agent/src/lib.rs:877-907`).
-- [ ] `scry-ingestd`: `--no-maintenance` silently disables `--errors-db` error processing
+- [x] `scry-ingestd`: `--no-maintenance` silently disables `--errors-db` error processing
       despite `--no-errors` being a separate flag (`crates/scry-ingestd/src/lib.rs:937,1020-1045`).
-- [ ] `scry-block` hot-loop allocations & O(N*S) scans: `LogsV2Appender::record` linearly scans
+- [x] `scry-block` hot-loop allocations & O(N*S) scans: `LogsV2Appender::record` linearly scans
       `stream_dict` and allocates resource `String`s per record (`encode()` also retains 9
       v2/v3 vecs); `MetricsV2Appender::point()` re-encodes every point to `Vec<u8>` just for
       `bytes_est` and deep-clones `MetricDescriptorV2` per point (`crates/block/src/logs.rs:535-584,808-814`,
@@ -451,18 +461,18 @@ work is tracked below.
 
 ### High — Web UI & Desktop (SolidJS / Tauri)
 
-- [ ] `InspectorRail` never updates when clicking a second log row due to non-keyed `<Show>`
+- [x] `InspectorRail` never updates when clicking a second log row due to non-keyed `<Show>`
       eagerly unwrapping `sel()` (`desktop/src/components/explore/InspectorRail.tsx:41-58`).
-- [ ] `VolumePanel` and `MetricsPanel` wrap `<div ref={host} />` inside `<Show>`, detaching
+- [x] `VolumePanel` and `MetricsPanel` wrap `<div ref={host} />` inside `<Show>`, detaching
       `ResizeObserver`, leaking uPlot instances, and rendering blank after signal switches
       (`desktop/src/components/VolumePanel.tsx:129-194`,
       `desktop/src/components/explore/MetricsPanel.tsx:292-310`).
-- [ ] `logout()` and route unmounts leave live `/api/tail` streams and auto-refresh timers
+- [x] `logout()` and route unmounts leave live `/api/tail` streams and auto-refresh timers
       running (`desktop/src/store.ts:302-308`, `desktop/src/components/explore/QueryBar.tsx:233-246`).
-- [ ] Missing stale-response generation guards on `runSpec()`, `refreshFleet()`,
+- [x] Missing stale-response generation guards on `runSpec()`, `refreshFleet()`,
       `ensureLabelValueCounts()`, and `refreshLabels()` Profiles reset
       (`desktop/src/store.ts:381-398,479-522,578-637`).
-- [ ] Tauri/HTTP tail cleanup and IPC bounds: frame/protocol errors leak Tauri tail tasks and
+- [x] Tauri/HTTP tail cleanup and IPC bounds: frame/protocol errors leak Tauri tail tasks and
       leave HTTP `reader` uncancelled; `TailRegistry::tasks` spawn-vs-insert race leaks
       `JoinHandle`s; Tauri `run_query` lacks timeout and response size cap
       (`desktop/src/protocol/transport-tauri.ts:48-75`,
@@ -471,9 +481,9 @@ work is tracked below.
 
 ### Build, CI & Release
 
-- [ ] `Dockerfile` and `.github/workflows/release.yml` build `scry` without `desktop/dist` or
+- [x] `Dockerfile` and `.github/workflows/release.yml` build `scry` without `desktop/dist` or
       `SCRY_EMBED_WEBUI=1`, shipping an empty embedded Web UI (HTTP 500 on `scry web`).
-- [ ] `.github/workflows/ci.yml` `desktop` job runs `typecheck` and `build` but never runs
+- [x] `.github/workflows/ci.yml` `desktop` job runs `typecheck` and `build` but never runs
       `bun run test` (158 Vitest tests).
 
 ### Medium
@@ -481,11 +491,10 @@ work is tracked below.
 - [ ] `scry-compact`: `SidecarBudgets::bloom` overcharges metrics merges and permanently stalls
       bloomless log blocks (`crates/compact/src/merge.rs:188-208,864-883`); zero-grace inline
       reap in `compact_partition` is unscoped and races under `parallelism > 1`
-      (`crates/compact/src/engine.rs:474-528`); `prepare_inputs` enforces 16 MiB metadata cap
-      before D-079 shrinking (`crates/compact/src/merge.rs:1269-1273`); `scry-compactd` leased
+      (`crates/compact/src/engine.rs:474-528`); `scry-compactd` leased
       mode ignores `--watch`/`--no-reconcile`, double-runs `full_walk` on cold boot, and skips
       graceful shutdown (`crates/scry-compactd/src/lib.rs:486-630`).
-- [ ] `scry-valkey`: raw URL (with password) logged at `INFO` (`crates/valkey/src/client.rs:45-54`);
+- [x] `scry-valkey`: raw URL (with password) logged at `INFO` (`crates/valkey/src/client.rs:45-54`);
       `remote_status.rs` multi-key Lua lacks hash tags (`CROSSSLOT` on Valkey Cluster)
       (`crates/valkey/src/remote_status.rs:13-76`).
 - [ ] `scry-gateway` / `scry-agent`: `ScrySink` drops its shared upstream TCP connection on any
@@ -494,20 +503,21 @@ work is tracked below.
       drops UTF-8 chars split across 16 KiB `P`/`F` fragments (`crates/agent/src/cri.rs:230-307`);
       K8s watch relist ignores `Init`/`InitDone` and leaks deleted pods forever
       (`crates/agent/src/discovery.rs:156`).
-- [ ] `scry-server` / `scry-query` / CLI: `WorkerAuthenticator` `+2*skew` replay bypass and
-      16k-entry `HashMap` clone per handshake (`crates/server/src/query_worker.rs:291-315`);
-      `scry get --remote` defeats 30s result-cache bucketing and buffers all batches under
-      hardcoded 64 MiB/30s limits (`crates/query/src/cli.rs:338-363,645-649`); `scry list
-      --no-reconcile` still requires `SCRY_OBJSTORE_*` env vars (`crates/scry-list/src/lib.rs:66`);
-      `scry` tracing writes to `stdout` instead of `stderr` (`crates/scry/src/main.rs:80-85`);
-      `scry web` graceful shutdown hangs on active `/api/tail` streams
-      (`crates/scry-webui/src/query.rs:222-256`) and `/api/logout` lacks CSRF `same_origin`
-      check (`crates/scry-webui/src/auth.rs:76-80`); `scry status` server has no timeouts/task
-      cap and spins on `accept()` errors (`crates/status/src/lib.rs:94-162`).
-- [ ] `scry-alertd` / `scry-errors` / `scry-httpsig`: `SecureWebhookTransport::send` fails on
-      bracketed IPv6 literals and only pins `addresses[0]`
-      (`crates/scry-alertd/src/targets.rs:1247-1268`); duplicate `test_send` waiters poll S3
-      every 25ms for up to 121s (`crates/scry-alertd/src/targets.rs:968-991`);
-      `save_errors_snapshot` is unfenced mid-upload (`crates/errors/src/snapshot.rs:148-170`);
+- [x] `scry-server` / CLI / `scry-webui` / `scry-status`: `WorkerAuthenticator` `+2*skew`
+      replay bypass and 16k-entry `HashMap` clone per handshake
+      (`crates/server/src/query_worker.rs:291-315`); `scry list --no-reconcile` still requires
+      `SCRY_OBJSTORE_*` env vars (`crates/scry-list/src/lib.rs:66`); `scry` tracing writes to
+      `stdout` instead of `stderr` (`crates/scry/src/main.rs:80-85`); `scry web` graceful
+      shutdown hangs on active `/api/tail` streams (`crates/scry-webui/src/query.rs:222-256`)
+      and `/api/logout` lacks CSRF `same_origin` check (`crates/scry-webui/src/auth.rs:76-80`);
+      `scry status` server has no timeouts/task cap and spins on `accept()` errors
+      (`crates/status/src/lib.rs:94-162`).
+- [ ] `scry-query` CLI: `scry get --remote` defeats 30s result-cache bucketing and buffers all
+      batches under hardcoded 64 MiB/30s limits (`crates/query/src/cli.rs:338-363,645-649`).
+- [x] `scry-alertd` / `scry-httpsig`: `SecureWebhookTransport::send` fails on bracketed IPv6
+      literals and only pins `addresses[0]` (`crates/scry-alertd/src/targets.rs:1247-1268`);
       `SigV4Signer::sign` silently hashes `&[]` for streaming bodies and does not strip stale
       SigV4 headers on re-sign (`crates/httpsig/src/sigv4.rs:101-133`).
+- [ ] `scry-alertd` / `scry-errors`: duplicate `test_send` waiters poll S3 every 25ms for up
+      to 121s (`crates/scry-alertd/src/targets.rs:968-991`); `save_errors_snapshot` is
+      unfenced mid-upload (`crates/errors/src/snapshot.rs:148-170`).
