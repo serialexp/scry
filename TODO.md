@@ -403,7 +403,7 @@ work is tracked below.
 - [ ] `scry-compact`: minimum valid envelope (`128 MiB`) sets `non_datafusion_memory_bytes` and
       `merge_fixed_bytes()` both to `32 MiB`, so every merge estimates `>= 33 MiB` and is
       permanently refused (`crates/compact/src/resource.rs:72-105`).
-- [ ] `scry-compact` / `scry-catalog`: `row_to_entry` hardcodes `compacted_from: Vec::new()`,
+- [x] `scry-compact` / `scry-catalog`: `row_to_entry` hardcodes `compacted_from: Vec::new()`,
       making `CompactionPlan::oversized` and `report_stuck_partitions` dead code against SQLite
       (`crates/compact/src/policy.rs:147-178`, `crates/catalog/src/lib.rs:1957`).
 - [x] `scry-valkey`: non-lease Valkey commands lack timeouts (`default_command_timeout = 0`),
@@ -447,10 +447,12 @@ work is tracked below.
       `crates/agent/src/profile.rs:111-123`, `crates/agent/src/status.rs:5`).
 - [x] `scry-gateway`: `otlp_logs::map_logs` skips charging `encoded_work` when record encoding
       fails (`crates/gateway/src/otlp_logs.rs:409-423`).
-- [ ] `scry-proto` / `scry-agent` / `scry-gateway`: binschema `as u8`/`as u16` length
+- [x] `scry-proto` / `scry-agent` / `scry-gateway`: binschema `as u8`/`as u16` length
       truncation silently corrupts batches on >255-byte K8s label keys or >65,535-entry
       resources/scopes, crash-looping `scry-agent` (`crates/proto/src/generated.rs:2357-2369`,
-      `crates/agent/src/lib.rs:877-907`).
+      `crates/agent/src/lib.rs:877-907`). (Checked encoders + UTF-8 label truncation landed in
+      `scry-proto`/`scry-agent`/`scry-gateway`; upstream `~/Projects/binschema` codegen itself
+      still emits unchecked casts.)
 - [x] `scry-ingestd`: `--no-maintenance` silently disables `--errors-db` error processing
       despite `--no-errors` being a separate flag (`crates/scry-ingestd/src/lib.rs:937,1020-1045`).
 - [x] `scry-block` hot-loop allocations & O(N*S) scans: `LogsV2Appender::record` linearly scans
@@ -491,13 +493,13 @@ work is tracked below.
 - [ ] `scry-compact`: `SidecarBudgets::bloom` overcharges metrics merges and permanently stalls
       bloomless log blocks (`crates/compact/src/merge.rs:188-208,864-883`); zero-grace inline
       reap in `compact_partition` is unscoped and races under `parallelism > 1`
-      (`crates/compact/src/engine.rs:474-528`); `scry-compactd` leased
-      mode ignores `--watch`/`--no-reconcile`, double-runs `full_walk` on cold boot, and skips
-      graceful shutdown (`crates/scry-compactd/src/lib.rs:486-630`).
+      (`crates/compact/src/engine.rs:474-528`).
+- [x] `scry-compactd`: leased mode ignores `--no-reconcile`, double-runs `full_walk` on cold
+      boot, and skips graceful `SIGTERM`/`SIGINT` shutdown (`crates/scry-compactd/src/lib.rs:486-630`).
 - [x] `scry-valkey`: raw URL (with password) logged at `INFO` (`crates/valkey/src/client.rs:45-54`);
       `remote_status.rs` multi-key Lua lacks hash tags (`CROSSSLOT` on Valkey Cluster)
       (`crates/valkey/src/remote_status.rs:13-76`).
-- [ ] `scry-gateway` / `scry-agent`: `ScrySink` drops its shared upstream TCP connection on any
+- [x] `scry-gateway` / `scry-agent`: `ScrySink` drops its shared upstream TCP connection on any
       single client disconnect/timeout and maps permanent rejections to 503
       (`crates/gateway/src/sink_scry.rs:83-194`); CRI tailer ignores `(dev, ino)` rotation and
       drops UTF-8 chars split across 16 KiB `P`/`F` fragments (`crates/agent/src/cri.rs:230-307`);
@@ -512,12 +514,12 @@ work is tracked below.
       and `/api/logout` lacks CSRF `same_origin` check (`crates/scry-webui/src/auth.rs:76-80`);
       `scry status` server has no timeouts/task cap and spins on `accept()` errors
       (`crates/status/src/lib.rs:94-162`).
-- [ ] `scry-query` CLI: `scry get --remote` defeats 30s result-cache bucketing and buffers all
+- [x] `scry-query` CLI: `scry get --remote` defeats 30s result-cache bucketing and buffers all
       batches under hardcoded 64 MiB/30s limits (`crates/query/src/cli.rs:338-363,645-649`).
 - [x] `scry-alertd` / `scry-httpsig`: `SecureWebhookTransport::send` fails on bracketed IPv6
       literals and only pins `addresses[0]` (`crates/scry-alertd/src/targets.rs:1247-1268`);
       `SigV4Signer::sign` silently hashes `&[]` for streaming bodies and does not strip stale
       SigV4 headers on re-sign (`crates/httpsig/src/sigv4.rs:101-133`).
-- [ ] `scry-alertd` / `scry-errors`: duplicate `test_send` waiters poll S3 every 25ms for up
+- [x] `scry-alertd` / `scry-errors`: duplicate `test_send` waiters poll S3 every 25ms for up
       to 121s (`crates/scry-alertd/src/targets.rs:968-991`); `save_errors_snapshot` is
       unfenced mid-upload (`crates/errors/src/snapshot.rs:148-170`).
