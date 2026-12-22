@@ -36,6 +36,14 @@
   per occurrence; grouping could compute the title only for a page's first
   occurrence of an issue. Measured at ~3% of grouping time, so low priority.
 
+## Agent scraping follow-ups (found 2026-12-22)
+
+- On gothab's app-1 every scrape of the kubelet's own `/metrics` fails with "parsed
+  scrape exceeds memory limit" (`MAX_SCRAPE_STATE_BYTES`, 16 MiB, in
+  `crates/agent/src/scrape.rs`), so none of those metrics arrive; cAdvisor's and the
+  smaller app-2 kubelet's do. Prefer applying the keep-filter while parsing, or
+  streaming batches, over raising the limit.
+
 ## Logs v2 follow-ups
 
 - Add a typed trace-v2 representation for general observability fidelity. The
