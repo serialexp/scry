@@ -328,7 +328,7 @@ async fn read_silences(alert_store: &AlertStore<'_>) -> Result<SilenceSet, Alert
 }
 
 /// Whether the incident that `event` announces is still open on a monitor that
-/// still exists. Records that cannot tell count as yes.
+/// still exists and is enabled. Records that cannot tell count as yes.
 async fn still_firing(
     context: &DeliveryContext,
     alert_store: &AlertStore<'_>,
@@ -349,15 +349,23 @@ async fn still_firing(
             tracing::error!(monitor_id = %event.monitor_id, error = %error, "alert state is unusable; assuming the alert is still firing");
         }
     }
-    Ok(
-        match definite(alert_store.read_rule_head(event.monitor_id).await)? {
-            Ok(rule) => !rule.value.deleted,
-            Err(error) => {
-                tracing::error!(monitor_id = %event.monitor_id, error = %error, "alert rule is unusable; assuming the alert is still firing");
-                true
-            }
-        },
-    )
+    // The rule itself, because the evaluator records a disabled monitor's end
+    // only at its next slot.
+    let rule = async {
+        let head = alert_store.read_rule_head(event.monitor_id).await?.value;
+        if head.deleted {
+            return Ok(false);
+        }
+        let rule = alert_store.read_rule_revision(&head).await?;
+        Ok(rule.value.enabled)
+    };
+    Ok(match definite(rule.await)? {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            tracing::error!(monitor_id = %event.monitor_id, error = %error, "alert rule is unusable; assuming the alert is still firing");
+            true
+        }
+    })
 }
 
 /// Why no request can be made right now.

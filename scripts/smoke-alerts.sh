@@ -12,7 +12,10 @@
 #      because deliveries only ever go to public HTTPS receivers; accepted
 #      deliveries are covered by the scry-alertd tests with a scripted receiver.
 #   2. The browser's proxy lists the delivery, its counts, and its attempts.
-#   3. An alertd that lost its local database rebuilds the same delivery, with
+#   3. A silence holds the notifications of two monitors without an attempt.
+#      Ending it early sends the one that still fires and drops the one that is
+#      over.
+#   4. An alertd that lost its local database rebuilds the same delivery, with
 #      its attempts, from object storage.
 #
 # Needs the dev S3 store (scripts/dev-seaweedfs-up.sh). It creates its own bucket
@@ -87,11 +90,12 @@ start_alertd() {
   wait_bind "$ALERTD" || fail "scry alert did not start"
 }
 
-# alertd METHOD PATH BODY — a mutation, sent straight to alertd: the browser proxy
-# only accepts mutations over HTTPS.
+# alertd METHOD PATH BODY [REVISION] — a mutation, sent straight to alertd: the
+# browser proxy only accepts mutations over HTTPS.
 alertd() {
   curl -sS --fail-with-body -X "$1" "http://$ALERTD/v1/$2" -H "authorization: Bearer $SCRY_ALERTD_TOKEN" \
-    -H "idempotency-key: $(cat /proc/sys/kernel/random/uuid)" -H 'content-type: application/json' -d "$3"
+    -H "idempotency-key: $(cat /proc/sys/kernel/random/uuid)" -H "if-match: \"${4:-0}\"" \
+    -H 'content-type: application/json' -d "$3"
 }
 web() { curl -sS --fail-with-body -b "$TMP/cookies" -H 'x-scry-target: local' "http://$WEB/api/v1/alerts/$1"; }
 # json EXPR — evaluate EXPR over the JSON document `d` read from stdin.
@@ -115,13 +119,17 @@ TARGET=$(alertd POST notification-targets '{"schema_version":1,"name":"Pager","e
   "kind":{"type":"webhook","url":"https://receiver.invalid/hook"},"timeout_ms":2000,"headers":[],
   "format":{"type":"builtin","format_id":"generic_json"},"secret":{"action":"set","value":"smoke"}}' | json 'd["id"]') \
   || fail "creating the notification target failed"
-MONITOR=$(cat /proc/sys/kernel/random/uuid)
-alertd POST monitors "{\"schema_version\":1,\"id\":\"$MONITOR\",\"revision\":\"1\",\"name\":\"Always firing\",
-  \"enabled\":true,\"query\":{\"target_id\":\"local\",\"signal\":\"metrics\",\"matchers\":[],\"lookback_seconds\":60,
+# monitor ID REVISION NAME ENABLED — a monitor that fires while it is enabled.
+monitor() {
+  echo "{\"schema_version\":1,\"id\":\"$1\",\"revision\":\"$2\",\"name\":\"$3\",
+  \"enabled\":$4,\"query\":{\"target_id\":\"local\",\"signal\":\"metrics\",\"matchers\":[],\"lookback_seconds\":60,
   \"sql\":\"SELECT count(*) AS value FROM metrics\"},\"condition\":{\"comparator\":\"gte\",\"threshold\":0},
   \"every_seconds\":10,\"jitter_seconds\":0,\"for_seconds\":0,\"recover_for_seconds\":0,\"no_data\":\"firing\",
   \"execution_error\":\"error\",\"labels\":[],\"annotations\":[],\"notification_target_ids\":[\"$TARGET\"],
-  \"created_at_unix_nano\":\"1\",\"updated_at_unix_nano\":\"1\"}" >"$TMP/monitor.json" || fail "creating the monitor failed: $(cat "$TMP/monitor.json")"
+  \"created_at_unix_nano\":\"1\",\"updated_at_unix_nano\":\"1\"}"
+}
+MONITOR=$(cat /proc/sys/kernel/random/uuid)
+alertd POST monitors "$(monitor "$MONITOR" 1 "Always firing" true)" >"$TMP/monitor.json" || fail "creating the monitor failed: $(cat "$TMP/monitor.json")"
 
 # Sets EVENT once the monitor's delivery has a failed attempt.
 await_attempt() {
@@ -143,12 +151,50 @@ FIRST="$EVENT"
   || fail "unexpected detail: $(web "notification-deliveries/$FIRST")"
 ok "the browser proxy serves counts and attempts"
 
+echo "== a silence holds notifications =="
+# await_delivery MONITOR EXPR — wait until EXPR holds for the monitor's deliveries `d`.
+await_delivery() {
+  for _ in $(seq 1 300); do
+    [ "$(web "notification-deliveries?monitor=$1" | json "(lambda d: $2)(d['deliveries'])")" = True ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+OUTLASTS=$(cat /proc/sys/kernel/random/uuid)
+ENDS=$(cat /proc/sys/kernel/random/uuid)
+set_monitors() { # REVISION OUTLASTS_ENABLED ENDS_ENABLED
+  local method=PUT outlasts="monitors/$OUTLASTS" ends="monitors/$ENDS"
+  [ "$1" = 1 ] && method=POST outlasts=monitors ends=monitors
+  alertd "$method" "$outlasts" "$(monitor "$OUTLASTS" "$1" "Outlasts its silence" "$2")" "$(($1 - 1))" >/dev/null &&
+    alertd "$method" "$ends" "$(monitor "$ENDS" "$1" "Ends while silenced" "$3")" "$(($1 - 1))" >/dev/null
+}
+set_monitors 1 false false || fail "creating the silenced monitors failed"
+SILENCE=$(alertd POST silences "{\"scope\":{\"kind\":\"monitors\",\"ids\":[\"$OUTLASTS\",\"$ENDS\"]},\"reason\":\"smoke\",
+  \"ends_at_unix_nano\":\"$(($(date +%s) + 3600))000000000\"}" | json 'd["id"]') || fail "creating the silence failed"
+[ "$(web silences | json '[(s["status"], s["reason"]) for s in d["silences"]]')" = "[('active', 'smoke')]" ] \
+  || fail "unexpected silences: $(web silences)"
+set_monitors 2 true true || fail "enabling the silenced monitors failed"
+for m in "$OUTLASTS" "$ENDS"; do
+  await_delivery "$m" 'len(d) == 1 and d[0]["held"] and d[0]["attempt_count"] == 0' \
+    || fail "not held: $(web "notification-deliveries?monitor=$m")"
+done
+ok "both notifications are held"
+set_monitors 3 true false || fail "disabling a silenced monitor failed"
+alertd DELETE "silences/$SILENCE" "" 1 >/dev/null || fail "ending the silence failed"
+await_delivery "$OUTLASTS" 'len(d) == 1 and d[0]["last_error_class"] == "dns"' \
+  || fail "not sent: $(web "notification-deliveries?monitor=$OUTLASTS")"
+DROPPED='len(d) > 0 and all(e["status"] == "silenced" and e["attempt_count"] == 0 for e in d)'
+await_delivery "$ENDS" "$DROPPED" || fail "not dropped: $(web "notification-deliveries?monitor=$ENDS")"
+ok "ending it sends what still fires and drops what is over"
+
 echo "== a lost local database is rebuilt =="
+COUNT=$(web "notification-deliveries?limit=10" | json 'len(d["deliveries"])')
 kill "$ALERTD_PID"; wait "$ALERTD_PID" 2>/dev/null || true
 start_alertd rebuilt
 await_attempt || fail "the rebuilt instance lists no attempted delivery"
 [ "$EVENT" = "$FIRST" ] || fail "the rebuilt instance made another event: $EVENT, was $FIRST"
-[ "$(web "notification-deliveries?limit=10" | json 'len(d["deliveries"])')" = 1 ] || fail "duplicate deliveries after the rebuild"
+[ "$(web "notification-deliveries?limit=10" | json 'len(d["deliveries"])')" = "$COUNT" ] || fail "duplicate deliveries after the rebuild"
+await_delivery "$ENDS" "$DROPPED" || fail "the rebuilt instance forgot what the silence dropped"
 ok "same delivery and attempts from object storage alone"
 
 echo "ALL ALERT SMOKE CHECKS PASSED"

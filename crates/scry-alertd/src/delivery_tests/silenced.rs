@@ -215,13 +215,24 @@ async fn ending_or_extending_a_silence_elsewhere_reaches_held_notifications() {
 }
 
 #[tokio::test]
-async fn a_monitor_deleted_during_its_silence_stays_quiet() {
+async fn a_monitor_deleted_or_disabled_during_its_silence_stays_quiet() {
     let world = World::new();
     let (target, monitor) = (world.target().await, world.monitor().await);
     world.silence(&monitor, START + HOUR).await;
     let event = world.fire(&monitor, &target).await;
+    let mut disabled = world.monitor().await;
+    world.silence(&disabled, START + HOUR).await;
+    let other = world.fire(&disabled, &target).await;
     let mut instance = world.instance().await;
     instance.run().await;
+    // Saved, but not evaluated since.
+    disabled.revision = 2;
+    disabled.enabled = false;
+    world
+        .alerts()
+        .create_rule_revision(&disabled, &command())
+        .await
+        .unwrap();
     let head = world.alerts().read_rule_head(monitor.id).await.unwrap();
     world
         .alerts()
@@ -240,6 +251,7 @@ async fn a_monitor_deleted_during_its_silence_stays_quiet() {
     world.advance_to(START + HOUR);
     instance.settle().await;
     assert_eq!(instance.outcome(event).await, SILENCED);
+    assert_eq!(instance.outcome(other).await, SILENCED);
     assert!(world.sent().is_empty());
 }
 
