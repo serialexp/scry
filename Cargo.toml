@@ -150,6 +150,13 @@ zstd      = "0.13"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# Dev and test builds carry only what backtraces need: function names, files
+# and line numbers. Full debug info makes every DataFusion-linked test binary
+# about 1 GB, and linking them all saturates the disk. To inspect variables in
+# a debugger, build with `CARGO_PROFILE_DEV_DEBUG=full`.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
