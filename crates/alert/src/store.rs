@@ -12,17 +12,20 @@ use uuid::Uuid;
 use crate::{
     canonical_json, delivery_results_prefix, is_rule_revision_key, is_target_revision_key,
     rule_head, rule_head_key, rule_mutation_receipt_key, rule_tombstone_key, secret_generation_key,
-    secret_head_key, state_head_key, target_head, target_head_key, target_mutation_receipt_key,
-    target_tombstone_key, DeliveryResult, LogicalSecretId, Monitor, MonitorId, NotificationTarget,
-    NotificationTargetId, RuleHead, RuleMutationReceipt, RuleTombstone, SecretGenerationRecord,
-    SecretHead, StateHead, TargetHead, TargetMutationReceipt, TargetTombstone, TransitionRecord,
-    TransitionRef, DELIVERY_RESULT_SCHEMA_VERSION, STATE_RECORD_SCHEMA_VERSION,
+    secret_head_key, silence_change_key, state_head_key, target_head, target_head_key,
+    target_mutation_receipt_key, target_tombstone_key, DeliveryResult, LogicalSecretId, Monitor,
+    MonitorId, NotificationTarget, NotificationTargetId, RuleHead, RuleMutationReceipt,
+    RuleTombstone, SecretGenerationRecord, SecretHead, SilenceChange, SilenceSet, StateHead,
+    TargetHead, TargetMutationReceipt, TargetTombstone, TransitionRecord, TransitionRef,
+    DELIVERY_RESULT_SCHEMA_VERSION, SILENCES_KEY, SILENCE_SCHEMA_VERSION,
+    STATE_RECORD_SCHEMA_VERSION,
 };
 
 pub const MAX_CONTROL_OBJECT_BYTES: u64 = 1024 * 1024;
-/// Results read for one event. At most eight attempts are scheduled; only
-/// workers that lose their lease mid-send can add a few more.
-pub const MAX_DELIVERY_RESULTS: usize = 64;
+/// Results read for one event. At most eight attempts are scheduled, and every
+/// silence it meets while unsent adds two. The rest is for workers that lose
+/// their lease mid-send.
+pub const MAX_DELIVERY_RESULTS: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum AlertStoreError {
@@ -515,6 +518,61 @@ impl<'a> AlertStore<'a> {
         Ok(record)
     }
 
+    /// The current silences and the version to advance them from; an empty set
+    /// without one when none was ever created.
+    pub async fn read_silences(
+        &self,
+    ) -> Result<(SilenceSet, Option<UpdateVersion>), AlertStoreError> {
+        match self.read_versioned::<SilenceSet>(SILENCES_KEY).await {
+            Ok(set) if set.value.schema_version == SILENCE_SCHEMA_VERSION => {
+                Ok((set.value, Some(set.version)))
+            }
+            Ok(_) => Err(AlertStoreError::Corrupt {
+                path: SILENCES_KEY.to_owned(),
+                message: "unsupported silence schema version",
+            }),
+            Err(AlertStoreError::Missing { .. }) => Ok((SilenceSet::default(), None)),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn read_silence_change(
+        &self,
+        command_id: &str,
+    ) -> Result<Option<SilenceChange>, AlertStoreError> {
+        let path = silence_change_key(command_id);
+        let change = self.read_record::<SilenceChange>(&path).await?;
+        if change.as_ref().is_some_and(|change| {
+            change.schema_version != SILENCE_SCHEMA_VERSION || change.command_id != command_id
+        }) {
+            return Err(AlertStoreError::Corrupt {
+                path,
+                message: "silence change does not match its key",
+            });
+        }
+        Ok(change)
+    }
+
+    /// Record `change`, then advance the set it was applied to. The set is the
+    /// commit point: a change whose advance conflicts has not happened, and the
+    /// same command may apply it to the newer set.
+    pub async fn commit_silence(
+        &self,
+        change: &SilenceChange,
+        set: &SilenceSet,
+        expected: Option<UpdateVersion>,
+    ) -> Result<(), AlertStoreError> {
+        self.create_identical(&silence_change_key(&change.command_id), change)
+            .await?;
+        match expected {
+            Some(version) => self.update(SILENCES_KEY, set, version).await,
+            None => self
+                .create_identical(SILENCES_KEY, set)
+                .await
+                .map_err(collision_is_conflict),
+        }
+    }
+
     pub async fn record_delivery_result(
         &self,
         result: &DeliveryResult,
@@ -849,7 +907,7 @@ mod tests {
             deployment_id: DEPLOYMENT.into(),
             monitor_id: rule.id,
             latest_transition: record.reference().unwrap(),
-            open_notification_targets: vec![],
+            open_incident: None,
             updated_at_unix_nano: state.last_slot_id,
             state,
         };

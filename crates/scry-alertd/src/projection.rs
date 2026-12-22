@@ -185,7 +185,7 @@ pub async fn reconcile_monitors(
                     }
                     if let Some(head) = state {
                         db.fold_state(id, &head.state)?;
-                        db.fold_frontier(id, &head.latest_transition)?;
+                        db.fold_frontier(&head)?;
                     }
                 }
                 Loaded::Deleted {
@@ -196,7 +196,7 @@ pub async fn reconcile_monitors(
                     report.deleted += 1;
                     db.tombstone_monitor(id, revision, deleted_at_unix_nano)?;
                     if let Some(head) = state {
-                        db.fold_frontier(id, &head.latest_transition)?;
+                        db.fold_frontier(&head)?;
                     }
                 }
                 Loaded::Quarantined(reason) => {

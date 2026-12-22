@@ -6,8 +6,8 @@ use axum::{
     Json, Router,
 };
 use scry_alert::{
-    delivery_expires_at, DeliveryCursor, DeliveryFilter, DeliveryOutcome, DeliveryResult,
-    DeliveryStatus, DeliverySummary, MonitorId, NotificationKind, NotificationTargetId,
+    DeliveryCursor, DeliveryFilter, DeliveryOutcome, DeliveryResult, DeliveryStatus,
+    DeliverySummary, MonitorId, NotificationKind, NotificationTargetId,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -66,9 +66,12 @@ struct DeliveryView {
     status: DeliveryStatus,
     paused: bool,
     blocked: bool,
+    /// A silence covers it; `next_attempt_at_unix_nano` is when that ends.
+    held: bool,
     attempt_count: usize,
     created_at_unix_nano: String,
-    expires_at_unix_nano: String,
+    /// `None` while held: a silence does not use up the delivery window.
+    expires_at_unix_nano: Option<String>,
     next_attempt_at_unix_nano: Option<String>,
     last_result_at_unix_nano: Option<String>,
     last_http_status: Option<u16>,
@@ -95,9 +98,10 @@ impl From<DeliverySummary> for DeliveryView {
             status: state.status,
             paused,
             blocked,
+            held: state.held,
             attempt_count: state.attempt_count,
             created_at_unix_nano: event.created_at_unix_nano.to_string(),
-            expires_at_unix_nano: delivery_expires_at(event.created_at_unix_nano).to_string(),
+            expires_at_unix_nano: state.expires_at().map(|at| at.to_string()),
             next_attempt_at_unix_nano: state.next_attempt_at_unix_nano.map(|at| at.to_string()),
             last_result_at_unix_nano: state.last_result_at_unix_nano.map(|at| at.to_string()),
             last_http_status: state.last_http_status,
@@ -109,7 +113,7 @@ impl From<DeliverySummary> for DeliveryView {
 #[derive(Serialize)]
 struct DeliveryDetail {
     delivery: DeliveryView,
-    /// Oldest first. An `abandoned` entry ended the delivery without a send.
+    /// Oldest first. Those that are not attempts explain why nothing was sent.
     results: Vec<ResultView>,
 }
 

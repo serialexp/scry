@@ -15,7 +15,7 @@ use crate::{
 /// deletion tombstones for monitors and targets, ordered state by
 /// `(monitor_revision, last_slot_id)`, and stored the scheduling fields as
 /// columns. Older projections are dropped and rebuilt from object storage.
-pub const ALERTS_SCHEMA_VERSION: u32 = 4;
+pub const ALERTS_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Error)]
 pub enum AlertsDbError {

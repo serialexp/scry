@@ -9,14 +9,20 @@
 //! Delivery is at least once. A worker that dies between the receiver's answer
 //! and writing its result leaves no trace, and the next worker sends again
 //! with the same `Idempotency-Key`.
+//!
+//! Silences are applied here and nowhere else. While one covers the monitor, a
+//! Firing is *held*. If the alert is still open when the silence ends, the
+//! Firing is released with a fresh delivery window; if not, it and its Resolved
+//! end without being sent. A Resolved whose Firing did go out is sent even
+//! during a silence, because it closes something the receiver has open.
 
 use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use object_store::ObjectStore;
 use scry_alert::{
-    delivery_expires_at, next_attempt_at, AlertStore, AlertStoreError, AlertsDb, DeliveryOutcome,
-    DeliveryResult, DeliveryState, IntentBody, NotificationIntent, NotificationTarget, OutboxEvent,
-    SecretKeyring, DELIVERY_RESULT_SCHEMA_VERSION,
+    next_attempt_at, AlertStore, AlertStoreError, AlertsDb, DeliveryOutcome, DeliveryResult,
+    DeliveryState, DeliveryStatus, IntentBody, NotificationIntent, NotificationKind,
+    NotificationTarget, OutboxEvent, SecretKeyring, SilenceSet, DELIVERY_RESULT_SCHEMA_VERSION,
 };
 use scry_cluster::{LeaseGuard, LeaseProvider};
 use tokio::sync::Mutex;
@@ -121,7 +127,7 @@ async fn deliver_under_lease(
     if skipped > 0 {
         tracing::error!(event_id = %event.event_id, skipped, "ignoring invalid notification delivery results");
     }
-    let Some(state) = context
+    let Some(mut state) = context
         .db
         .lock()
         .await
@@ -130,14 +136,64 @@ async fn deliver_under_lease(
         return Ok(Delivery::Gone);
     };
     let now = (context.clock)();
-    if state
-        .next_attempt_at_unix_nano
-        .is_none_or(|next_attempt| next_attempt > now)
-    {
+    // A held event is looked at whenever it is taken up: its silence may have
+    // been ended or extended since the hold was recorded.
+    let due = state.held
+        || state
+            .next_attempt_at_unix_nano
+            .is_some_and(|next_attempt| next_attempt <= now);
+    if state.status.is_terminal() || !due {
         return Ok(Delivery::Folded(state));
     }
 
-    let expired = now >= delivery_expires_at(event.created_at_unix_nano);
+    let decision = match apply_silences(context, &alert_store, event, &state, now).await? {
+        Silencing::None => None,
+        Silencing::Hold { until } if state.held => {
+            let mut db = context.db.lock().await;
+            db.hold_delivery(event.event_id, until, recheck_at(now))?;
+            state.next_attempt_at_unix_nano = Some(until);
+            return Ok(Delivery::Folded(state));
+        }
+        Silencing::Hold { until } => Some((DeliveryOutcome::Held, Some(until))),
+        Silencing::Release => Some((DeliveryOutcome::Released, None)),
+        Silencing::End => Some((DeliveryOutcome::Silenced, None)),
+    };
+    if let Some((outcome, next)) = decision {
+        if fence.check().is_err() {
+            return Ok(Delivery::Busy);
+        }
+        let decided_at = (context.clock)();
+        let result = DeliveryResult {
+            schema_version: DELIVERY_RESULT_SCHEMA_VERSION,
+            event_id: event.event_id,
+            attempt_id: Uuid::now_v7(),
+            worker_id: context.worker_id,
+            started_at_unix_nano: decided_at,
+            finished_at_unix_nano: decided_at,
+            outcome,
+            http_status: None,
+            error_class: None,
+            next_attempt_at_unix_nano: next,
+        };
+        record_result(&alert_store, &result).await;
+        let mut db = context.db.lock().await;
+        let Some(folded) =
+            db.fold_delivery_results(event.event_id, std::slice::from_ref(&result))?
+        else {
+            return Ok(Delivery::Gone);
+        };
+        if let Some(until) = next {
+            db.hold_delivery(event.event_id, until, recheck_at(now))?;
+        }
+        state = folded;
+        if outcome != DeliveryOutcome::Released {
+            return Ok(Delivery::Folded(state));
+        }
+    }
+
+    let expired = state
+        .expires_at()
+        .is_some_and(|expires_at| (context.clock)() >= expires_at);
     let attempt = match read_attempt(context, &alert_store, event).await? {
         Preparation::Disabled if expired => Err(Refusal::End("target_disabled".into())),
         Preparation::Disabled => return Ok(Delivery::Paused),
@@ -166,7 +222,7 @@ async fn deliver_under_lease(
     let next = (conclusion.outcome == DeliveryOutcome::RetryableFailure)
         .then(|| {
             next_attempt_at(
-                event.created_at_unix_nano,
+                state.window_start_unix_nano,
                 finished_at,
                 state.attempt_count + 1,
                 conclusion
@@ -197,6 +253,111 @@ async fn deliver_under_lease(
         .await
         .fold_delivery_results(event.event_id, std::slice::from_ref(&result))?;
     Ok(state.map_or(Delivery::Gone, Delivery::Folded))
+}
+
+/// When to look again at an event whose hold raced with the end of its alert.
+fn recheck_at(now: u64) -> u64 {
+    now.saturating_add(BUSY_DEFER.as_nanos() as u64)
+}
+
+/// What the silences mean for an unfinished event.
+enum Silencing {
+    /// Nothing: deliver as usual.
+    None,
+    Hold {
+        until: u64,
+    },
+    /// It was held, the silence is over, and the alert is still firing.
+    Release,
+    /// There is nothing left to tell.
+    End,
+}
+
+async fn apply_silences(
+    context: &DeliveryContext,
+    alert_store: &AlertStore<'_>,
+    event: &OutboxEvent,
+    state: &DeliveryState,
+    now: u64,
+) -> Result<Silencing, AlertStoreError> {
+    match event.kind {
+        NotificationKind::Firing => {
+            // Expired before any silence covered it: an ordinary failure.
+            if state.expires_at().is_some_and(|at| now >= at) {
+                return Ok(Silencing::None);
+            }
+            let until = read_silences(alert_store)
+                .await?
+                .silenced_until(event.monitor_id, now);
+            if until.is_none() && !state.held {
+                return Ok(Silencing::None);
+            }
+            if !still_firing(context, alert_store, event).await? {
+                return Ok(Silencing::End);
+            }
+            Ok(until.map_or(Silencing::Release, |until| Silencing::Hold { until }))
+        }
+        NotificationKind::Resolved => {
+            let Some(firing) = event.firing_event_id.filter(|_| state.attempt_count == 0) else {
+                return Ok(Silencing::None);
+            };
+            let (results, _) = alert_store.list_delivery_results(firing).await?;
+            let firing = DeliveryState::fold(0, &results);
+            // After an attempt the receiver may know, whatever it answered.
+            let never_told = firing.attempt_count == 0
+                && (firing.held || firing.status == DeliveryStatus::Silenced);
+            Ok(if never_told {
+                Silencing::End
+            } else {
+                Silencing::None
+            })
+        }
+    }
+}
+
+/// The silences as every instance sees them. An unusable record silences
+/// nothing: an unwanted notification is better than a missing one.
+async fn read_silences(alert_store: &AlertStore<'_>) -> Result<SilenceSet, AlertStoreError> {
+    Ok(match definite(alert_store.read_silences().await)? {
+        Ok((silences, _)) => silences,
+        Err(error) => {
+            tracing::error!(error = %error, "alert silences are unusable; notifying as if there were none");
+            SilenceSet::default()
+        }
+    })
+}
+
+/// Whether the incident that `event` announces is still open on a monitor that
+/// still exists. Records that cannot tell count as yes.
+async fn still_firing(
+    context: &DeliveryContext,
+    alert_store: &AlertStore<'_>,
+    event: &OutboxEvent,
+) -> Result<bool, AlertStoreError> {
+    let head = alert_store
+        .read_state_head(event.monitor_id, &context.deployment_id)
+        .await;
+    match definite(head)? {
+        Ok(Some(head)) => {
+            let opened = head.value.open_incident;
+            if opened.is_none_or(|opened| opened.transition.sequence != event.transition_sequence) {
+                return Ok(false);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(monitor_id = %event.monitor_id, error = %error, "alert state is unusable; assuming the alert is still firing");
+        }
+    }
+    Ok(
+        match definite(alert_store.read_rule_head(event.monitor_id).await)? {
+            Ok(rule) => !rule.value.deleted,
+            Err(error) => {
+                tracing::error!(monitor_id = %event.monitor_id, error = %error, "alert rule is unusable; assuming the alert is still firing");
+                true
+            }
+        },
+    )
 }
 
 /// Why no request can be made right now.

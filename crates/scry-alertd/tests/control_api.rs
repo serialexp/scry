@@ -467,3 +467,217 @@ async fn a_monitor_only_gains_notification_targets_that_exist() {
     );
     api.server.abort();
 }
+
+#[tokio::test]
+async fn silences_are_created_edited_and_ended_once_per_command() {
+    let deployment = Uuid::new_v4();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let rule = monitor();
+    AlertStore::new(store.as_ref())
+        .create_rule_revision(&rule, &Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/silences", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve_control_for_test(
+        listener,
+        TOKEN.into(),
+        store.clone(),
+        AlertsDb::open_in_memory(deployment).unwrap(),
+        vec![],
+    ));
+    let client = reqwest::Client::new();
+    let send = |method: reqwest::Method,
+                path: String,
+                command: Uuid,
+                revision: Option<u64>,
+                body: Option<serde_json::Value>| {
+        let mut request = client
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(TOKEN)
+            .header("idempotency-key", command.to_string());
+        if let Some(revision) = revision {
+            request = request.header("if-match", format!("\"{revision}\""));
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            let body: serde_json::Value = response.json().await.unwrap_or_default();
+            (status, body)
+        }
+    };
+    let list = || send(reqwest::Method::GET, String::new(), Uuid::nil(), None, None);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let hour = 3_600 * 1_000_000_000_u64;
+    let request = |ends_at: u64| {
+        serde_json::json!({
+            "scope": { "kind": "monitors", "ids": [rule.id] },
+            "reason": " deploy ",
+            "ends_at_unix_nano": ends_at.to_string(),
+        })
+    };
+    let post = reqwest::Method::POST;
+
+    assert_eq!(list().await.1["silences"], serde_json::json!([]));
+    let command = Uuid::new_v4();
+    let wanted = request(now + hour);
+    let (status, created) = send(
+        post.clone(),
+        String::new(),
+        command,
+        None,
+        Some(wanted.clone()),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["status"], "active");
+    assert_eq!(created["reason"], "deploy");
+    assert_eq!(created["revision"], "1");
+    let replay = send(post.clone(), String::new(), command, None, Some(wanted)).await;
+    assert_eq!(replay, (201, created.clone()), "the same silence");
+    let reused = request(now + 2 * hour);
+    let reused = send(post.clone(), String::new(), command, None, Some(reused)).await;
+    assert_eq!(reused.0, 409, "a command is one request");
+    assert_eq!(list().await.1["silences"], serde_json::json!([created]));
+
+    let unknown = serde_json::json!({
+        "scope": { "kind": "monitors", "ids": [Uuid::new_v4()] },
+        "ends_at_unix_nano": (now + hour).to_string(),
+    });
+    let past = request(now - hour);
+    let number = serde_json::json!({ "scope": { "kind": "all" }, "ends_at_unix_nano": "soon" });
+    for invalid in [unknown, past, number] {
+        let (status, body) = send(
+            post.clone(),
+            String::new(),
+            Uuid::new_v4(),
+            None,
+            Some(invalid),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+    }
+
+    let path = format!("/{}", created["id"].as_str().unwrap());
+    let put = reqwest::Method::PUT;
+    let mut edit = request(now + 3 * hour);
+    edit["scope"] = serde_json::json!({ "kind": "all" });
+    edit["starts_at_unix_nano"] = (now + 2 * hour).to_string().into();
+    let edited = send(
+        put.clone(),
+        path.clone(),
+        Uuid::new_v4(),
+        Some(1),
+        Some(edit.clone()),
+    )
+    .await;
+    assert_eq!(edited.0, 200, "{}", edited.1);
+    assert_eq!(edited.1["status"], "scheduled");
+    assert_eq!(edited.1["revision"], "2");
+    assert_eq!(
+        edited.1["created_at_unix_nano"],
+        created["created_at_unix_nano"]
+    );
+    let stale = send(
+        put.clone(),
+        path.clone(),
+        Uuid::new_v4(),
+        Some(1),
+        Some(edit),
+    )
+    .await;
+    assert_eq!(stale.0, 409);
+
+    // An edit that lost its revision to another one is not reported as done.
+    let command = Uuid::new_v4();
+    let extended = Some(request(now + 4 * hour));
+    let won = send(
+        put.clone(),
+        path.clone(),
+        command,
+        Some(2),
+        extended.clone(),
+    )
+    .await;
+    assert_eq!((won.0, &won.1["revision"]), (200, &"3".into()));
+    let alerts = AlertStore::new(store.as_ref());
+    let (mut set, _) = alerts.read_silences().await.unwrap();
+    set.silences[0].reason = "someone else's".into();
+    let key = object_store::path::Path::from(scry_alert::SILENCES_KEY);
+    let set = serde_json::to_vec(&set).unwrap();
+    store.put(&key, set.into()).await.unwrap();
+    let lost = send(put, path.clone(), command, Some(2), extended).await;
+    assert_eq!(lost.0, 409);
+
+    let delete = reqwest::Method::DELETE;
+    let command = Uuid::new_v4();
+    let ended = send(delete.clone(), path.clone(), command, Some(3), None).await;
+    assert_eq!((ended.0, &ended.1["status"]), (200, &"ended".into()));
+    let replay = send(delete.clone(), path.clone(), command, Some(3), None).await;
+    assert_eq!(replay, ended);
+    let twice = send(delete.clone(), path, Uuid::new_v4(), Some(4), None).await;
+    assert_eq!(twice.0, 409, "it has already ended");
+    let missing = format!("/{}", Uuid::new_v4());
+    let missing = send(delete, missing, Uuid::new_v4(), Some(1), None).await;
+    assert_eq!(missing.0, 404);
+    assert_eq!(list().await.1["silences"], serde_json::json!([ended.1]));
+    server.abort();
+}
+
+/// Every silence shares one object, so edits of different ones collide there.
+#[tokio::test]
+async fn concurrent_silences_all_take_effect() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/silences", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve_control_for_test(
+        listener,
+        TOKEN.into(),
+        store.clone(),
+        AlertsDb::open_in_memory(Uuid::new_v4()).unwrap(),
+        vec![],
+    ));
+    let client = reqwest::Client::new();
+    let ends_at = (i64::MAX as u64).to_string();
+    let too_long = client
+        .post(&url)
+        .bearer_auth(TOKEN)
+        .header("idempotency-key", Uuid::new_v4().to_string())
+        .json(&serde_json::json!({ "scope": { "kind": "all" }, "ends_at_unix_nano": ends_at }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_long.status(), 400);
+
+    let ends_at = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+    let ends_at = ends_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        .to_string();
+    let body = serde_json::json!({ "scope": { "kind": "all" }, "ends_at_unix_nano": ends_at });
+    let created = futures::future::join_all((0..6).map(|_| {
+        client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .header("idempotency-key", Uuid::new_v4().to_string())
+            .json(&body)
+            .send()
+    }))
+    .await;
+    assert!(created
+        .into_iter()
+        .all(|response| response.unwrap().status() == 201));
+    let (set, _) = AlertStore::new(store.as_ref())
+        .read_silences()
+        .await
+        .unwrap();
+    assert_eq!(set.silences.len(), 6);
+    server.abort();
+}

@@ -229,6 +229,17 @@ impl TransitionRef {
     }
 }
 
+/// An incident that somebody was to be told about and that has not ended.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenIncident {
+    /// The transition holding its Firing notifications. A silence can hold
+    /// those for longer than transitions are otherwise looked back for.
+    pub transition: TransitionRef,
+    /// Targets its Firing is addressed to, and so owed its Resolved.
+    pub notification_target_ids: Vec<NotificationTargetId>,
+}
+
 /// The CAS-advanced visibility authority for one monitor's alert state.
 ///
 /// Every evaluated slot advances this head and it embeds the complete current
@@ -243,10 +254,9 @@ pub struct StateHead {
     pub monitor_id: MonitorId,
     pub state: AlertState,
     pub latest_transition: TransitionRef,
-    /// Targets told that the current incident is firing, and so owed its
-    /// Resolved. Empty when no incident is open.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub open_notification_targets: Vec<NotificationTargetId>,
+    /// `None` also while an incident is open that notified nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_incident: Option<OpenIncident>,
     pub updated_at_unix_nano: u64,
 }
 
@@ -275,8 +285,13 @@ impl StateHead {
         {
             return Err("state head is older than its latest transition");
         }
-        if !self.open_notification_targets.is_empty() && !self.state.is_active() {
-            return Err("state head owes notifications without an open incident");
+        if let Some(incident) = &self.open_incident {
+            if !self.state.is_active() {
+                return Err("state head owes notifications without an open incident");
+            }
+            if incident.transition.sequence > transition.sequence {
+                return Err("state head opened its incident in the future");
+            }
         }
         Ok(())
     }
@@ -528,7 +543,7 @@ mod tests {
             // Later slots advance the head without a new transition.
             state: state(1, AlertStatus::Firing, 1, 9),
             latest_transition: transition.reference().unwrap(),
-            open_notification_targets: vec![],
+            open_incident: None,
             updated_at_unix_nano: 9,
         };
         head.validate("deployment", id).unwrap();
@@ -541,8 +556,14 @@ mod tests {
         assert!(head.verify_transition(&tampered).is_err());
 
         let mut owed = head.clone();
-        owed.open_notification_targets = vec![NotificationTargetId::new()];
+        owed.open_incident = Some(OpenIncident {
+            transition: head.latest_transition.clone(),
+            notification_target_ids: vec![NotificationTargetId::new()],
+        });
         owed.validate("deployment", id).unwrap();
+        let mut early = owed.clone();
+        early.open_incident.as_mut().unwrap().transition.sequence = 2;
+        assert!(early.validate("deployment", id).is_err());
         owed.state.status = AlertStatus::Inactive;
         owed.latest_transition.status = AlertStatus::Inactive;
         assert!(owed.validate("deployment", id).is_err());

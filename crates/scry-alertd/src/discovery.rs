@@ -14,7 +14,11 @@ use scry_alert::{
 };
 use tokio::{sync::watch, time::Instant};
 
-use crate::{delivery::DeliveryContext, projection::DELIVERY_HISTORY};
+use crate::{
+    delivery::DeliveryContext,
+    projection::DELIVERY_HISTORY,
+    silences::{release_held, RELEASE_INTERVAL},
+};
 
 const TICK: Duration = Duration::from_secs(1);
 const GAPS_PER_PAGE: usize = 256;
@@ -40,11 +44,18 @@ pub async fn run(context: Arc<DeliveryContext>, mut shutdown: watch::Receiver<bo
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut prune_at = Instant::now();
+    let mut release_at = Instant::now();
     let work = async {
         loop {
             interval.tick().await;
             if let Err(error) = discovery.pass(&context).await {
                 tracing::warn!(error = %error, "notification discovery pass failed");
+            }
+            if Instant::now() >= release_at {
+                release_at = Instant::now() + RELEASE_INTERVAL;
+                if let Err(error) = release_held(&context).await {
+                    tracing::warn!(error = %error, "checking notifications held by silences failed");
+                }
             }
             if Instant::now() >= prune_at {
                 prune_at = Instant::now() + PRUNE_INTERVAL;
@@ -123,13 +134,31 @@ enum WalkError {
 ///
 /// Everything still deliverable is inserted at once, before older history is
 /// read: were a Resolved inserted without the undelivered Firing before it, it
-/// could be sent first. Only a transient error leaves the gap open.
+/// could be sent first. The transition that opened the current incident is
+/// among them however old it is, because a silence may still hold its
+/// notifications. Only a transient error leaves the gap open.
 async fn walk(context: &DeliveryContext, gap: &FrontierGap) -> Result<(), WalkError> {
     let alert_store = AlertStore::new(context.store.as_ref());
     let now = (context.clock)();
     let history_start = now.saturating_sub(DELIVERY_HISTORY.as_nanos() as u64);
     let deliverable_start = now.saturating_sub(DELIVERABLE_NANOS);
     let mut events: Vec<OutboxEvent> = Vec::new();
+    // A newer one is part of the walk below.
+    let opened_by = gap.opened_by.as_ref().filter(|opened| {
+        opened.sequence > gap.folded_sequence && opened.created_at_unix_nano < deliverable_start
+    });
+    if let Some(opened) = opened_by {
+        let read = alert_store
+            .read_referenced_transition(gap.monitor_id, &context.deployment_id, opened)
+            .await;
+        match read {
+            Ok(record) => events.extend(OutboxEvent::from_transition(&record, opened)),
+            Err(error) if error.is_transient() => return Err(error.into()),
+            Err(error) => {
+                tracing::error!(monitor_id = %gap.monitor_id, sequence = opened.sequence, error = %error, "transition that opened an alert is unusable; a notification held by a silence is lost");
+            }
+        }
+    }
     let mut deliverable = true;
     let mut history = 0;
     let mut sequence = gap.head.sequence;

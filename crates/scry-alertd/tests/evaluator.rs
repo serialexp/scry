@@ -454,10 +454,11 @@ async fn an_incident_notifies_once_per_edge_and_resolves_whom_it_fired_at() {
             rule.id
         )
     );
-    assert_eq!(
-        harness.head(rule.id).await.open_notification_targets,
-        [pager.id]
-    );
+    let opened = harness.head(rule.id).await;
+    let incident = opened.open_incident.unwrap();
+    assert_eq!(incident.notification_target_ids, [pager.id]);
+    assert_eq!(incident.transition, opened.latest_transition);
+    assert_eq!(intent.firing_event_id, None);
 
     // Mid-incident the selection changes; the open incident keeps its audience.
     rule.revision = 2;
@@ -483,11 +484,12 @@ async fn an_incident_notifies_once_per_edge_and_resolves_whom_it_fired_at() {
         resolved.notification_intents[0].notification_id,
         intent.notification_id
     );
-    assert!(harness
-        .head(rule.id)
-        .await
-        .open_notification_targets
-        .is_empty());
+    assert_eq!(
+        resolved.notification_intents[0].firing_event_id,
+        Some(intent.event_id),
+        "whatever happened to the Firing decides about its Resolved"
+    );
+    assert_eq!(harness.head(rule.id).await.open_incident, None);
 
     // The next incident uses the new selection.
     let next = harness.observe(&rule, 7, 20.0).await.unwrap();
@@ -576,7 +578,7 @@ async fn disabling_a_firing_monitor_owes_nobody_a_resolved() {
     let state = committed(harness.evaluate(&rule, 2).await);
     assert_eq!(state.status, AlertStatus::Disabled);
     let head = harness.head(rule.id).await;
-    assert!(head.open_notification_targets.is_empty());
+    assert_eq!(head.open_incident, None);
     let record = AlertStore::new(harness.store.as_ref())
         .read_latest_transition(&head)
         .await
@@ -612,7 +614,10 @@ async fn an_interrupted_transition_is_finished_by_the_retry() {
         .unwrap()
         .unwrap()
         .value;
-    assert_eq!(head.open_notification_targets, [pager.id]);
+    assert_eq!(
+        head.open_incident.as_ref().unwrap().notification_target_ids,
+        [pager.id]
+    );
     assert_eq!(
         alerts.read_latest_transition(&head).await.unwrap().value,
         staged

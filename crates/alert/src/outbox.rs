@@ -16,7 +16,8 @@ use uuid::Uuid;
 
 use crate::{
     AlertsDb, AlertsDbError, DeliveryResult, DeliveryState, DeliveryStatus, MonitorId,
-    NotificationKind, NotificationTargetId, OutboxEvent, TransitionRecord, TransitionRef,
+    NotificationKind, NotificationTargetId, OutboxEvent, SilenceSet, StateHead, TransitionRecord,
+    TransitionRef,
 };
 
 /// `status < 2` in the partial indexes and queries means "not terminal"; see
@@ -25,7 +26,7 @@ use crate::{
 pub(crate) const OUTBOX_SCHEMA: &str = "
      CREATE TABLE notification_frontier (
        monitor_id BLOB PRIMARY KEY CHECK(length(monitor_id) = 16),
-       head_sequence INTEGER NOT NULL, head_json BLOB NOT NULL,
+       head_sequence INTEGER NOT NULL, head_json BLOB NOT NULL, opened_by_json BLOB,
        folded_sequence INTEGER NOT NULL
      ) STRICT, WITHOUT ROWID;
      CREATE INDEX notification_frontier_gap ON notification_frontier(monitor_id)
@@ -34,15 +35,18 @@ pub(crate) const OUTBOX_SCHEMA: &str = "
        event_id BLOB PRIMARY KEY CHECK(length(event_id) = 16),
        notification_id BLOB NOT NULL, monitor_id BLOB NOT NULL, monitor_name TEXT NOT NULL,
        target_id BLOB NOT NULL, sequence INTEGER NOT NULL, kind INTEGER NOT NULL,
-       created_at INTEGER NOT NULL, transition_json BLOB NOT NULL,
-       status INTEGER NOT NULL, blocked INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL,
+       created_at INTEGER NOT NULL, firing_event_id BLOB, transition_json BLOB NOT NULL,
+       status INTEGER NOT NULL, blocked INTEGER NOT NULL, held INTEGER NOT NULL,
+       window_start INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL,
        attempt_count INTEGER NOT NULL, last_result_at INTEGER, last_http_status INTEGER,
        last_error_class TEXT
      ) STRICT, WITHOUT ROWID;
      CREATE INDEX outbox_ready ON outbox(target_id, next_attempt_at)
        WHERE status < 2 AND blocked = 0;
-     CREATE INDEX outbox_ready_age ON outbox(target_id, created_at)
+     CREATE INDEX outbox_ready_age ON outbox(target_id, window_start)
        WHERE status < 2 AND blocked = 0;
+     CREATE INDEX outbox_held ON outbox(monitor_id, next_attempt_at)
+       WHERE status < 2 AND held = 1;
      CREATE INDEX outbox_instance ON outbox(notification_id, sequence) WHERE status < 2;
      CREATE INDEX outbox_recent ON outbox(created_at);
      CREATE INDEX outbox_by_monitor ON outbox(monitor_id, created_at);
@@ -58,6 +62,8 @@ pub(crate) const OUTBOX_SCHEMA: &str = "
 pub struct FrontierGap {
     pub monitor_id: MonitorId,
     pub head: TransitionRef,
+    /// The transition that opened the current incident, if it notified anyone.
+    pub opened_by: Option<TransitionRef>,
     /// Every transition up to this sequence is already folded.
     pub folded_sequence: u64,
 }
@@ -109,7 +115,8 @@ pub struct DeliveryCount {
 // The queries every dispatch and discovery pass runs, shared with the test that
 // pins their query plans.
 
-const GAPS_SQL: &str = "SELECT monitor_id, head_json, folded_sequence FROM notification_frontier
+const GAPS_SQL: &str = "SELECT monitor_id, head_json, opened_by_json, folded_sequence
+     FROM notification_frontier
      WHERE folded_sequence < head_sequence AND monitor_id > ?1
      ORDER BY monitor_id LIMIT ?2";
 
@@ -120,38 +127,50 @@ const UNBLOCK_SQL: &str = "UPDATE outbox SET blocked = 0 WHERE event_id =
      (SELECT event_id FROM outbox WHERE status < 2 AND notification_id = ?1
       ORDER BY sequence LIMIT 1)";
 
-/// Ready events of target ?1 due at ?2 and created at or before ?3.
+const NEXT_HELD_MONITOR_SQL: &str = "SELECT monitor_id FROM outbox
+     WHERE status < 2 AND held = 1 AND monitor_id > ?1 ORDER BY monitor_id LIMIT 1";
+
+/// Set when to look at the held events of monitor ?1 again. While a silence
+/// still covers it (?3) that is exactly ?2, when the silence ends; otherwise it
+/// is ?2 at the latest. An event that something waits for is left alone: its
+/// alert is over, and it is about to be ended.
+const RESCHEDULE_HELD_SQL: &str = "UPDATE outbox SET next_attempt_at = ?2
+     WHERE status < 2 AND held = 1 AND monitor_id = ?1
+       AND (next_attempt_at > ?2 OR (?3 AND next_attempt_at < ?2))
+       AND NOT EXISTS (SELECT 1 FROM outbox later
+         WHERE later.status < 2 AND later.notification_id = outbox.notification_id
+           AND later.sequence > outbox.sequence)";
+
+/// Ready events of target ?1 due at ?2 whose window started at or before ?3.
 fn due_sql(order: &str) -> String {
     format!(
         "SELECT event_id, notification_id, monitor_id, monitor_name, target_id, sequence, kind,
-           created_at, transition_json
+           created_at, firing_event_id, transition_json
          FROM outbox
          WHERE status < 2 AND blocked = 0 AND target_id = ?1 AND next_attempt_at <= ?2
-           AND created_at <= ?3 ORDER BY {order} LIMIT ?4"
+           AND window_start <= ?3 ORDER BY {order} LIMIT ?4"
     )
 }
 
 impl AlertsDb {
-    /// Record the newest committed transition a durable state head names.
-    pub fn fold_frontier(
-        &mut self,
-        monitor_id: MonitorId,
-        head: &TransitionRef,
-    ) -> Result<(), AlertsDbError> {
+    /// Record what a durable state head names: the newest committed transition
+    /// and the one that opened the current incident.
+    pub fn fold_frontier(&mut self, head: &StateHead) -> Result<(), AlertsDbError> {
         let tx = self.conn.transaction()?;
-        advance_frontier(&tx, monitor_id, head, 0)?;
+        advance_frontier(&tx, head, 0)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Fold a transition this process just committed. Its events are inserted
+    /// Fold a transition this process just committed with `head`. Its events are inserted
     /// directly when everything before it is folded; otherwise only the
     /// frontier advances and the chain walk inserts them in order.
     pub fn fold_transition(
         &mut self,
         record: &TransitionRecord,
-        reference: &TransitionRef,
+        head: &StateHead,
     ) -> Result<(), AlertsDbError> {
+        let reference = &head.latest_transition;
         let tx = self.conn.transaction()?;
         let folded: Option<u64> = tx
             .prepare_cached(
@@ -168,7 +187,7 @@ impl AlertsDb {
             }
         }
         let folded_to = if next { reference.sequence } else { 0 };
-        advance_frontier(&tx, record.monitor_id, reference, folded_to)?;
+        advance_frontier(&tx, head, folded_to)?;
         tx.commit()?;
         Ok(())
     }
@@ -185,15 +204,19 @@ impl AlertsDb {
             Ok((
                 row.get::<_, [u8; 16]>(0)?,
                 row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, u64>(2)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, u64>(3)?,
             ))
         })?;
         let mut gaps = Vec::new();
         for row in rows {
-            let (monitor_id, head, folded_sequence) = row?;
+            let (monitor_id, head, opened_by, folded_sequence) = row?;
             gaps.push(FrontierGap {
                 monitor_id: MonitorId(Uuid::from_bytes(monitor_id)),
                 head: serde_json::from_slice(&head)?,
+                opened_by: opened_by
+                    .map(|opened_by| serde_json::from_slice(&opened_by))
+                    .transpose()?,
                 folded_sequence,
             });
         }
@@ -240,8 +263,9 @@ impl AlertsDb {
     }
 
     /// Up to `limit` ready events of `target` that are due at `now`, most
-    /// overdue first. A disabled target only yields events created at or
-    /// before `expired_before`, which must be ended rather than sent.
+    /// overdue first. A disabled target only yields events whose delivery
+    /// window started at or before `expired_before`, which must be ended rather
+    /// than sent.
     pub fn due_deliveries(
         &self,
         target: NotificationTargetId,
@@ -250,12 +274,12 @@ impl AlertsDb {
         limit: usize,
     ) -> Result<Vec<OutboxEvent>, AlertsDbError> {
         let id = target.0.as_bytes().as_slice();
-        let (order, created_until) = match self.target_availability(target)? {
+        let (order, started_until) = match self.target_availability(target)? {
             TargetAvailability::Deliverable => ("next_attempt_at", now),
-            TargetAvailability::Paused => ("created_at", expired_before),
+            TargetAvailability::Paused => ("window_start", expired_before),
         };
         let mut statement = self.conn.prepare_cached(&due_sql(order))?;
-        let rows = statement.query_map(params![id, now, created_until, limit as u64], raw_event)?;
+        let rows = statement.query_map(params![id, now, started_until, limit as u64], raw_event)?;
         rows.map(|row| row?.decode()).collect()
     }
 
@@ -311,7 +335,7 @@ impl AlertsDb {
         tx.prepare_cached(
             "UPDATE outbox SET status = ?2, attempt_count = ?3,
                next_attempt_at = coalesce(?4, next_attempt_at), last_result_at = ?5,
-               last_http_status = ?6, last_error_class = ?7
+               last_http_status = ?6, last_error_class = ?7, held = ?8, window_start = ?9
              WHERE event_id = ?1",
         )?
         .execute(params![
@@ -322,6 +346,8 @@ impl AlertsDb {
             state.last_result_at_unix_nano,
             state.last_http_status,
             state.last_error_class,
+            state.held,
+            state.window_start_unix_nano,
         ])?;
         if state.status.is_terminal() {
             tx.prepare_cached(UNBLOCK_SQL)?
@@ -340,6 +366,68 @@ impl AlertsDb {
                  WHERE event_id = ?1 AND status < 2",
             )?
             .execute(params![event_id.as_bytes().as_slice(), until])?;
+        Ok(())
+    }
+
+    /// Leave a held event until its silence ends at `until`. If its alert ended
+    /// while that was being decided, look again at `recheck_at` instead.
+    pub fn hold_delivery(
+        &mut self,
+        event_id: Uuid,
+        until: u64,
+        recheck_at: u64,
+    ) -> Result<(), AlertsDbError> {
+        self.conn
+            .prepare_cached(
+                "UPDATE outbox SET next_attempt_at = CASE WHEN EXISTS (
+                     SELECT 1 FROM outbox later
+                     WHERE later.status < 2 AND later.notification_id = outbox.notification_id
+                       AND later.sequence > outbox.sequence)
+                   THEN min(?2, ?3) ELSE ?2 END
+                 WHERE event_id = ?1 AND status < 2 AND held = 1",
+            )?
+            .execute(params![event_id.as_bytes().as_slice(), until, recheck_at])?;
+        Ok(())
+    }
+
+    /// Whether any event waits for a silence to end.
+    pub fn has_held_deliveries(&self) -> Result<bool, AlertsDbError> {
+        Ok(self.next_held_monitor(None)?.is_some())
+    }
+
+    fn next_held_monitor(
+        &self,
+        after: Option<MonitorId>,
+    ) -> Result<Option<MonitorId>, AlertsDbError> {
+        let after = after.map(|id| id.0.as_bytes().to_vec()).unwrap_or_default();
+        Ok(self
+            .conn
+            .prepare_cached(NEXT_HELD_MONITOR_SQL)?
+            .query_row([after], |row| row.get::<_, [u8; 16]>(0))
+            .optional()?
+            .map(|id| MonitorId(Uuid::from_bytes(id))))
+    }
+
+    /// Make every held event due when `silences`, as they are at `now`, let go
+    /// of its monitor. Delivery reads the durable silences again before it acts,
+    /// so this only decides when to look.
+    pub fn reschedule_held(
+        &mut self,
+        silences: &SilenceSet,
+        now: u64,
+    ) -> Result<(), AlertsDbError> {
+        let mut after = None;
+        while let Some(monitor_id) = self.next_held_monitor(after)? {
+            let until = silences.silenced_until(monitor_id, now);
+            self.conn
+                .prepare_cached(RESCHEDULE_HELD_SQL)?
+                .execute(params![
+                    monitor_id.0.as_bytes().as_slice(),
+                    until.unwrap_or(now),
+                    until.is_some(),
+                ])?;
+            after = Some(monitor_id);
+        }
         Ok(())
     }
 
@@ -414,7 +502,11 @@ impl AlertsDb {
     pub fn prune_deliveries(&mut self, before: u64, limit: usize) -> Result<usize, AlertsDbError> {
         let tx = self.conn.transaction()?;
         let mut pruned = 0;
-        for status in [DeliveryStatus::Succeeded, DeliveryStatus::DeliveryFailed] {
+        for status in [
+            DeliveryStatus::Succeeded,
+            DeliveryStatus::DeliveryFailed,
+            DeliveryStatus::Silenced,
+        ] {
             let ids: Vec<[u8; 16]> = tx
                 .prepare_cached(
                     "SELECT event_id FROM outbox WHERE status = ?1 AND created_at < ?2 LIMIT ?3",
@@ -439,23 +531,31 @@ impl AlertsDb {
 
 fn advance_frontier(
     tx: &Transaction<'_>,
-    monitor_id: MonitorId,
-    head: &TransitionRef,
+    head: &StateHead,
     folded_to: u64,
 ) -> Result<(), AlertsDbError> {
+    let newest = &head.latest_transition;
+    let opened_by = head
+        .open_incident
+        .as_ref()
+        .map(|incident| serde_json::to_vec(&incident.transition))
+        .transpose()?;
     tx.prepare_cached(
-        "INSERT INTO notification_frontier(monitor_id, head_sequence, head_json, folded_sequence)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO notification_frontier(monitor_id, head_sequence, head_json, folded_sequence,
+           opened_by_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(monitor_id) DO UPDATE SET
            head_sequence = excluded.head_sequence, head_json = excluded.head_json,
+           opened_by_json = excluded.opened_by_json,
            folded_sequence = max(notification_frontier.folded_sequence, excluded.folded_sequence)
          WHERE excluded.head_sequence >= notification_frontier.head_sequence",
     )?
     .execute(params![
-        monitor_id.0.as_bytes().as_slice(),
-        head.sequence,
-        serde_json::to_vec(head)?,
+        head.monitor_id.0.as_bytes().as_slice(),
+        newest.sequence,
+        serde_json::to_vec(newest)?,
         folded_to,
+        opened_by,
     ])?;
     Ok(())
 }
@@ -465,12 +565,12 @@ fn insert_event(tx: &Transaction<'_>, event: &OutboxEvent) -> Result<(), AlertsD
     let inserted = tx
         .prepare_cached(
             "INSERT INTO outbox(event_id, notification_id, monitor_id, monitor_name, target_id,
-               sequence, kind, created_at, transition_json, status, blocked, next_attempt_at,
-               attempt_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0,
+               sequence, kind, created_at, transition_json, firing_event_id, status, blocked,
+               held, window_start, next_attempt_at, attempt_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0,
                EXISTS(SELECT 1 FROM outbox WHERE status < 2 AND notification_id = ?2
                       AND sequence < ?6),
-               ?8, 0)
+               0, ?8, ?8, 0)
              ON CONFLICT(event_id) DO NOTHING",
         )?
         .execute(params![
@@ -483,6 +583,10 @@ fn insert_event(tx: &Transaction<'_>, event: &OutboxEvent) -> Result<(), AlertsD
             kind_code(event.kind),
             event.created_at_unix_nano,
             serde_json::to_vec(&event.transition)?,
+            event
+                .firing_event_id
+                .as_ref()
+                .map(|id| id.as_bytes().as_slice()),
         ])?;
     if inserted > 0 {
         // A chain walk can insert an earlier event after a later one.
@@ -491,6 +595,16 @@ fn insert_event(tx: &Transaction<'_>, event: &OutboxEvent) -> Result<(), AlertsD
              WHERE status < 2 AND notification_id = ?1 AND sequence > ?2 AND blocked = 0",
         )?
         .execute(params![notification_id, event.transition_sequence])?;
+        // The alert this follows is over, so there is no silence to wait for.
+        tx.prepare_cached(
+            "UPDATE outbox SET next_attempt_at = min(next_attempt_at, ?3)
+             WHERE status < 2 AND held = 1 AND notification_id = ?1 AND sequence < ?2",
+        )?
+        .execute(params![
+            notification_id,
+            event.transition_sequence,
+            event.created_at_unix_nano
+        ])?;
     }
     Ok(())
 }
@@ -524,6 +638,7 @@ struct OutboxEventColumns {
     transition_sequence: u64,
     kind: NotificationKind,
     created_at_unix_nano: u64,
+    firing_event_id: Option<Uuid>,
 }
 
 fn raw_event(row: &Row<'_>) -> Result<RawEvent, rusqlite::Error> {
@@ -542,8 +657,9 @@ fn raw_event(row: &Row<'_>) -> Result<RawEvent, rusqlite::Error> {
                 other => return Err(rusqlite::Error::IntegralValueOutOfRange(6, other.into())),
             },
             created_at_unix_nano: row.get(7)?,
+            firing_event_id: row.get::<_, Option<[u8; 16]>>(8)?.map(Uuid::from_bytes),
         },
-        transition: row.get(8)?,
+        transition: row.get(9)?,
     })
 }
 
@@ -559,15 +675,17 @@ impl RawEvent {
             transition_sequence: event.transition_sequence,
             kind: event.kind,
             created_at_unix_nano: event.created_at_unix_nano,
+            firing_event_id: event.firing_event_id,
             transition: serde_json::from_slice(&self.transition)?,
         })
     }
 }
 
 const SELECT_SUMMARY: &str = "SELECT o.event_id, o.notification_id, o.monitor_id, o.monitor_name,
-       o.target_id, o.sequence, o.kind, o.created_at, o.transition_json,
+       o.target_id, o.sequence, o.kind, o.created_at, o.firing_event_id, o.transition_json,
        o.status, o.attempt_count, o.next_attempt_at, o.last_result_at, o.last_http_status,
-       o.last_error_class, o.blocked, t.name, t.enabled, coalesce(t.deleted, 1)
+       o.last_error_class, o.blocked, t.name, t.enabled, coalesce(t.deleted, 1), o.held,
+       o.window_start
      FROM outbox o LEFT JOIN notification_targets t ON t.target_id = o.target_id";
 
 struct RawSummary {
@@ -579,22 +697,24 @@ struct RawSummary {
 }
 
 fn raw_summary(row: &Row<'_>) -> Result<RawSummary, rusqlite::Error> {
-    let status = status_from_code(row, 9)?;
+    let status = status_from_code(row, 10)?;
     let open = !status.is_terminal();
-    let live_target = !row.get::<_, bool>(18)?;
+    let live_target = !row.get::<_, bool>(19)?;
     Ok(RawSummary {
         event: raw_event(row)?,
         state: DeliveryState {
             status,
-            attempt_count: row.get::<_, u64>(10)? as usize,
-            next_attempt_at_unix_nano: open.then(|| row.get(11)).transpose()?,
-            last_result_at_unix_nano: row.get(12)?,
-            last_http_status: row.get(13)?,
-            last_error_class: row.get(14)?,
+            attempt_count: row.get::<_, u64>(11)? as usize,
+            held: row.get(20)?,
+            window_start_unix_nano: row.get(21)?,
+            next_attempt_at_unix_nano: open.then(|| row.get(12)).transpose()?,
+            last_result_at_unix_nano: row.get(13)?,
+            last_http_status: row.get(14)?,
+            last_error_class: row.get(15)?,
         },
-        paused: open && live_target && !row.get::<_, bool>(17)?,
-        blocked: open && row.get::<_, bool>(15)?,
-        target_name: if live_target { row.get(16)? } else { None },
+        paused: open && live_target && !row.get::<_, bool>(18)?,
+        blocked: open && row.get::<_, bool>(16)?,
+        target_name: if live_target { row.get(17)? } else { None },
     })
 }
 
@@ -623,6 +743,7 @@ fn status_code(status: DeliveryStatus) -> u8 {
         DeliveryStatus::Retrying => 1,
         DeliveryStatus::Succeeded => 2,
         DeliveryStatus::DeliveryFailed => 3,
+        DeliveryStatus::Silenced => 4,
     }
 }
 
@@ -632,6 +753,7 @@ fn status_from_code(row: &Row<'_>, index: usize) -> Result<DeliveryStatus, rusql
         1 => DeliveryStatus::Retrying,
         2 => DeliveryStatus::Succeeded,
         3 => DeliveryStatus::DeliveryFailed,
+        4 => DeliveryStatus::Silenced,
         other => {
             return Err(rusqlite::Error::IntegralValueOutOfRange(
                 index,
@@ -645,9 +767,10 @@ fn status_from_code(row: &Row<'_>, index: usize) -> Result<DeliveryStatus, rusql
 mod tests {
     use super::*;
     use crate::{
-        AlertStatus, BuiltInTargetFormat, DeliveryOutcome, LogicalSecretId, NotificationTarget,
-        NotificationTargetKind, TargetFormat, ALERT_RECORD_SCHEMA_VERSION,
-        DELIVERY_RESULT_SCHEMA_VERSION,
+        AlertState, AlertStatus, BuiltInTargetFormat, DeliveryOutcome, LogicalSecretId,
+        NotificationTarget, NotificationTargetKind, OpenIncident, Silence, SilenceId, SilenceScope,
+        TargetFormat, ALERT_RECORD_SCHEMA_VERSION, DELIVERY_RESULT_SCHEMA_VERSION,
+        SILENCE_SCHEMA_VERSION, STATE_RECORD_SCHEMA_VERSION,
     };
 
     fn db() -> AlertsDb {
@@ -662,6 +785,32 @@ mod tests {
             status: AlertStatus::Firing,
             sha256: "digest".into(),
             created_at_unix_nano: sequence,
+        }
+    }
+
+    fn head(monitor_id: MonitorId, sequence: u64, opened_by: Option<u64>) -> StateHead {
+        StateHead {
+            schema_version: STATE_RECORD_SCHEMA_VERSION,
+            deployment_id: "d".into(),
+            monitor_id,
+            state: AlertState {
+                monitor_revision: 1,
+                status: AlertStatus::Firing,
+                since_unix_nano: 1,
+                last_evaluated_at_unix_nano: 1,
+                last_slot_id: sequence,
+                last_value: None,
+                last_error_class: None,
+                transition_sequence: sequence,
+                stale: false,
+                interrupted: None,
+            },
+            latest_transition: reference(sequence),
+            open_incident: opened_by.map(|sequence| OpenIncident {
+                transition: reference(sequence),
+                notification_target_ids: vec![],
+            }),
+            updated_at_unix_nano: 1,
         }
     }
 
@@ -684,6 +833,7 @@ mod tests {
                 NotificationKind::Resolved
             },
             created_at_unix_nano: created_at,
+            firing_event_id: None,
             transition: reference(sequence),
         }
     }
@@ -831,14 +981,76 @@ mod tests {
     }
 
     #[test]
+    fn held_events_follow_the_silences_and_the_end_of_their_alert() {
+        let mut db = db();
+        let (noisy, other, pager) = (
+            MonitorId::new(),
+            MonitorId::new(),
+            NotificationTargetId::new(),
+        );
+        let first = event(noisy, pager, 1, 10);
+        let second = event(other, pager, 1, 11);
+        db.fold_events(noisy, &[first.clone(), second.clone()], None)
+            .unwrap();
+        assert!(!db.has_held_deliveries().unwrap());
+        for event in [&first, &second] {
+            let state = db
+                .fold_delivery_results(
+                    event.event_id,
+                    &[result(event, DeliveryOutcome::Held, Some(500))],
+                )
+                .unwrap()
+                .unwrap();
+            assert!(state.held);
+        }
+        assert!(db.has_held_deliveries().unwrap());
+        assert!(due(&db, pager, 499).is_empty());
+
+        let silences = |ends_at| SilenceSet {
+            schema_version: SILENCE_SCHEMA_VERSION,
+            silences: vec![Silence {
+                id: SilenceId(Uuid::new_v4()),
+                revision: 1,
+                scope: SilenceScope::Monitors { ids: vec![noisy] },
+                reason: String::new(),
+                starts_at_unix_nano: 10,
+                ends_at_unix_nano: ends_at,
+                created_at_unix_nano: 10,
+                updated_at_unix_nano: 10,
+            }],
+        };
+        // Shortened for one monitor, over for the other.
+        db.reschedule_held(&silences(300), 100).unwrap();
+        assert_eq!(due(&db, pager, 100), [second.event_id]);
+        assert_eq!(due(&db, pager, 300), [second.event_id, first.event_id]);
+        // Extended. An event that is already due is not pushed back.
+        db.reschedule_held(&silences(900), 200).unwrap();
+        assert_eq!(due(&db, pager, 899), [second.event_id]);
+
+        // Its Resolved makes a held Firing due, and keeps it so.
+        let resolved = event(noisy, pager, 2, 250);
+        db.fold_events(noisy, std::slice::from_ref(&resolved), None)
+            .unwrap();
+        db.reschedule_held(&silences(900), 250).unwrap();
+        assert_eq!(due(&db, pager, 250), [second.event_id, first.event_id]);
+        let ended = result(&first, DeliveryOutcome::Silenced, None);
+        db.fold_delivery_results(first.event_id, &[ended]).unwrap();
+        let summary = db.get_delivery(first.event_id).unwrap().unwrap();
+        assert_eq!(summary.state.status, DeliveryStatus::Silenced);
+        assert!(!summary.state.held);
+        assert_eq!(due(&db, pager, 250), [second.event_id, resolved.event_id]);
+    }
+
+    #[test]
     fn frontier_gaps_close_only_when_the_walk_completes() {
         let mut db = db();
         let (monitor, pager) = (MonitorId::new(), NotificationTargetId::new());
-        db.fold_frontier(monitor, &reference(3)).unwrap();
-        db.fold_frontier(monitor, &reference(2)).unwrap();
+        db.fold_frontier(&head(monitor, 3, Some(1))).unwrap();
+        db.fold_frontier(&head(monitor, 2, None)).unwrap();
         let gap = FrontierGap {
             monitor_id: monitor,
             head: reference(3),
+            opened_by: Some(reference(1)),
             folded_sequence: 0,
         };
         assert_eq!(
@@ -851,8 +1063,9 @@ mod tests {
         assert_eq!(db.frontier_gaps(None, 10).unwrap(), [gap]);
         db.fold_events(monitor, &[], Some(3)).unwrap();
         assert!(db.frontier_gaps(None, 10).unwrap().is_empty());
-        db.fold_frontier(monitor, &reference(4)).unwrap();
-        assert_eq!(db.frontier_gaps(None, 10).unwrap()[0].folded_sequence, 3);
+        db.fold_frontier(&head(monitor, 4, None)).unwrap();
+        let gap = &db.frontier_gaps(None, 10).unwrap()[0];
+        assert_eq!((gap.folded_sequence, &gap.opened_by), (3, &None));
     }
 
     #[test]
@@ -968,7 +1181,10 @@ mod tests {
             // Either ready index leads with the target.
             (NEXT_TARGET_SQL.to_owned(), "outbox_ready"),
             (due_sql("next_attempt_at"), "outbox_ready "),
-            (due_sql("created_at"), "outbox_ready_age "),
+            (due_sql("window_start"), "outbox_ready_age "),
+            (NEXT_HELD_MONITOR_SQL.to_owned(), "outbox_held "),
+            (RESCHEDULE_HELD_SQL.to_owned(), "outbox_held "),
+            (RESCHEDULE_HELD_SQL.to_owned(), "outbox_instance "),
             (UNBLOCK_SQL.to_owned(), "outbox_instance "),
         ] {
             let plan = plan(&sql);

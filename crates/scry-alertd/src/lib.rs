@@ -8,6 +8,7 @@ mod evaluator;
 mod leases;
 mod projection;
 mod scheduler;
+mod silences;
 mod singleton;
 mod targets;
 mod transport;
@@ -550,6 +551,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/monitors/test", post(test_monitor_request))
         .merge(targets::routes())
         .merge(delivery_api::routes())
+        .merge(silences::routes())
         .route_layer(DefaultBodyLimit::max(MAX_CONTROL_REQUEST_BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

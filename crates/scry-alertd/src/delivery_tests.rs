@@ -16,11 +16,11 @@ use scry_alert::{
     AlertState, AlertStatus, AlertStore, AlertsDb, BuiltInTargetFormat, Comparator, DeliveryFilter,
     DeliveryOutcome, DeliveryStatus, DeliverySummary, DurableObservation, ExecutionErrorPolicy,
     IntentContext, LogicalSecretId, Monitor, MonitorId, NoDataPolicy, NotificationKind,
-    NotificationTarget, NotificationTargetId, NotificationTargetKind, ScalarCondition, ScalarQuery,
-    SecretBinding, SecretGenerationRecord, SecretHead, SecretKeyring, Signal, StateHead,
-    TargetFormat, TargetTombstone, TransitionRecord, ALERT_RECORD_SCHEMA_VERSION,
-    DELIVERY_HORIZON_NANOS, MAX_DELIVERY_ATTEMPTS, MONITOR_SCHEMA_VERSION,
-    STATE_RECORD_SCHEMA_VERSION,
+    NotificationTarget, NotificationTargetId, NotificationTargetKind, OpenIncident,
+    ScalarCondition, ScalarQuery, SecretBinding, SecretGenerationRecord, SecretHead, SecretKeyring,
+    Signal, StateHead, TargetFormat, TargetTombstone, TransitionRecord,
+    ALERT_RECORD_SCHEMA_VERSION, DELIVERY_HORIZON_NANOS, MAX_DELIVERY_ATTEMPTS,
+    MONITOR_SCHEMA_VERSION, STATE_RECORD_SCHEMA_VERSION,
 };
 use scry_cluster::{LeaseGuard, LeaseProvider};
 use tokio::sync::{Mutex, Semaphore};
@@ -372,6 +372,9 @@ impl World {
             stale: false,
             interrupted: None,
         };
+        let opened = prior
+            .as_ref()
+            .and_then(|head| head.value.open_incident.clone());
         let context = IntentContext {
             deployment_id: &deployment,
             monitor,
@@ -381,6 +384,10 @@ impl World {
             value: Some(20.0),
             scry_url: "",
             created_at_unix_nano: self.now(),
+            opened_by: opened
+                .as_ref()
+                .filter(|_| kind == NotificationKind::Resolved)
+                .map(|incident| &incident.transition),
         };
         let mut notification_intents = Vec::new();
         for target in targets {
@@ -404,13 +411,17 @@ impl World {
             notification_intents,
             created_at_unix_nano: self.now(),
         };
+        let latest_transition = record.reference().unwrap();
         let head = StateHead {
             schema_version: STATE_RECORD_SCHEMA_VERSION,
             deployment_id: deployment,
             monitor_id: monitor.id,
             state,
-            latest_transition: record.reference().unwrap(),
-            open_notification_targets: vec![],
+            open_incident: (kind == NotificationKind::Firing).then(|| OpenIncident {
+                transition: latest_transition.clone(),
+                notification_target_ids: targets.iter().map(|target| target.id).collect(),
+            }),
+            latest_transition,
             updated_at_unix_nano: self.now(),
         };
         alerts
@@ -974,6 +985,7 @@ async fn dispatch_pass_at_scale() {
                 transition_sequence: 1,
                 kind: NotificationKind::Firing,
                 created_at_unix_nano: START + index as u64 + 1,
+                firing_event_id: None,
                 transition: scry_alert::TransitionRef {
                     sequence: 1,
                     monitor_revision: 1,
@@ -1013,3 +1025,5 @@ async fn dispatch_pass_at_scale() {
     eprintln!("counts by status: {:?}", started.elapsed());
     assert!(world.sent().is_empty());
 }
+
+mod silenced;

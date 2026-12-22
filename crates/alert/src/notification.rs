@@ -35,9 +35,10 @@ const _: () = assert!(
 );
 
 const MINUTE: u64 = 60 * 1_000_000_000;
-/// Delivery eligibility ends absolutely this long after intent creation.
+/// Delivery eligibility ends absolutely this long after the start of the
+/// delivery window.
 pub const DELIVERY_HORIZON_NANOS: u64 = 6 * 60 * MINUTE;
-/// Nominal attempt offsets from intent creation. Their count is the maximum
+/// Nominal attempt offsets from the start of the delivery window. Their count is the maximum
 /// number of attempts.
 pub const NOMINAL_ATTEMPT_OFFSETS_NANOS: [u64; 8] = [
     0,
@@ -100,6 +101,9 @@ pub struct NotificationIntent {
     pub target_revision: u64,
     pub target_revision_key: String,
     pub created_at_unix_nano: u64,
+    /// On a Resolved: the Firing that opened the incident at this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firing_event_id: Option<Uuid>,
     pub body: IntentBody,
 }
 
@@ -124,6 +128,8 @@ pub struct IntentContext<'a> {
     pub value: Option<f64>,
     pub scry_url: &'a str,
     pub created_at_unix_nano: u64,
+    /// For a Resolved: the transition that opened the incident.
+    pub opened_by: Option<&'a TransitionRef>,
 }
 
 impl IntentContext<'_> {
@@ -194,7 +200,7 @@ impl IntentContext<'_> {
 
     fn build(
         &self,
-        event_id: Uuid,
+        intent_event_id: Uuid,
         notification_id: Uuid,
         target_id: NotificationTargetId,
         target_revision: u64,
@@ -203,7 +209,7 @@ impl IntentContext<'_> {
     ) -> NotificationIntent {
         NotificationIntent {
             schema_version: INTENT_SCHEMA_VERSION,
-            event_id,
+            event_id: intent_event_id,
             notification_id,
             kind: self.kind,
             monitor_name: self.monitor.name.clone(),
@@ -211,6 +217,16 @@ impl IntentContext<'_> {
             target_revision,
             target_revision_key: revision_key.to_owned(),
             created_at_unix_nano: self.created_at_unix_nano,
+            firing_event_id: self.opened_by.map(|opened| {
+                event_id(
+                    self.deployment_id,
+                    self.monitor.id,
+                    opened.monitor_revision,
+                    opened.sequence,
+                    NotificationKind::Firing,
+                    target_id,
+                )
+            }),
             body,
         }
     }
@@ -354,6 +370,14 @@ pub enum DeliveryOutcome {
     /// Delivery ended without an attempt: the horizon expired, the target was
     /// deleted, or the intent has no deliverable body.
     Abandoned,
+    /// A silence covers the monitor. Nothing is sent before it ends.
+    Held,
+    /// The silence ended with the alert still firing. The delivery window, and
+    /// with it the retry schedule, starts over here.
+    Released,
+    /// Ended without telling the receiver: the alert was over before the
+    /// silence was, or this is the Resolved of such an alert.
+    Silenced,
 }
 
 impl DeliveryOutcome {
@@ -365,6 +389,14 @@ impl DeliveryOutcome {
         }
     }
 
+    /// Whether a request was made, or was to be made and could not.
+    pub fn is_attempt(self) -> bool {
+        matches!(
+            self,
+            Self::Accepted | Self::RetryableFailure | Self::PermanentFailure
+        )
+    }
+
     /// Stable snake_case name, identical to the serialized form.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -372,11 +404,14 @@ impl DeliveryOutcome {
             Self::RetryableFailure => "retryable_failure",
             Self::PermanentFailure => "permanent_failure",
             Self::Abandoned => "abandoned",
+            Self::Held => "held",
+            Self::Released => "released",
+            Self::Silenced => "silenced",
         }
     }
 }
 
-/// Immutable record of one attempt, or of abandoning delivery.
+/// Immutable record of one attempt, or of a decision not to make one.
 ///
 /// It carries only classifications: never a URL, header, secret, request body,
 /// or response body.
@@ -398,7 +433,8 @@ pub struct DeliveryResult {
     pub error_class: Option<String>,
     /// When a retryable failure may be tried again. It is decided once, by the
     /// worker that saw the failure, so every instance follows the same
-    /// schedule. `None` means no attempt remains.
+    /// schedule. `None` means no attempt remains. For a hold, when the silence
+    /// was to end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_attempt_at_unix_nano: Option<u64>,
 }
@@ -417,9 +453,10 @@ pub fn delivery_results_prefix(event_id: Uuid) -> String {
     format!("_scry/alerts/v1/outbox-results/{event_id}/")
 }
 
-/// First instant at which an event may no longer be attempted.
-pub fn delivery_expires_at(created_at_unix_nano: u64) -> u64 {
-    created_at_unix_nano.saturating_add(DELIVERY_HORIZON_NANOS)
+/// First instant at which an event may no longer be attempted, given when its
+/// delivery window started: at its creation, or when a silence released it.
+pub fn delivery_expires_at(window_start_unix_nano: u64) -> u64 {
+    window_start_unix_nano.saturating_add(DELIVERY_HORIZON_NANOS)
 }
 
 /// When to retry after `attempts_made` attempts, the last of which finished at
@@ -429,7 +466,7 @@ pub fn delivery_expires_at(created_at_unix_nano: u64) -> u64 {
 /// a minute of jitter (`jitter` in `[0, 1)`), or by a `Retry-After` that still
 /// falls inside the horizon. Nothing adds an attempt or extends the horizon.
 pub fn next_attempt_at(
-    created_at: u64,
+    window_start: u64,
     finished_at: u64,
     attempts_made: usize,
     retry_after_nanos: Option<u64>,
@@ -438,8 +475,8 @@ pub fn next_attempt_at(
     let offset = *NOMINAL_ATTEMPT_OFFSETS_NANOS.get(attempts_made)?;
     let previous = NOMINAL_ATTEMPT_OFFSETS_NANOS[attempts_made.saturating_sub(1)];
     let max_jitter = ((offset - previous) / 10).min(MAX_RETRY_JITTER_NANOS);
-    let expires_at = delivery_expires_at(created_at);
-    let mut next = created_at
+    let expires_at = delivery_expires_at(window_start);
+    let mut next = window_start
         .saturating_add(offset)
         .max(finished_at.saturating_add(MIN_RETRY_GAP_NANOS))
         .saturating_add((max_jitter as f64 * jitter.clamp(0.0, 1.0)) as u64);
@@ -458,11 +495,16 @@ pub enum DeliveryStatus {
     Retrying,
     Succeeded,
     DeliveryFailed,
+    /// Ended by a silence: deliberately never sent.
+    Silenced,
 }
 
 impl DeliveryStatus {
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::DeliveryFailed)
+        matches!(
+            self,
+            Self::Succeeded | Self::DeliveryFailed | Self::Silenced
+        )
     }
 }
 
@@ -471,7 +513,11 @@ impl DeliveryStatus {
 pub struct DeliveryState {
     pub status: DeliveryStatus,
     pub attempt_count: usize,
-    /// Set while not terminal.
+    /// Waiting for a silence to end.
+    pub held: bool,
+    /// When the current delivery window started.
+    pub window_start_unix_nano: u64,
+    /// Set while not terminal. For a held event, when the silence ends.
     pub next_attempt_at_unix_nano: Option<u64>,
     /// When the latest (or deciding) result finished.
     pub last_result_at_unix_nano: Option<u64>,
@@ -480,12 +526,13 @@ pub struct DeliveryState {
 }
 
 impl DeliveryState {
-    /// Fold results in any order. Success is absorbing, then any terminal
-    /// failure; otherwise the latest retryable failure decides the schedule.
+    /// Fold results in any order. Success is absorbing, then any other ending;
+    /// otherwise the latest retryable failure decides the schedule, unless a
+    /// later silence did.
     pub fn fold(created_at_unix_nano: u64, results: &[DeliveryResult]) -> Self {
         let attempt_count = results
             .iter()
-            .filter(|result| result.outcome != DeliveryOutcome::Abandoned)
+            .filter(|result| result.outcome.is_attempt())
             .count();
         let latest = |wanted: fn(DeliveryOutcome) -> bool| {
             results
@@ -493,9 +540,15 @@ impl DeliveryState {
                 .filter(|result| wanted(result.outcome))
                 .max_by_key(|result| (result.finished_at_unix_nano, result.attempt_id))
         };
+        let window_start_unix_nano = latest(|outcome| outcome == DeliveryOutcome::Released)
+            .map_or(created_at_unix_nano, |released| {
+                released.finished_at_unix_nano
+            });
         let state = |status, next, result: Option<&DeliveryResult>| Self {
             status,
             attempt_count,
+            held: false,
+            window_start_unix_nano,
             next_attempt_at_unix_nano: next,
             last_result_at_unix_nano: result.map(|result| result.finished_at_unix_nano),
             last_http_status: result.and_then(|result| result.http_status),
@@ -512,15 +565,41 @@ impl DeliveryState {
         }) {
             return state(DeliveryStatus::DeliveryFailed, None, Some(ended));
         }
-        let Some(failure) = latest(|_| true) else {
-            return state(DeliveryStatus::Pending, Some(created_at_unix_nano), None);
-        };
-        match failure.next_attempt_at_unix_nano {
-            Some(next) if attempt_count < MAX_DELIVERY_ATTEMPTS => {
-                state(DeliveryStatus::Retrying, Some(next), Some(failure))
-            }
-            _ => state(DeliveryStatus::DeliveryFailed, None, Some(failure)),
+        if let Some(silenced) = latest(|outcome| outcome == DeliveryOutcome::Silenced) {
+            return state(DeliveryStatus::Silenced, None, Some(silenced));
         }
+        let failure = latest(|outcome| outcome == DeliveryOutcome::RetryableFailure);
+        let open = if failure.is_some() {
+            DeliveryStatus::Retrying
+        } else {
+            DeliveryStatus::Pending
+        };
+        match latest(|_| true) {
+            None => state(open, Some(created_at_unix_nano), None),
+            Some(result) if result.outcome != DeliveryOutcome::RetryableFailure => Self {
+                held: result.outcome == DeliveryOutcome::Held,
+                ..state(
+                    open,
+                    Some(
+                        result
+                            .next_attempt_at_unix_nano
+                            .unwrap_or(result.finished_at_unix_nano),
+                    ),
+                    failure,
+                )
+            },
+            Some(failure) => match failure.next_attempt_at_unix_nano {
+                Some(next) if attempt_count < MAX_DELIVERY_ATTEMPTS => {
+                    state(open, Some(next), Some(failure))
+                }
+                _ => state(DeliveryStatus::DeliveryFailed, None, Some(failure)),
+            },
+        }
+    }
+
+    /// When delivery gives up; `None` while a silence holds the event.
+    pub fn expires_at(&self) -> Option<u64> {
+        (!self.held).then(|| delivery_expires_at(self.window_start_unix_nano))
     }
 }
 
@@ -536,6 +615,8 @@ pub struct OutboxEvent {
     pub transition_sequence: u64,
     pub kind: NotificationKind,
     pub created_at_unix_nano: u64,
+    /// See [`NotificationIntent::firing_event_id`].
+    pub firing_event_id: Option<Uuid>,
     pub transition: TransitionRef,
 }
 
@@ -554,6 +635,7 @@ impl OutboxEvent {
                 transition_sequence: transition.sequence,
                 kind: intent.kind,
                 created_at_unix_nano: intent.created_at_unix_nano,
+                firing_event_id: intent.firing_event_id,
                 transition: transition.clone(),
             })
             .collect()
@@ -720,6 +802,44 @@ mod tests {
         assert_eq!(
             DeliveryState::fold(0, &eight).status,
             DeliveryStatus::DeliveryFailed
+        );
+    }
+
+    #[test]
+    fn a_silence_holds_an_event_and_its_end_restarts_the_window() {
+        let retry = result(DeliveryOutcome::RetryableFailure, 1, Some(50));
+        let held = result(DeliveryOutcome::Held, 2, Some(900));
+        let released = result(DeliveryOutcome::Released, 3, None);
+        let silenced = result(DeliveryOutcome::Silenced, 4, None);
+
+        let state = DeliveryState::fold(0, std::slice::from_ref(&held));
+        assert_eq!(state.status, DeliveryStatus::Pending);
+        assert!(state.held);
+        assert_eq!(state.next_attempt_at_unix_nano, Some(900));
+        assert_eq!(state.expires_at(), None, "a held event does not expire");
+
+        let state = DeliveryState::fold(0, &[held.clone(), retry.clone()]);
+        assert_eq!(state.status, DeliveryStatus::Retrying);
+        assert_eq!((state.attempt_count, state.held), (1, true));
+        assert_eq!(state.last_error_class.as_deref(), Some("class-1"));
+
+        let state = DeliveryState::fold(0, &[released.clone(), held.clone(), retry.clone()]);
+        assert_eq!(state.status, DeliveryStatus::Retrying);
+        assert_eq!((state.attempt_count, state.held), (1, false));
+        assert_eq!(state.next_attempt_at_unix_nano, Some(3));
+        assert_eq!(state.expires_at(), Some(3 + DELIVERY_HORIZON_NANOS));
+
+        let again = result(DeliveryOutcome::Held, 5, Some(700));
+        assert!(DeliveryState::fold(0, &[released, held.clone(), again]).held);
+
+        let state = DeliveryState::fold(0, &[silenced.clone(), held]);
+        assert_eq!(state.status, DeliveryStatus::Silenced);
+        assert_eq!((state.attempt_count, state.held), (0, false));
+        // A worker that lost its lease mid-send can still report success.
+        let accepted = result(DeliveryOutcome::Accepted, 1, None);
+        assert_eq!(
+            DeliveryState::fold(0, &[silenced, accepted]).status,
+            DeliveryStatus::Succeeded
         );
     }
 

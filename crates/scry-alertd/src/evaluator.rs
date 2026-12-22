@@ -7,8 +7,8 @@ use object_store::ObjectStore;
 use scry_alert::{
     evaluate, validate_monitor, AlertState, AlertStore, AlertStoreError, AlertsDb,
     DurableObservation, IntentContext, Monitor, MonitorId, NotificationIntent, NotificationKind,
-    NotificationTarget, NotificationTargetId, Observation, RuleHead, StateHead, TransitionRecord,
-    TransitionRef, Versioned, STATE_RECORD_SCHEMA_VERSION,
+    NotificationTarget, NotificationTargetId, Observation, OpenIncident, RuleHead, StateHead,
+    TransitionRecord, TransitionRef, Versioned, STATE_RECORD_SCHEMA_VERSION,
 };
 use scry_cluster::{LeaseGuard, LeaseProvider};
 use scry_query::client::{
@@ -294,10 +294,11 @@ async fn evaluate_under_guard(
     // Reads come before the fence check, which then directly precedes the
     // commit. A target that cannot be read right now fails the evaluation: the
     // slot is retried, where committing would silently drop a notification.
+    let opened = prior.and_then(|head| head.open_incident.as_ref());
     let recipients = match change.notification {
         Some(NotificationKind::Firing) => monitor.notification_target_ids.as_slice(),
         Some(NotificationKind::Resolved) => {
-            prior.map_or(&[][..], |head| head.open_notification_targets.as_slice())
+            opened.map_or(&[][..], |incident| &incident.notification_target_ids)
         }
         None => &[],
     };
@@ -331,6 +332,9 @@ async fn evaluate_under_guard(
                 },
                 scry_url: &scry_url,
                 created_at_unix_nano,
+                opened_by: opened
+                    .filter(|_| kind == NotificationKind::Resolved)
+                    .map(|incident| &incident.transition),
             };
             recipients
                 .iter()
@@ -367,8 +371,10 @@ async fn evaluate_under_guard(
     let (commit, result) = match (result, &commit.transition) {
         // An earlier attempt at this slot wrote its transition but not the
         // head. It is as valid as this one and immutable, so finish it.
-        (Err(AlertStoreError::Collision { .. }), Some((record, reference))) => {
-            let staged = adopt_staged_transition(&alert_store, record, reference).await?;
+        (Err(AlertStoreError::Collision { .. }), Some(record)) => {
+            let staged =
+                adopt_staged_transition(&alert_store, record, &commit.head.latest_transition)
+                    .await?;
             let commit = Commit::transition(context, prior, staged)?;
             let result = commit.write(&alert_store, expected).await;
             (commit, result)
@@ -392,8 +398,8 @@ async fn evaluate_under_guard(
     }
     let mut db = context.db.lock().await;
     db.fold_state(monitor.id, &commit.head.state)?;
-    if let Some((record, reference)) = &commit.transition {
-        db.fold_transition(record, reference)?;
+    if let Some(record) = &commit.transition {
+        db.fold_transition(record, &commit.head)?;
     }
     drop(db);
     Ok(SlotOutcome::Committed(commit.head.state))
@@ -402,7 +408,7 @@ async fn evaluate_under_guard(
 /// One state-head advance and the transition it publishes, if any.
 struct Commit {
     head: StateHead,
-    transition: Option<(TransitionRecord, TransitionRef)>,
+    transition: Option<TransitionRecord>,
 }
 
 impl Commit {
@@ -430,13 +436,16 @@ impl Commit {
             .filter(|intent| intent.kind == NotificationKind::Firing)
             .map(|intent| intent.target_id)
             .collect();
-        let open_notification_targets = if !record.state.is_active() {
-            Vec::new()
+        let open_incident = if !record.state.is_active() {
+            None
         } else if firing.is_empty() {
-            // Still the same incident, or one that nobody was told about.
-            prior.map_or_else(Vec::new, |head| head.open_notification_targets.clone())
+            // Still the same incident, or one that nobody is told about.
+            prior.and_then(|head| head.open_incident.clone())
         } else {
-            firing
+            Some(OpenIncident {
+                transition: reference.clone(),
+                notification_target_ids: firing,
+            })
         };
         Ok(Self {
             head: StateHead {
@@ -444,11 +453,11 @@ impl Commit {
                 deployment_id: context.deployment_id.clone(),
                 monitor_id: record.monitor_id,
                 state: record.state.clone(),
-                latest_transition: reference.clone(),
-                open_notification_targets,
+                latest_transition: reference,
+                open_incident,
                 updated_at_unix_nano: record.evaluated_at_unix_nano,
             },
-            transition: Some((record, reference)),
+            transition: Some(record),
         })
     }
 
@@ -457,8 +466,9 @@ impl Commit {
         alert_store: &AlertStore<'_>,
         expected: Option<object_store::UpdateVersion>,
     ) -> Result<(), AlertStoreError> {
-        let record = self.transition.as_ref().map(|(record, _)| record);
-        alert_store.commit_state(&self.head, record, expected).await
+        alert_store
+            .commit_state(&self.head, self.transition.as_ref(), expected)
+            .await
     }
 }
 
@@ -592,6 +602,6 @@ async fn rule_is_current(
 async fn fold_head(context: &EvaluationContext, head: &StateHead) -> Result<(), EvaluationError> {
     let mut db = context.db.lock().await;
     db.fold_state(head.monitor_id, &head.state)?;
-    db.fold_frontier(head.monitor_id, &head.latest_transition)?;
+    db.fold_frontier(head)?;
     Ok(())
 }
