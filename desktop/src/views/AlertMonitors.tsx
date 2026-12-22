@@ -21,16 +21,13 @@ import {
   type AlertMonitor,
   type MonitorDraft,
 } from "../alertStore";
+import { dateTime } from "../alertTime";
 import NotificationTargetPicker from "../components/NotificationTargetPicker";
 import { notificationTargetStore } from "../notificationTargetStore";
+import { silenceStore, silencedUntil } from "../silenceStore";
 import { inBrowser, state, targets } from "../store";
 
 const POLL_MS = 30_000;
-
-function dateTime(nanos: string): string {
-  if (!nanos || nanos === "0") return "Never";
-  return new Date(Number(BigInt(nanos) / 1_000_000n)).toLocaleString();
-}
 
 const Alerts: Component = () => {
   const [params, setParams] = useSearchParams<{ monitor?: string; target?: string }>();
@@ -43,11 +40,21 @@ const Alerts: Component = () => {
   const canMutate = () => targetCapability()?.alert_mutations === true;
   const sorted = createMemo(() => [...alertStore.alerts.monitors].sort((a, b) => a.monitor.name.localeCompare(b.monitor.name)));
 
-  const refresh = () => alertStore.load(state.target);
+  const refresh = async () => {
+    await Promise.all([
+      alertStore.load(state.target),
+      targetCapability()?.alerts === true ? silenceStore.load(state.target) : undefined,
+    ]);
+  };
+  const silenced = (id: string) =>
+    silencedUntil(silenceStore.silences.silences, id, silenceStore.silences.loadedAtMs);
 
   createEffect(() => {
     const target = state.target;
-    if (inBrowser && targetCapability()?.alerts === true) void notificationTargetStore.load(target);
+    if (inBrowser && targetCapability()?.alerts === true) {
+      void notificationTargetStore.load(target);
+      void silenceStore.load(target);
+    }
   });
 
   // `?monitor=` opens that monitor once this connection's monitors are loaded,
@@ -69,7 +76,7 @@ const Alerts: Component = () => {
   });
 
   onMount(() => {
-    if (inBrowser) void refresh().then(() => setFresh(true));
+    if (inBrowser) void alertStore.load(state.target).then(() => setFresh(true));
     const timer = window.setInterval(() => {
       if (inBrowser && !isOpen()) void refresh();
     }, POLL_MS);
@@ -198,12 +205,13 @@ const Alerts: Component = () => {
                     <span class="alert-row-main">
                       <strong>{summary.monitor.name}</strong>
                       <small>{summary.monitor.query.signal} · every {summary.monitor.every_seconds}s · revision {summary.monitor.revision}</small>
+                      <Show when={silenced(summary.monitor.id)}>{(until) => <small class="alert-silenced">Silenced until {dateTime(until())}</small>}</Show>
                     </span>
                     <span class="alert-row-value">
                       <Show when={summary.state?.last_value !== null && summary.state?.last_value !== undefined} fallback="—">
                         {summary.state?.last_value}
                       </Show>
-                      <small>{summary.state ? dateTime(summary.state.last_evaluated_at_unix_nano) : "Not evaluated"}</small>
+                      <small>{summary.state && summary.state.last_evaluated_at_unix_nano !== "0" ? dateTime(summary.state.last_evaluated_at_unix_nano) : "Not evaluated"}</small>
                     </span>
                   </button>
                 );
@@ -240,7 +248,13 @@ const Alerts: Component = () => {
                 <label class="alert-enabled wide"><input type="checkbox" checked={draft().enabled} onChange={(e) => field("enabled", e.currentTarget.checked)} /> Enabled</label>
                 <NotificationTargetPicker value={draft().notificationTargetIds} onChange={(ids) => field("notificationTargetIds", ids)} />
                 </fieldset>
-                <Show when={editing()}>{(monitor) => <A class="wide" href={`/alerts?section=deliveries&monitor=${monitor().id}`}>Notification deliveries of this monitor</A>}</Show>
+                <Show when={editing()}>{(monitor) => (
+                  <div class="delivery-links wide">
+                    <A href={`/alerts?section=deliveries&monitor=${monitor().id}`}>Notification deliveries</A>
+                    <Show when={canMutate()}><A href={`/alerts?section=silences&monitor=${monitor().id}`}>Silence this monitor</A></Show>
+                    <Show when={silenced(monitor().id)}>{(until) => <small>Silenced until {dateTime(until())}</small>}</Show>
+                  </div>
+                )}</Show>
 
                 <Show when={alertStore.alerts.validated}><div class="alert-valid wide">Definition is valid.</div></Show>
                 <footer class="wide">

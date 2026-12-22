@@ -7,31 +7,42 @@ import {
   deliveryStore,
   displayDelivery,
   explainFailure,
+  explainResult,
   statusLabel,
   type Delivery,
   type DeliveryFilter,
   type DeliveryStatus,
 } from "../deliveryStore";
+import { dateTime } from "../alertTime";
 import { formatIssueAge, pollWhileVisible } from "../issueStore";
 import { inBrowser, state, targets } from "../store";
 
 const POLL_MS = 10_000;
 
-const dateTime = (nanos: string) => new Date(Number(BigInt(nanos) / 1_000_000n)).toLocaleString();
-
 const DeliveryDetails: Component<{ delivery: Delivery }> = (props) => {
   const detail = () => deliveryStore.deliveries.detail;
+  const expires = () => (props.delivery.expires_at_unix_nano ? dateTime(props.delivery.expires_at_unix_nano) : "—");
   return (
     <div class="delivery-detail">
-      <Show when={props.delivery.paused}>
-        <p>Waiting because its target is disabled. It is sent once the target is enabled, or fails at {dateTime(props.delivery.expires_at_unix_nano)}.</p>
-      </Show>
-      <Show when={!props.delivery.paused && props.delivery.blocked}>
-        <p>Waiting for an earlier notification of this alert to finish at the same target.</p>
-      </Show>
-      <Show when={!props.delivery.paused && !props.delivery.blocked && props.delivery.next_attempt_at_unix_nano}>
-        {(next) => <p>Next attempt {dateTime(next())}. Gives up at {dateTime(props.delivery.expires_at_unix_nano)}.</p>}
-      </Show>
+      <Switch>
+        <Match when={props.delivery.held && props.delivery.next_attempt_at_unix_nano}>
+          {(until) => (
+            <p>
+              Held by a <A href="/alerts?section=silences">silence</A> until {dateTime(until())}.
+              It is sent then if the alert is still firing, and dropped if it is not.
+            </p>
+          )}
+        </Match>
+        <Match when={props.delivery.paused}>
+          <p>Waiting because its target is disabled. It is sent once the target is enabled, or fails at {expires()}.</p>
+        </Match>
+        <Match when={props.delivery.blocked}>
+          <p>Waiting for an earlier notification of this alert to finish at the same target.</p>
+        </Match>
+        <Match when={props.delivery.next_attempt_at_unix_nano}>
+          {(next) => <p>Next attempt {dateTime(next())}. Gives up at {expires()}.</p>}
+        </Match>
+      </Switch>
       <Show when={detail()} fallback={<p>Loading attempts…</p>}>
         {(loaded) => (
           <Show when={loaded().results.length > 0} fallback={<p>Not attempted yet.</p>}>
@@ -39,9 +50,7 @@ const DeliveryDetails: Component<{ delivery: Delivery }> = (props) => {
               <For each={loaded().results}>{(result) => (
                 <li>
                   <time>{dateTime(result.finished_at_unix_nano)}</time>{" "}
-                  {result.outcome === "accepted"
-                    ? `Accepted with HTTP ${result.http_status}.`
-                    : explainFailure(result.error_class, result.http_status)}
+                  {explainResult(result)}
                 </li>
               )}</For>
             </ol>

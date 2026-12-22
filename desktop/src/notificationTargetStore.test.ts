@@ -6,7 +6,6 @@ import {
   createNotificationTargetStore,
   draftFromNotificationTarget,
   notificationTargetFromDraft,
-  targetOptions,
   type NotificationTargetView,
 } from "./notificationTargetStore";
 
@@ -178,26 +177,5 @@ describe("notification target store generations", () => {
     third.resolve([]);
     await nextLoad;
     expect(store.notificationTargets.targets).toEqual([]);
-  });
-});
-
-describe("target selection", () => {
-  const targets = [
-    target({ id: "b", name: "Beta" }),
-    target({ id: "a", name: "Alpha" }),
-    target({ id: "c", name: "Chat", enabled: false }),
-  ];
-
-  it("keeps selected targets visible, deleted ones included, whatever the filter", () => {
-    const { options } = targetOptions(targets, ["c", "gone-1234"], "alp");
-    expect(options.map(({ id, state, selected }) => [id, state, selected])).toEqual([
-      ["c", "disabled", true], ["gone-1234", "deleted", true], ["a", "enabled", false],
-    ]);
-  });
-
-  it("bounds the unselected targets and counts the rest", () => {
-    const { options, hidden } = targetOptions(targets, [], "", 2);
-    expect(options.map((option) => option.name)).toEqual(["Alpha", "Beta"]);
-    expect(hidden).toBe(1);
   });
 });

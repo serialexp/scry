@@ -11,7 +11,7 @@ import {
 function delivery(event_id: string, overrides: Partial<Delivery> = {}): Delivery {
   return {
     event_id, monitor_id: "m", monitor_name: "API errors", target_id: "t", target_name: "pager",
-    transition: "firing", transition_sequence: "1", status: "pending", paused: false, blocked: false,
+    transition: "firing", transition_sequence: "1", status: "pending", paused: false, blocked: false, held: false,
     attempt_count: 0, created_at_unix_nano: "1", expires_at_unix_nano: "2", next_attempt_at_unix_nano: "1",
     last_result_at_unix_nano: null, last_http_status: null, last_error_class: null, ...overrides,
   };
@@ -31,6 +31,8 @@ describe("delivery presentation", () => {
     expect(displayDelivery(delivery("a", { status: "succeeded" })).label).toBe("delivered");
     expect(displayDelivery(delivery("a", { blocked: true })).label).toBe("waiting");
     expect(displayDelivery(delivery("a", { blocked: true, paused: true })).label).toBe("paused");
+    expect(displayDelivery(delivery("a", { held: true, paused: true })).label).toBe("held");
+    expect(displayDelivery(delivery("a", { status: "silenced" })).label).toBe("silenced");
   });
 
   it("describes failures, including classes it does not know", () => {

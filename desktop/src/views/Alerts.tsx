@@ -5,9 +5,11 @@ import { setField, state, targets } from "../store";
 import AlertMonitors from "./AlertMonitors";
 import NotificationDeliveries from "./NotificationDeliveries";
 import NotificationTargets from "./NotificationTargets";
+import Silences from "./Silences";
 
 const SECTIONS = [
   { id: "monitors", label: "Monitors" },
+  { id: "silences", label: "Silences" },
   { id: "deliveries", label: "Deliveries" },
   { id: "targets", label: "Notification targets" },
 ] as const;
@@ -40,6 +42,7 @@ const Alerts: Component = () => {
       </nav>
       <Switch>
         <Match when={section() === "monitors"}><AlertMonitors /></Match>
+        <Match when={section() === "silences"}><Silences /></Match>
         <Match when={section() === "deliveries"}><NotificationDeliveries /></Match>
         <Match when={section() === "targets"}><NotificationTargets /></Match>
       </Switch>

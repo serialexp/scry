@@ -2792,6 +2792,7 @@ textarea {
 .alerts-toolbar h1 { font-size: 24px; }
 .alerts-toolbar p { margin: 5px 0 0; color: var(--muted); }
 .alerts-toolbar-actions { gap: 8px; }
+.alerts-toolbar-actions button { white-space: nowrap; }
 .alerts-view button { padding: 7px 12px; border: 1px solid var(--border-2); border-radius: 5px; background: var(--panel-2); color: var(--text); cursor: pointer; }
 .alerts-view button:hover:not(:disabled) { border-color: var(--accent); }
 .alerts-view button:disabled { opacity: .5; cursor: default; }
@@ -2812,6 +2813,7 @@ textarea {
 .alert-row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 5px; }
 .alert-row-main strong { overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
 .alert-row small, .alert-editor small { color: var(--faint); font: 11px var(--mono); }
+.alert-row .alert-silenced { color: var(--warn); }
 .alert-row-value { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; color: var(--text); font-family: var(--mono); }
 .alert-editor { display: grid; grid-template-columns: 1fr 1fr; gap: 13px; padding: 18px; overflow: visible; }
 .alert-editor header { grid-column: 1 / -1; justify-content: space-between; margin-bottom: 3px; }
@@ -2823,12 +2825,14 @@ textarea {
 .alert-editor input:not([type="checkbox"]), .alert-editor select, .alert-editor textarea { width: 100%; border: 1px solid var(--border-2); border-radius: 5px; outline: none; background: var(--canvas-sunken); color: var(--text); padding: 8px 9px; font: 12px var(--mono); }
 .alert-editor textarea { resize: vertical; line-height: 1.5; }
 .alert-editor input:focus, .alert-editor select:focus, .alert-editor textarea:focus { border-color: var(--accent); }
+.alert-editor input[type="checkbox"] { width: auto; flex: none; }
+.alert-editor input[type="datetime-local"] { color-scheme: dark; }
 .alert-editor .alert-enabled { flex-direction: row; align-items: center; color: var(--text); }
 .alert-fields { display: contents; }
-.target-picker { display: flex; min-width: 0; flex-direction: column; gap: 8px; }
-.target-picker-title { color: var(--muted); font-size: 12px; }
-.target-picker-options { max-height: 220px; display: flex; flex-direction: column; gap: 8px; overflow: auto; padding: 10px; border: 1px solid var(--border-2); border-radius: 5px; }
-.target-picker-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.option-picker { display: flex; min-width: 0; flex-direction: column; gap: 8px; }
+.option-picker-title { color: var(--muted); font-size: 12px; }
+.option-picker-options { max-height: 220px; display: flex; flex-direction: column; gap: 8px; overflow: auto; padding: 10px; border: 1px solid var(--border-2); border-radius: 5px; }
+.option-picker-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .alert-valid { padding: 8px 10px; border-radius: 4px; background: rgba(91,182,168,.12); color: var(--teal); }
 .alert-editor footer { gap: 8px; padding-top: 5px; }
 .alert-editor footer span { flex: 1; }
@@ -2839,7 +2843,8 @@ textarea {
 .alerts-sections button:hover, .alerts-sections button.active { color: var(--text); }
 .alerts-sections button.active { border-bottom-color: var(--accent); }
 .alerts-page .alerts-view { padding-top: 22px; }
-.status-succeeded { color: var(--teal); }.status-retrying { color: var(--warn); }.status-delivery_failed { color: var(--danger); }.status-paused,.status-waiting { color: var(--faint); }
+.status-succeeded { color: var(--teal); }.status-retrying { color: var(--warn); }.status-delivery_failed { color: var(--danger); }.status-paused,.status-waiting,.status-held,.status-silenced,.status-ended { color: var(--faint); }.status-active { color: var(--warn); }.status-scheduled { color: var(--muted); }
+.silence-presets { display: flex; flex-wrap: wrap; gap: 8px; }
 .delivery-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .delivery-filters button span { color: var(--faint); font-family: var(--mono); }
 .delivery-filters button[aria-pressed="true"] { border-color: var(--accent); }

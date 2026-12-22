@@ -5,7 +5,7 @@ import { createStore, reconcile } from "solid-js/store";
 
 import { browserFetch, responseError, targetHeaders, type Fetch } from "./alertStore";
 
-export type DeliveryStatus = "pending" | "retrying" | "succeeded" | "delivery_failed";
+export type DeliveryStatus = "pending" | "retrying" | "succeeded" | "delivery_failed" | "silenced";
 
 export interface Delivery {
   event_id: string;
@@ -18,9 +18,12 @@ export interface Delivery {
   status: DeliveryStatus;
   paused: boolean;
   blocked: boolean;
+  /** Waiting for a silence, which ends at `next_attempt_at_unix_nano`. */
+  held: boolean;
   attempt_count: number;
   created_at_unix_nano: string;
-  expires_at_unix_nano: string;
+  /** Null while held: a silence does not use up the delivery window. */
+  expires_at_unix_nano: string | null;
   next_attempt_at_unix_nano: string | null;
   last_result_at_unix_nano: string | null;
   last_http_status: number | null;
@@ -29,7 +32,7 @@ export interface Delivery {
 
 export interface DeliveryResult {
   attempt_id: string;
-  outcome: "accepted" | "retryable_failure" | "permanent_failure" | "abandoned";
+  outcome: "accepted" | "retryable_failure" | "permanent_failure" | "abandoned" | "held" | "released" | "silenced";
   http_status: number | null;
   error_class: string | null;
   started_at_unix_nano: string;
@@ -53,22 +56,24 @@ export type DeliveryFilter =
   | { by: "monitor"; value: string }
   | { by: "status"; value: DeliveryStatus };
 
-export const DELIVERY_STATUSES: readonly DeliveryStatus[] = ["pending", "retrying", "succeeded", "delivery_failed"];
+export const DELIVERY_STATUSES: readonly DeliveryStatus[] = ["pending", "retrying", "succeeded", "delivery_failed", "silenced"];
 
 const STATUS_LABELS: Record<DeliveryStatus, string> = {
   pending: "pending",
   retrying: "retrying",
   succeeded: "delivered",
   delivery_failed: "failed",
+  silenced: "silenced",
 };
 
 export function statusLabel(status: DeliveryStatus): string {
   return STATUS_LABELS[status];
 }
 
-/** What a row shows: a pause or an earlier notification explains an unfinished
- *  delivery better than its retry state does. */
+/** What a row shows: a silence, a pause, or an earlier notification explains an
+ *  unfinished delivery better than its retry state does. */
 export function displayDelivery(delivery: Delivery): { label: string; tone: string } {
+  if (delivery.held) return { label: "held", tone: "held" };
   if (delivery.paused) return { label: "paused", tone: "paused" };
   if (delivery.blocked) return { label: "waiting", tone: "waiting" };
   return { label: statusLabel(delivery.status), tone: delivery.status };
@@ -93,6 +98,16 @@ export function explainFailure(errorClass: string | null, httpStatus: number | n
   if (httpStatus !== null && errorClass !== null) return `The receiver answered HTTP ${httpStatus}.`;
   if (errorClass === null) return null;
   return ERROR_TEXT[errorClass] ?? `Failed: ${errorClass.replaceAll("_", " ")}.`;
+}
+
+export function explainResult(result: DeliveryResult): string | null {
+  switch (result.outcome) {
+    case "accepted": return `Accepted with HTTP ${result.http_status}.`;
+    case "held": return "Held, because a silence covers the monitor.";
+    case "released": return "Released, because the silence ended and the alert is still firing.";
+    case "silenced": return "Not sent: the alert was over before its silence was.";
+    default: return explainFailure(result.error_class, result.http_status);
+  }
 }
 
 const BASE = "/api/v1/alerts/notification-deliveries";

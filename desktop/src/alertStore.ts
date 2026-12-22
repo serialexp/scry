@@ -141,27 +141,31 @@ export async function responseError(response: Response): Promise<AlertApiError> 
   return new AlertApiError(message, response.status, response.status === 409 || response.status === 412);
 }
 
+async function csrfToken(fetcher: Fetch): Promise<string> {
+  // Fetch per mutation. A cached nonce would outlive logout/login because the
+  // module-level clients survive session changes.
+  const response = await fetcher("/api/csrf", { credentials: "same-origin" });
+  if (!response.ok) throw await responseError(response);
+  const body = (await response.json()) as { csrfToken?: string; csrf_token?: string };
+  const token = body.csrfToken ?? body.csrf_token;
+  if (!token) throw new AlertApiError("CSRF response did not contain a token", 500);
+  return token;
+}
+
+export async function mutationHeaders(fetcher: Fetch, targetId: string, expectedRevision = "0"): Promise<Headers> {
+  const headers = targetHeaders(targetId);
+  headers.set("content-type", "application/json");
+  headers.set("x-scry-csrf", await csrfToken(fetcher));
+  headers.set("Idempotency-Key", crypto.randomUUID());
+  headers.set("If-Match", `"${expectedRevision}"`);
+  return headers;
+}
+
 export class AlertApiClient {
   constructor(private readonly fetcher: Fetch = browserFetch) {}
 
-  private async csrf(): Promise<string> {
-    // Fetch per mutation. A cached nonce would outlive logout/login because this
-    // module-level client survives session changes.
-    const response = await this.fetcher("/api/csrf", { credentials: "same-origin" });
-    if (!response.ok) throw await responseError(response);
-    const body = (await response.json()) as { csrfToken?: string; csrf_token?: string };
-    const token = body.csrfToken ?? body.csrf_token;
-    if (!token) throw new AlertApiError("CSRF response did not contain a token", 500);
-    return token;
-  }
-
-  private async mutationHeaders(targetId: string, expectedRevision = "0"): Promise<Headers> {
-    const headers = targetHeaders(targetId);
-    headers.set("content-type", "application/json");
-    headers.set("x-scry-csrf", await this.csrf());
-    headers.set("Idempotency-Key", crypto.randomUUID());
-    headers.set("If-Match", `"${expectedRevision}"`);
-    return headers;
+  private mutationHeaders(targetId: string, expectedRevision?: string): Promise<Headers> {
+    return mutationHeaders(this.fetcher, targetId, expectedRevision);
   }
 
   async list(targetId: string): Promise<MonitorSummary[]> {
