@@ -2,7 +2,7 @@
 
 Status: partial — issue list/basic detail and first scalar Alerts CRUD/state UI implemented; rich issue inspection and later alerting views outstanding
 Owner: Bart
-Last updated: 2026-09-26
+Last updated: 2026-12-22
 
 ## Implementation status
 
@@ -12,9 +12,9 @@ The issue list is now served over the query wire protocol and displayed in a
 browser `/errors` route. A basic `/errors/:issueId` route shows issue metadata and
 recent occurrence identifiers, timestamps, and trace IDs; the read API also returns
 span IDs. Rich occurrence inspection, trace navigation, grouping explanation,
-workflow mutations, and the later delivery/silence/history alert surfaces remain
-outstanding. The Alerts browser surface now exposes secure shared-admin monitor CRUD,
-current state, and a separate notification-target CRUD/preview/test-send section.
+workflow mutations, and the alert transition-history surface remain outstanding. The
+Alerts browser surface now exposes secure shared-admin monitor CRUD and current state,
+and separate sections for silences, deliveries, and notification targets.
 
 ### Done
 
@@ -60,19 +60,21 @@ current state, and a separate notification-target CRUD/preview/test-send section
   paginated target CRUD, JSON template/built-in format editing, write-only signing
   secrets, validation, scrubbed preview, real durable test-send results, capability-
   aware read-only behavior, conflict handling, and selected-target generation fencing.
+- [x] **Deliveries and silences UI (2026-12-22).** Monitors select targets, a Deliveries
+  section shows every notification with its attempts, and a Silences section creates,
+  edits, and ends silences. Monitors and deliveries show when a silence holds them.
 
 ### Outstanding
 
 - [ ] **Phase 0 — remaining control APIs.** Add bounded revisioned proxies and typed
-  clients for issues, artifacts, silences, and later delivery operations.
+  clients for issues, artifacts, and later delivery operations.
 - [ ] **Phase 1c — complete issue inspection and workflow.** Add event deep links,
   raw occurrence inspection, exception chain, grouping explanation, stack/source
   display, actual trace navigation and nearby logs, facets/audit/monitor panels,
   and workflow actions (resolve/ignore/assign). Basic issue metadata and recent
   occurrence rows are implemented.
-- [ ] **Phase 2b — later Alerts views.** Add monitor-to-target selection, full
-  transition history, silences, outbox, and delivery diagnostics after their backend
-  phases exist. Notification-target administration and test-send are implemented.
+- [ ] **Phase 2b — later Alerts views.** Add full transition history after its backend
+  phase exists.
 - [ ] **Phase 3 — parity and accessibility.** Implement keyboard row selection,
   stable focus across refreshes, live regions, and responsive layouts. The issue
   store extraction, completion-relative visibility-aware polling, and a keyboard-
@@ -220,12 +222,14 @@ prominent bounded-execution explanation.
 
 Detail shows the state timeline, values, evaluations, errors, silences, transitions,
 and notification intents/attempts. `NoData`, `Error`, `Stale`, and `Disabled` are
-not styled as healthy green. Silence creation requires scope, start/end, actor, and
-preview of affected groups. Exhausted delivery appears as **Delivery failed** and links
+not styled as healthy green. A silence is created from the Silences section or from a
+monitor, with a scope (all or named monitors), an end, and an optional start and reason.
+There is no actor, because the browser has one shared administrator. Exhausted delivery appears as **Delivery failed** and links
 to redacted attempt diagnostics. A dedicated failed-delivery management view and
 manual retry are deferred.
 
-Alerts has separate **Monitors** and **Notification targets** sections. A target shows
+Alerts has separate **Monitors**, **Silences**, **Deliveries**, and **Notification
+targets** sections. A target shows
 kind/name/enabled/revision/health and owns its selected built-in format or complete
 custom JSON placeholder template; formats are not independently managed or shared.
 Secret fields are write-only: the API accepts plaintext only on mutation, encrypts it

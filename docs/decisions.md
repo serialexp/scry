@@ -4321,3 +4321,32 @@ fetched compressed column chunks plus one decoded page per column (block writers
 pin the page and mini-batch limits this relies on), not the whole uncompressed row
 group. The ignored `crates/compact/tests/merge_memory.rs` harness measures the
 estimate against jemalloc's allocation peak.
+
+## D-080: Silences hold notifications at delivery and share one object
+
+**Date:** 2026-12-22
+**Status:** accepted; implemented in `scry-alert` (`silence.rs`) and `scry-alertd`
+(`silences.rs`, `delivery.rs`). Refines D-077 and D-078.
+
+A silence holds the notifications of all or named monitors for a bounded time. It is
+applied when a notification is about to be sent, not when an alert is evaluated.
+Suppressing the intent instead would lose the notification of an alert that starts
+during a silence and is still firing after it, which is the one an operator most needs.
+
+A held Firing is therefore sent when the silence ends if its alert is still firing, and
+otherwise ends as `silenced`. Its six-hour horizon from D-078 starts at the release: a
+horizon that ran during the silence would expire most held notifications unsent. The
+limit of eight attempts does not restart.
+
+A Resolved is dropped only when its Firing was never attempted. After any attempt, even
+a failed one, the receiver may have an open alarm, and D-077 forbids leaving it open.
+
+All open silences live in one CAS-advanced object rather than one object each. Delivery
+then needs a single read that is current on every instance, instead of a listing or a
+projection that may lag behind an operator's change. The cost is that concurrent edits
+of different silences retry against each other, and that the number of silences is
+bounded (100 open), which suits something people create by hand.
+
+An unreadable object silences nothing: an unwanted notification is better than a missing
+one. Silences have no actor and no label matching, because neither browser identities
+nor browser-editable labels exist yet.

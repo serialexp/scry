@@ -1,6 +1,6 @@
 # Alert and monitor evaluation — Design
 
-Status: partial — scalar monitors with notification delivery implemented; issue monitors, silences, snapshots, and full qualification outstanding
+Status: partial — scalar monitors with notification delivery and silences implemented; issue monitors, snapshots, and full qualification outstanding
 Owner: Bart
 Last updated: 2026-12-22
 
@@ -12,8 +12,8 @@ durable intents governed by
 [Notification delivery](notification-delivery.md). The first ungrouped scalar slice
 now has a separate alert domain/role, immutable rule revisions and state heads,
 `alerts.sqlite`, bounded query-wire evaluation, local/Valkey lease modes, a private
-control API, secure webui proxy, and browser CRUD/state views. Silences,
-issue-transition monitors, snapshots, richer history/status, and full clustered
+control API, secure webui proxy, and browser CRUD/state views, followed by silences.
+Issue-transition monitors, snapshots, richer history/status, and full clustered
 qualification remain outstanding.
 
 ### Done
@@ -56,6 +56,8 @@ qualification remain outstanding.
     cannot block later saves.
   - The projection load quarantines individual bad records instead of failing the
     pass, and replaces `alerts.sqlite` schema v2 with v3.
+- [x] **Silences (D-080, 2026-12-22).** Time-bounded holds on the notifications of all
+  or named monitors, applied at delivery, with a control API and browser section.
 
 ### Outstanding
 
@@ -78,7 +80,7 @@ qualification remain outstanding.
   - A chained transition's `previous_transition_key` is taken from the prior head
     without re-reading that transition.
 - [ ] **Phase 4b — complete control API/status.** Add cursor-paginated transition
-  history, silences, manual reconciliation/status, fleet registration, projection
+  history, manual reconciliation/status, fleet registration, projection
   lag/staleness, and snapshot health. Basic revisioned CRUD, validate/test, current
   state, service auth, CSRF proxy, and browser views are implemented.
 - [ ] **Phase 5 — verification.** Crash, clock, late-data, overload, edit/delete,
@@ -391,17 +393,37 @@ lifecycle policy classified it as one.
 
 ## Silences, cooldowns, and reminders
 
-A silence is a revisioned immutable control record under
-`_scry/alerts/v1/silences/<silence-id>/<revision-or-command>.json`, matching monitor/
-group labels and a bounded time interval. It suppresses delivery, not evaluation/
-history. The
-state and “would have notified” intent remain explainable. Expired silences need no
-mutable deletion. Cooldown/repeat intervals suppress/coalesce Reminder intents only;
-they never suppress Firing or Resolved transitions.
+A silence holds the notifications of all monitors, or of up to 50 named ones, for a
+bounded time. It acts on delivery, not on evaluation or history, so the state and the
+“would have notified” intent remain explainable. D-080 records why it works this way.
 
-V1 may defer inhibition between alerts, but must not emulate it by dropping
-transitions. Maintenance windows can be modeled as silences with explicit actor and
-expiry.
+*Implemented:*
+
+- **Storage.** Every open silence, and those that ended in the last seven days, live in
+  `_scry/alerts/v1/silences/current.json`, advanced by CAS. One GET therefore answers
+  “is this monitor silenced” the same way on every instance. Each mutation is also an
+  immutable `_scry/alerts/v1/silences/changes/<command-digest>.json`, which is its
+  idempotency receipt and the audit record.
+- **While it lasts**, a Firing is held and no attempt is made. This includes the
+  retries of one that was attempted before the silence began.
+- **When it ends**, on time or early, a held Firing is sent if its alert is still firing.
+  Its six-hour window and retry schedule start then; attempts made before the silence
+  still count towards the maximum of eight. If the alert is over, or its monitor was
+  disabled or deleted, the delivery ends as `silenced`.
+- **A Resolved** ends as `silenced` only when its Firing was never attempted. Otherwise
+  it is sent even during a silence, so that no receiver is left with an open alarm.
+- **An unusable silence record** silences nothing and is logged as an error.
+- **Ending a silence early** reaches held notifications within about five seconds on
+  other instances, and at once on the one that handled the request.
+- **Limits.** 100 scheduled or active silences, 90 days per silence, starting at most a
+  year ahead, and a one-line reason of at most 200 characters.
+- **No actor and no label matching.** The browser has one shared administrator, so there
+  is no identity to record. Labels cannot be set in the browser and monitors are not
+  grouped, so naming monitors is the scope that can be used today.
+
+Cooldown/repeat intervals would suppress/coalesce Reminder intents only; they never
+suppress Firing or Resolved transitions. V1 may defer inhibition between alerts, but
+must not emulate it by dropping transitions.
 
 ## Degraded and failure semantics
 
@@ -447,7 +469,10 @@ validation, and side-effect-free test evaluation. Mutations use UUID
 replay, delete persists a command tombstone, and updates/deletes also require
 `If-Match`. The webui proxies these routes only to an allowlisted alertd and adds
 CSRF/origin defense; see [error-monitoring-ui.md](error-monitoring-ui.md). Transition
-history, groups, silences, and manual reconciliation/status routes remain outstanding.
+history, groups, and manual reconciliation/status routes remain outstanding.
+
+`/v1/silences` lists silences (GET) and creates one (POST); `/v1/silences/{id}` edits
+(PUT) or ends (DELETE) one, with the same `Idempotency-Key` and `If-Match` contract.
 
 The target fleet role `alert` reports rules enabled, due/running/queued, oldest due age,
 evaluation outcomes/resource rejections, state counts/staleness, transitions,
@@ -483,8 +508,6 @@ Still open for later slices:
 
 - Which concrete no-data/error policy choices should the rule editor suggest while
   still persisting the operator's explicit selection?
-- Are silences required before the first notifier rollout? Delivery now works without
-  them; the only way to mute a monitor is to disable it or deselect its targets.
 - What grouped-result identity and cardinality limits apply when grouped monitors
   are introduced?
 

@@ -9,8 +9,6 @@
   bounded secret-head scan.
 - Test that an ambient `HTTPS_PROXY` is ignored, and delivery takeover between two
   alertd processes on a real Valkey (`scripts/smoke-alerts.sh` runs one instance).
-- Decide whether silences are needed before notifications are used in production
-  (docs/design/alert-evaluation.md, open questions).
 - The web UI's top bar is wider than a phone screen, so Fleet, the connection picker
   and Log out are off screen.
 - The monitor editor allows intervals of 1-9 s, which the service rejects (minimum 10).

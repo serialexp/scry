@@ -1,6 +1,6 @@
 # Notification delivery — Design
 
-Status: partial — targets, monitor-linked delivery, retries, and browser UI implemented; secret GC, fleet metrics, and the durable target quota outstanding
+Status: partial — targets, monitor-linked delivery, retries, silences, and browser UI implemented; secret GC, fleet metrics, and the durable target quota outstanding
 Owner: Bart
 Last updated: 2026-12-22
 
@@ -63,6 +63,7 @@ transitions commit their intents, and every alertd delivers them; see
   processes sharing a real Valkey.
 
 ### Outstanding
+
 - [ ] **Secret GC.** Rotation only counts orphaned secret heads: logical secrets with
   no live target referencing them, left by deleted targets or by commands that
   crashed before their head CAS. It neither deletes nor re-encrypts them. A
@@ -75,6 +76,7 @@ transitions commit their intents, and every alertd delivers them; see
   the fleet status heartbeat.
 - [ ] **Defer — failed-delivery workflow and manual retry.** Retain visible
   **Delivery failed** history, but defer dedicated management and manual retry controls.
+
 ## As implemented
 
 - **Intents** live inside the transition object. Their key is recorded in the state
@@ -95,6 +97,10 @@ transitions commit their intents, and every alertd delivers them; see
 - **Endings without an attempt.** A deleted target, an expired horizon, or an unreadable
   record ends the delivery as failed with that reason. A disabled target pauses it until
   the horizon. An unreadable target or secret counts as a failed attempt and is retried.
+- **Silences.** A silence holds a Firing without an attempt and ends it as `silenced` if
+  its alert is over by the end; otherwise a new six-hour window starts there. `held`,
+  `released`, and `silenced` are ordinary immutable results, so a rebuilt projection
+  knows them. See [Silences](alert-evaluation.md#silences-cooldowns-and-reminders).
 - **Selection.** A monitor names at most seven targets. Saving rejects a newly added
   target that does not exist, but accepts one it already named that was deleted since.
 - **Limits not built.** There is no limit per receiving host across targets, and no

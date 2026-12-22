@@ -193,7 +193,9 @@ real. Architecture is documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.m
   JSON, Slack-compatible JSON, and Cross Notifier's `/notify` contract. A monitor
   notifies up to seven selected targets when it fires and when it resolves: signed
   webhooks to public HTTPS receivers, at least once, retried for up to six hours. The
-  Deliveries view shows every attempt. Set `--public-url` for links back to the monitor.
+  Deliveries view shows every attempt. A silence holds the notifications of all or
+  selected monitors for a set time, then sends what is still firing (D-080). Set
+  `--public-url` for links back to the monitor.
   Sealed by `scripts/smoke-alerts.sh`.
 - **Error occurrence foundation.** Canonical logs producers emit raw-record v1;
   ingest uniformly redacts structured sensitive keys on every logs/traces path,
@@ -582,7 +584,7 @@ scripts/smoke-catalog-snapshot.sh # cold catalog restore + convergence
 scripts/smoke-status.sh           # local + Fleet status
 scripts/smoke-webui.sh            # browser auth/query + multi-target relay
 scripts/smoke-webui-tail.sh       # shipped browser client through streaming relay
-scripts/smoke-alerts.sh           # monitor → notification delivery → browser proxy → cold rebuild
+scripts/smoke-alerts.sh           # monitor → notification delivery → silence → browser proxy → cold rebuild
 scripts/smoke-osreplay.sh         # OpenSearch replay → store → query
 # Agent pprof HTTP/normalization + Kubernetes selection are covered by focused Rust tests;
 # storage/query profile round-trip remains covered by SIGNAL=profiles scripts/smoke.sh.
