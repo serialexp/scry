@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow             = { workspace = true }
 clap               = { workspace = true }
+rustls             = { workspace = true }
 scry-alloc         = { workspace = true }
 tokio              = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -32,6 +33,9 @@ scry-tail          = { workspace = true }
 scry-replay-opensearch = { workspace = true }
 scry-errorsd       = { workspace = true }
 scry-alertd        = { workspace = true }
+
+[dev-dependencies]
+kube               = { workspace = true }
 
 [lints]
 workspace = true

@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "binschema-runtime"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "flate2",
 ]
@@ -3569,7 +3569,7 @@ dependencies = [
 
 [[package]]
 name = "noise-spewer"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "binschema-runtime",
@@ -4651,10 +4651,12 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scry"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "clap",
+ "kube",
+ "rustls",
  "scry-agent",
  "scry-alertd",
  "scry-alloc",
@@ -4676,7 +4678,7 @@ dependencies = [
 
 [[package]]
 name = "scry-agent"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4703,7 +4705,7 @@ dependencies = [
 
 [[package]]
 name = "scry-alert"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4729,7 +4731,7 @@ dependencies = [
 
 [[package]]
 name = "scry-alertd"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4765,7 +4767,7 @@ dependencies = [
 
 [[package]]
 name = "scry-alloc"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
@@ -4773,7 +4775,7 @@ dependencies = [
 
 [[package]]
 name = "scry-block"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4795,7 +4797,7 @@ dependencies = [
 
 [[package]]
 name = "scry-catalog"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4816,7 +4818,7 @@ dependencies = [
 
 [[package]]
 name = "scry-client"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "scry-proto",
@@ -4826,7 +4828,7 @@ dependencies = [
 
 [[package]]
 name = "scry-cluster"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4851,7 +4853,7 @@ dependencies = [
 
 [[package]]
 name = "scry-compact"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4881,7 +4883,7 @@ dependencies = [
 
 [[package]]
 name = "scry-compactd"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4904,11 +4906,11 @@ dependencies = [
 
 [[package]]
 name = "scry-duration"
-version = "0.24.3"
+version = "0.24.4"
 
 [[package]]
 name = "scry-errors"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4936,7 +4938,7 @@ dependencies = [
 
 [[package]]
 name = "scry-errorsd"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4964,7 +4966,7 @@ dependencies = [
 
 [[package]]
 name = "scry-gateway"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "arrow",
@@ -5005,7 +5007,7 @@ dependencies = [
 
 [[package]]
 name = "scry-httpsig"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -5018,7 +5020,7 @@ dependencies = [
 
 [[package]]
 name = "scry-ingestd"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5044,7 +5046,7 @@ dependencies = [
 
 [[package]]
 name = "scry-list"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -5056,7 +5058,7 @@ dependencies = [
 
 [[package]]
 name = "scry-match"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "regex",
@@ -5065,7 +5067,7 @@ dependencies = [
 
 [[package]]
 name = "scry-objstore"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5084,7 +5086,7 @@ dependencies = [
 
 [[package]]
 name = "scry-proto"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "binschema-runtime",
  "thiserror 1.0.69",
@@ -5095,7 +5097,7 @@ dependencies = [
 
 [[package]]
 name = "scry-query"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "arrow",
@@ -5126,7 +5128,7 @@ dependencies = [
 
 [[package]]
 name = "scry-queryd"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5152,7 +5154,7 @@ dependencies = [
 
 [[package]]
 name = "scry-replay-opensearch"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5172,14 +5174,14 @@ dependencies = [
 
 [[package]]
 name = "scry-resources"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "scry-retention"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "arrow",
@@ -5200,7 +5202,7 @@ dependencies = [
 
 [[package]]
 name = "scry-server"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "arrow",
@@ -5237,7 +5239,7 @@ dependencies = [
 
 [[package]]
 name = "scry-status"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5249,11 +5251,11 @@ dependencies = [
 
 [[package]]
 name = "scry-storage-layout"
-version = "0.24.3"
+version = "0.24.4"
 
 [[package]]
 name = "scry-tail"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5266,7 +5268,7 @@ dependencies = [
 
 [[package]]
 name = "scry-valkey"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "fred",
@@ -5283,7 +5285,7 @@ dependencies = [
 
 [[package]]
 name = "scry-wal"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -5294,7 +5296,7 @@ dependencies = [
 
 [[package]]
 name = "scry-webui"
-version = "0.24.3"
+version = "0.24.4"
 dependencies = [
  "anyhow",
  "async-stream",

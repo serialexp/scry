@@ -73,6 +73,17 @@ enum Cmd {
     ReplayOpensearch(scry_replay_opensearch::Args),
 }
 
+/// Choose the process-wide TLS provider.
+///
+/// The roles together pull in both rustls providers (`ring` through the
+/// Kubernetes client and reqwest, `aws-lc-rs` through the AWS SDK), so rustls
+/// cannot pick a default and a client that relies on one panics.
+fn install_tls_provider() -> Result<()> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("a TLS provider is already installed"))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Single tracing init for the whole binary (was duplicated in every
@@ -84,6 +95,7 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    install_tls_provider()?;
 
     match Cli::parse().cmd {
         Cmd::Ingest(a) => scry_ingestd::run(a).await,
@@ -99,5 +111,17 @@ async fn main() -> Result<()> {
         Cmd::Alert(a) => scry_alertd::run(a).await,
         Cmd::Tail(a) => scry_tail::run(a).await,
         Cmd::ReplayOpensearch(a) => scry_replay_opensearch::run(a).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The agent's pod watcher builds this client; without a chosen provider
+    /// it panics and the agent runs on without pod labels or discovery.
+    #[tokio::test]
+    async fn kubernetes_client_builds_with_every_role_linked() {
+        super::install_tls_provider().unwrap();
+        let config = kube::Config::new("https://127.0.0.1:1".parse().unwrap());
+        kube::Client::try_from(config).unwrap();
     }
 }
