@@ -319,6 +319,11 @@ work is tracked below.
   stops `cargo clippy -- -D warnings` at that crate. Fix it in binschema's
   `rust/src/expr.rs`, then regenerate with `scripts/gen-proto-all.sh` from a
   committed binschema tree (found 2026-12-23).
+- The binschema runtime vendored in 91d9376 decodes a v1 `MetricsBatch` (gateway
+  native-wire path only) ~60% slower than before: 0.22 -> 0.35 ms for 500 series and
+  20k samples, same allocations. Metrics/logs streaming decode is within ~6%, encode
+  is 1.5-5x faster and `Batch` frame encode ~75x. Cause not established; compare the
+  integer readers' error path (`end_of_input()`) in binschema's `rust/src/bitstream.rs`.
 
 ## Compaction backlog follow-ups (found 2026-12-12, gothab investigation)
 
