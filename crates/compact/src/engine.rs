@@ -48,14 +48,6 @@ use crate::merge::merge_blocks;
 use crate::policy::{plan_catalog, CompactConfig, OversizedPartition, PlannedMerge};
 use crate::resource::CompactResources;
 
-// A body bloom stores roughly 1.2 bytes per distinct gram at the default 1%
-// false-positive rate, while the streaming builder retains a conservatively
-// accounted 40 bytes per gram. The merge gives that builder one quarter of the
-// variable permit (two of eight sidecar shares), hence ~4 × 40 / 1.2 = 134.
-// Round up for headers, allocator slack, and MiB-granularity admission.
-const BODY_BLOOM_WORKING_SET_MULTIPLIER: u64 = 160;
-const SIDECAR_DECODE_MULTIPLIER: u64 = 3;
-
 /// Conservative fallback per-input estimate for meta.json fetch + parse memory,
 /// used for pre-v0.24 catalog entries that don't yet have `meta_json_size_bytes`
 /// recorded. The cluster full walk backfills those sizes from its LIST
@@ -81,50 +73,39 @@ pub(crate) fn meta_json_estimate(inputs: &[scry_catalog::CatalogEntry]) -> u64 {
     })
 }
 
-pub(crate) fn estimate_sidecar_bytes(
-    inputs: &[scry_catalog::CatalogEntry],
-    resources: &CompactResources,
-) -> Result<u64> {
-    let (postings, body_blooms) = inputs
-        .iter()
-        .try_fold((0u64, 0u64), |(postings, body_blooms), entry| {
-            // Older sidecars may advertise an index without recording its size.
-            // Falling back to main-parquet bytes is intentionally conservative:
-            // it either reserves bounded headroom or rejects the merge before
-            // allocating, rather than treating an unknown working set as zero.
-            let postings_size = entry
-                .meta
-                .postings_size_bytes
-                .or(entry.meta.has_postings.then_some(entry.meta.byte_size))
-                .unwrap_or(0);
-            let bloom_size = entry
-                .meta
-                .body_bloom_size_bytes
-                .or(entry.meta.has_body_bloom.then_some(entry.meta.byte_size))
-                .unwrap_or(0);
-            Some((
-                postings.checked_add(postings_size)?,
-                body_blooms.checked_add(bloom_size)?,
-            ))
-        })
-        .ok_or_else(|| crate::resource::ResourceError::RequestTooLarge {
-            requested_bytes: u64::MAX,
-            budget_bytes: resources.config().non_datafusion_memory_bytes,
-        })?;
-    postings
-        .checked_mul(SIDECAR_DECODE_MULTIPLIER)
-        .and_then(|bytes| {
-            body_blooms
-                .checked_mul(BODY_BLOOM_WORKING_SET_MULTIPLIER)
-                .and_then(|bloom| bytes.checked_add(bloom))
-        })
-        .ok_or_else(|| {
-            crate::resource::ResourceError::RequestTooLarge {
-                requested_bytes: u64::MAX,
-                budget_bytes: resources.config().non_datafusion_memory_bytes,
-            }
-            .into()
-        })
+/// Serialised sidecar bytes summed over a merge's inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InputSidecarBytes {
+    pub postings: u64,
+    pub body_blooms: u64,
+}
+
+impl InputSidecarBytes {
+    /// Sizes the catalog does not know are charged as the block's main parquet
+    /// size: that reserves headroom, or refuses the merge before it allocates,
+    /// instead of treating an unknown working set as zero. This includes a
+    /// block without a body bloom, whose bodies still enter the merged one.
+    pub(crate) fn sum(inputs: &[scry_catalog::CatalogEntry]) -> Self {
+        inputs.iter().fold(
+            Self {
+                postings: 0,
+                body_blooms: 0,
+            },
+            |acc, entry| {
+                let meta = &entry.meta;
+                let postings = meta
+                    .postings_size_bytes
+                    .or(meta.has_postings.then_some(meta.byte_size))
+                    .unwrap_or(0);
+                Self {
+                    postings: acc.postings.saturating_add(postings),
+                    body_blooms: acc
+                        .body_blooms
+                        .saturating_add(meta.body_bloom_size_bytes.unwrap_or(meta.byte_size)),
+                }
+            },
+        )
+    }
 }
 
 /// Drop plans whose exact input set was refused as too large for this
@@ -518,8 +499,7 @@ fn now_unix_nano() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{estimate_sidecar_bytes, is_resource_failure};
-    use crate::{CompactResources, ResourceConfig};
+    use super::{is_resource_failure, InputSidecarBytes};
     use datafusion::error::DataFusionError;
     use scry_block::BlockMeta;
     use scry_catalog::CatalogEntry;
@@ -556,13 +536,13 @@ mod tests {
             bucket: "test".into(),
             level: 0,
         };
-        let resources =
-            CompactResources::new(ResourceConfig::from_envelope(512 * 1024 * 1024)).unwrap();
-
-        let estimated = estimate_sidecar_bytes(&[entry], &resources).unwrap();
-        assert!(
-            estimated >= 2 * 1024 * 1024 * 160,
-            "unknown bloom size must not be charged as zero"
+        assert_eq!(
+            InputSidecarBytes::sum(&[entry]),
+            InputSidecarBytes {
+                postings: 2 * 1024 * 1024,
+                body_blooms: 2 * 1024 * 1024,
+            },
+            "unknown sidecar sizes must not be charged as zero"
         );
     }
 

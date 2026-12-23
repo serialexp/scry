@@ -185,11 +185,16 @@ struct SidecarBudgets {
 }
 
 impl SidecarBudgets {
-    fn new(sidecar_bytes: u64, meta_estimate: u64, spec: &SignalSpec) -> Self {
-        // Postings cursor and writer admission is independent of the compressed
-        // file size. Divide the remaining sidecar estimate among fingerprints,
-        // the body bloom, and series type accounting.
-        let scan_unit = sidecar_bytes / 4;
+    fn new(
+        sidecars: super::engine::InputSidecarBytes,
+        meta_estimate: u64,
+        spec: &SignalSpec,
+        block_cfg: &BlockBuilderConfig,
+    ) -> Self {
+        // Fingerprint and series type accounting scale with the series count.
+        // The input metas list every fingerprint; the postings size stands in
+        // for metas that lack the list.
+        let scan_unit = sidecars.postings.saturating_mul(3) / 4;
         Self {
             input_meta: meta_estimate,
             fingerprints: if spec.fp_col.is_some() {
@@ -197,7 +202,15 @@ impl SidecarBudgets {
             } else {
                 0
             },
-            bloom: scan_unit.saturating_mul(2),
+            bloom: if spec.body_col.is_some() {
+                BodyBloomBuilder::working_set_bound(
+                    block_cfg.bloom_ngram,
+                    block_cfg.bloom_target_fpr,
+                    sidecars.body_blooms,
+                )
+            } else {
+                0
+            },
             series_types: if spec.has_series_types {
                 scan_unit.max(meta_estimate)
             } else {
@@ -445,7 +458,7 @@ pub struct MergeEstimate {
     pub input_metas: u64,
     /// Distinct-fingerprint accumulator.
     pub fingerprints: u64,
-    /// Body bloom builder.
+    /// Body bloom builder and the finished filter (logs only).
     pub bloom: u64,
     /// Unioned `series_types` map.
     pub series_types: u64,
@@ -497,13 +510,16 @@ pub async fn estimate_merge(
     store: &Arc<dyn ObjectStore>,
     signal: &str,
     inputs: &[CatalogEntry],
+    block_cfg: &BlockBuilderConfig,
     resources: &Arc<crate::resource::CompactResources>,
 ) -> Result<MergeEstimate> {
     anyhow::ensure!(!inputs.is_empty(), "estimate_merge called with no inputs");
     let spec = spec_for(signal)?;
-    Ok(prepare_inputs(store, signal, &spec, inputs, resources)
-        .await?
-        .estimate)
+    Ok(
+        prepare_inputs(store, signal, &spec, inputs, block_cfg, resources)
+            .await?
+            .estimate,
+    )
 }
 
 /// Opened inputs and the budgets derived from them, ready to merge.
@@ -522,11 +538,16 @@ async fn prepare_inputs(
     signal: &str,
     spec: &SignalSpec,
     inputs: &[CatalogEntry],
+    block_cfg: &BlockBuilderConfig,
     resources: &Arc<crate::resource::CompactResources>,
 ) -> Result<PreparedInputs> {
     let meta_estimate = super::engine::meta_json_estimate(inputs);
-    let sidecar_bytes = super::engine::estimate_sidecar_bytes(inputs, resources)?;
-    let budgets = SidecarBudgets::new(sidecar_bytes, meta_estimate, spec);
+    let budgets = SidecarBudgets::new(
+        super::engine::InputSidecarBytes::sum(inputs),
+        meta_estimate,
+        spec,
+        block_cfg,
+    );
     let expected_schema = expected_main_schema(signal, inputs[0].meta.schema_version)?;
     let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::with_capacity(inputs.len());
     let mut main_read_bytes = 0u64;
@@ -628,7 +649,7 @@ async fn merge_blocks_inner(
         postings_row_bytes,
         budgets,
         estimate,
-    } = prepare_inputs(&store, signal, &spec, inputs, resources).await?;
+    } = prepare_inputs(&store, signal, &spec, inputs, block_cfg, resources).await?;
     let _permit = resources
         .admit(estimate.total())
         .await

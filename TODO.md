@@ -36,6 +36,15 @@
   per occurrence; grouping could compute the title only for a page's first
   occurrence of an issue. Measured at ~3% of grouping time, so low priority.
 
+## Compaction memory follow-ups (found 2026-12-23)
+
+- Merges still hold one whole compressed row group per input. That alone is
+  224-304 MiB for eight L1 blocks on gothab, above scry-server's 256 MiB
+  non-DataFusion budget, so L1 and larger merges are refused there (gothab keeps
+  the limit low on purpose, to expose this). Read a bounded run of pages per
+  input through the parquet offset index, for the main file and the postings,
+  and charge admission for that run.
+
 ## Agent scraping follow-ups (found 2026-12-22)
 
 - On gothab's app-1 every scrape of the kubelet's own `/metrics` fails with "parsed

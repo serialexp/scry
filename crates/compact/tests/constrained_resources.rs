@@ -660,11 +660,12 @@ async fn oversized_plan_is_refused_whole_not_shrunk() {
     // Size the budget so the seven smallest inputs would fit and all eight
     // do not.
     let roomy = CompactResources::new(ResourceConfig::from_envelope(4096 * MIB)).unwrap();
-    let seven = scry_compact::estimate_merge(&store, "metrics", &plan.inputs[..7], &roomy)
-        .await
-        .unwrap()
-        .total();
-    let all = scry_compact::estimate_merge(&store, "metrics", &plan.inputs, &roomy)
+    let seven =
+        scry_compact::estimate_merge(&store, "metrics", &plan.inputs[..7], &block_cfg(), &roomy)
+            .await
+            .unwrap()
+            .total();
+    let all = scry_compact::estimate_merge(&store, "metrics", &plan.inputs, &block_cfg(), &roomy)
         .await
         .unwrap()
         .total();

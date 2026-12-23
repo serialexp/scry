@@ -46,6 +46,95 @@ const SEED2: u64 = 0x9E37_79B9_7F4A_7C15;
 const HEADER_LEN: usize = 4 + 1 + 1 + 4 + 8;
 const BYTES_PER_DISTINCT_GRAM: usize = 40;
 
+/// Widest gram the builder tracks exactly in a [`GramBitmap`].
+const MAX_BITMAP_NGRAM: usize = 3;
+const PAGE_WORDS: usize = 1024;
+const PAGE_BYTES: usize = PAGE_WORDS * 8;
+/// Pages are keyed by a gram's first byte.
+const MAX_PAGES: usize = 256;
+
+/// The exact set of distinct grams of at most [`MAX_BITMAP_NGRAM`] bytes, one
+/// bit per possible gram. There are only 2^24 trigrams, so the set never
+/// exceeds 2 MiB however many bodies it sees; pages appear on first use, so a
+/// small block pays only for the leading bytes it contains.
+#[derive(Debug, Clone)]
+struct GramBitmap {
+    pages: Vec<Option<Box<[u64; PAGE_WORDS]>>>,
+    allocated: usize,
+    count: u64,
+}
+
+impl GramBitmap {
+    fn new() -> Self {
+        Self {
+            pages: vec![None; MAX_PAGES],
+            allocated: 0,
+            count: 0,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.allocated * PAGE_BYTES
+    }
+
+    /// Add one gram; `false` if that needs a page beyond `max_bytes`.
+    fn insert(&mut self, gram: &[u8], max_bytes: usize) -> bool {
+        let slot = &mut self.pages[gram[0] as usize];
+        let page = match slot {
+            Some(page) => page,
+            None => {
+                if (self.allocated + 1) * PAGE_BYTES > max_bytes {
+                    return false;
+                }
+                self.allocated += 1;
+                slot.insert(Box::new([0; PAGE_WORDS]))
+            }
+        };
+        let rest = gram[1..]
+            .iter()
+            .fold(0usize, |acc, &byte| (acc << 8) | byte as usize);
+        let mask = 1u64 << (rest % 64);
+        let word = &mut page[rest / 64];
+        self.count += u64::from(*word & mask == 0);
+        *word |= mask;
+        true
+    }
+
+    /// Visit every distinct gram, reconstructed at width `ngram`.
+    fn for_each(&self, ngram: usize, mut visit: impl FnMut(&[u8])) {
+        for (first, page) in self.pages.iter().enumerate() {
+            let Some(page) = page else { continue };
+            for (index, &word) in page.iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    let rest = index * 64 + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let (high, low) = ((rest >> 8) as u8, rest as u8);
+                    let first = first as u8;
+                    match ngram {
+                        1 => visit(&[first]),
+                        2 => visit(&[first, low]),
+                        _ => visit(&[first, high, low]),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Distinct grams seen so far.
+#[derive(Debug, Clone)]
+enum GramSet {
+    /// Exact and bounded, for grams of at most [`MAX_BITMAP_NGRAM`] bytes.
+    Bitmap(GramBitmap),
+    /// Wider grams: dedup on `h1` (a 64-bit collision is negligible and would
+    /// only nudge sizing), growing with cardinality.
+    Hashed {
+        seen: std::collections::HashSet<u64>,
+        grams: Vec<(u64, u64)>,
+    },
+}
+
 /// A built body bloom: bit array plus the parameters needed to probe it.
 #[derive(Debug, Clone)]
 pub struct BodyBloom {
@@ -62,28 +151,56 @@ pub struct BodyBloom {
 /// shape the compactor needs: it merges blocks by streaming sorted
 /// record batches through DataFusion and can feed each batch's bodies
 /// here without ever holding the full merged body set in memory. The
-/// only state that grows is the distinct-gram set (the `(h1, h2)` pairs)
-/// — exactly the same bound as the one-shot [`BodyBloom::build_from_bodies`],
-/// which is now a thin wrapper over this builder.
+/// only state that grows is the distinct-gram set: at most 2 MiB for
+/// grams of up to three bytes (the default is three), and 40 bytes per
+/// distinct gram for wider ones. The one-shot
+/// [`BodyBloom::build_from_bodies`] is a thin wrapper over this builder.
 #[derive(Debug, Clone)]
 pub struct BodyBloomBuilder {
     ngram: usize,
-    /// Dedup on `h1` (a 64-bit collision is negligible and would only
-    /// nudge sizing). Mirrors the one-shot path exactly so the two
-    /// produce bit-identical filters for the same body set.
-    seen: std::collections::HashSet<u64>,
-    grams: Vec<(u64, u64)>,
+    grams: GramSet,
 }
 
 impl BodyBloomBuilder {
     /// Start a builder n-gramming over bytes at width `cfg_ngram` (`0`
     /// is treated as `1`, matching `build_from_bodies`).
     pub fn new(cfg_ngram: usize) -> Self {
+        let ngram = clamp_ngram(cfg_ngram);
         Self {
-            ngram: cfg_ngram.max(1).min(u8::MAX as usize),
-            seen: std::collections::HashSet::new(),
-            grams: Vec::new(),
+            ngram,
+            grams: if ngram <= MAX_BITMAP_NGRAM {
+                GramSet::Bitmap(GramBitmap::new())
+            } else {
+                GramSet::Hashed {
+                    seen: std::collections::HashSet::new(),
+                    grams: Vec::new(),
+                }
+            },
         }
+    }
+
+    /// Most memory that building, finalising and serialising one filter can
+    /// hold, when it merges blocks whose serialised filters total
+    /// `input_filter_bytes`.
+    ///
+    /// The merged gram set is no larger than the inputs' sets together, so
+    /// neither is its filter at an equal false-positive rate; doubling covers
+    /// inputs built for a looser one. Grams of at most three bytes also have
+    /// an absolute ceiling, which makes a large or unknown input size safe.
+    pub fn working_set_bound(cfg_ngram: usize, target_fpr: f64, input_filter_bytes: u64) -> u64 {
+        let ngram = clamp_ngram(cfg_ngram);
+        if ngram > MAX_BITMAP_NGRAM {
+            // ~1.2 filter bytes per gram at 1% against 40 accumulator bytes is
+            // a factor of 34; the rest covers looser rates and allocator slack.
+            return input_filter_bytes.saturating_mul(80);
+        }
+        let largest = optimal_params(1 << (8 * ngram), target_fpr).0.div_ceil(8);
+        let filter = input_filter_bytes
+            .saturating_mul(2)
+            .min(largest)
+            .saturating_add(HEADER_LEN as u64);
+        // The finished filter and its serialised copy coexist.
+        ((MAX_PAGES * PAGE_BYTES) as u64).saturating_add(filter.saturating_mul(2))
     }
 
     /// Feed one body into the accumulator. Bodies shorter than the
@@ -98,36 +215,46 @@ impl BodyBloomBuilder {
     /// Feed a body while enforcing a conservative bound for the accumulator.
     /// Returns `false` before adding a gram that would cross `max_bytes`.
     ///
-    /// Each distinct gram occupies two u64s in `grams`, one u64 plus hash-table
+    /// Hashed grams each occupy two u64s in `grams`, one u64 plus hash-table
     /// control/storage in `seen`, and allocator slack. Forty bytes per gram is
     /// deliberately conservative; exact allocator accounting is unavailable.
+    /// Bitmap pages are accounted exactly.
     pub fn add_body_bounded(&mut self, body: &str, max_bytes: usize) -> bool {
         let bytes = body.as_bytes();
         if bytes.len() < self.ngram {
             return true;
         }
-        for window in bytes.windows(self.ngram) {
-            let (h1, h2) = hash_pair(window);
-            if self.seen.contains(&h1) {
-                continue;
+        match &mut self.grams {
+            GramSet::Bitmap(bitmap) => bytes
+                .windows(self.ngram)
+                .all(|gram| bitmap.insert(gram, max_bytes)),
+            GramSet::Hashed { seen, grams } => {
+                for window in bytes.windows(self.ngram) {
+                    let (h1, h2) = hash_pair(window);
+                    if seen.contains(&h1) {
+                        continue;
+                    }
+                    let next_bytes = grams
+                        .len()
+                        .saturating_add(1)
+                        .saturating_mul(BYTES_PER_DISTINCT_GRAM);
+                    if next_bytes > max_bytes {
+                        return false;
+                    }
+                    seen.insert(h1);
+                    grams.push((h1, h2));
+                }
+                true
             }
-            let next_bytes = self
-                .grams
-                .len()
-                .saturating_add(1)
-                .saturating_mul(BYTES_PER_DISTINCT_GRAM);
-            if next_bytes > max_bytes {
-                return false;
-            }
-            self.seen.insert(h1);
-            self.grams.push((h1, h2));
         }
-        true
     }
 
     /// Conservative bytes retained by the distinct-gram accumulator.
     pub fn estimated_bytes(&self) -> usize {
-        self.grams.len().saturating_mul(BYTES_PER_DISTINCT_GRAM)
+        match &self.grams {
+            GramSet::Bitmap(bitmap) => bitmap.bytes(),
+            GramSet::Hashed { grams, .. } => grams.len().saturating_mul(BYTES_PER_DISTINCT_GRAM),
+        }
     }
 
     /// Size `(m, k)` for the exact distinct-gram count at `target_fpr`
@@ -141,7 +268,10 @@ impl BodyBloomBuilder {
     /// within `max_bytes`. The two coexist while hashes are applied, so this
     /// check happens before allocating the bitset.
     pub fn finish_bounded(self, target_fpr: f64, max_bytes: usize) -> Option<BodyBloom> {
-        let n = self.grams.len() as u64;
+        let n = match &self.grams {
+            GramSet::Bitmap(bitmap) => bitmap.count,
+            GramSet::Hashed { grams, .. } => grams.len() as u64,
+        };
         let (m_bits, k) = optimal_params(n, target_fpr);
         let bit_bytes = usize::try_from(m_bits.div_ceil(8)).ok()?;
         if self.estimated_bytes().saturating_add(bit_bytes) > max_bytes {
@@ -153,11 +283,23 @@ impl BodyBloomBuilder {
             m_bits,
             bits: vec![0u8; bit_bytes],
         };
-        for (h1, h2) in self.grams {
-            bloom.set_gram(h1, h2);
+        match self.grams {
+            GramSet::Bitmap(bitmap) => bitmap.for_each(self.ngram, |gram| {
+                let (h1, h2) = hash_pair(gram);
+                bloom.set_gram(h1, h2);
+            }),
+            GramSet::Hashed { grams, .. } => {
+                for (h1, h2) in grams {
+                    bloom.set_gram(h1, h2);
+                }
+            }
         }
         Some(bloom)
     }
+}
+
+fn clamp_ngram(cfg_ngram: usize) -> usize {
+    cfg_ngram.clamp(1, u8::MAX as usize)
 }
 
 /// `(h1, h2)` for a gram. Two seeded xxhashes → two independent 64-bit
@@ -411,6 +553,82 @@ mod tests {
             streamed.to_bytes(),
             "streaming builder must produce a bit-identical filter"
         );
+    }
+
+    /// The bitmap is only a cheaper way to hold the gram set: at every width
+    /// it covers, the filter equals one built by hashing each distinct gram.
+    #[test]
+    fn bitmap_builder_matches_hashed_gram_set() {
+        let mut rng = Rng(0x0dd_ba11_5eed);
+        let mut bodies: Vec<String> = (0..300)
+            .map(|_| (0..rng.next() % 80).map(|_| rng.byte() as char).collect())
+            .collect();
+        // Bytes above 0x7f, NUL, and bodies at the width boundaries.
+        for body in [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "\0\0\0\0",
+            "naïve ✓ 日本語 \u{10ffff}",
+        ] {
+            bodies.push(body.into());
+        }
+        for ngram in 1..=MAX_BITMAP_NGRAM {
+            let mut builder = BodyBloomBuilder::new(ngram);
+            let mut hashed = BodyBloomBuilder {
+                ngram,
+                grams: GramSet::Hashed {
+                    seen: Default::default(),
+                    grams: Vec::new(),
+                },
+            };
+            for body in &bodies {
+                builder.add_body(body);
+                hashed.add_body(body);
+            }
+            assert!(matches!(builder.grams, GramSet::Bitmap(_)));
+            assert_eq!(
+                builder.finish(0.01).to_bytes(),
+                hashed.finish(0.01).to_bytes(),
+                "ngram {ngram}"
+            );
+        }
+    }
+
+    /// Merging blocks within `working_set_bound` always succeeds, including
+    /// when the inputs share no gram and when their filter sizes are unknown.
+    #[test]
+    fn working_set_bound_admits_the_union_of_disjoint_inputs() {
+        for ngram in [2, 3, 5] {
+            let inputs: Vec<String> = (0..8u8)
+                .map(|input| {
+                    let mut rng = Rng(0x1234_5678 + input as u64);
+                    (0..20_000)
+                        .map(|_| (input * 16 + (rng.next() % 16) as u8) as char)
+                        .collect()
+                })
+                .collect();
+            let filters: u64 = inputs
+                .iter()
+                .map(|body| {
+                    BodyBloom::build_from_bodies([body.as_str()], ngram, 0.01).byte_len() as u64
+                })
+                .sum();
+            for known in [filters, u64::MAX] {
+                let bound = BodyBloomBuilder::working_set_bound(ngram, 0.01, known);
+                let bound = usize::try_from(bound).unwrap();
+                let mut merged = BodyBloomBuilder::new(ngram);
+                for body in &inputs {
+                    assert!(merged.add_body_bounded(body, bound), "ngram {ngram}");
+                }
+                let bloom = merged.finish_bounded(0.01, bound).expect("finalises");
+                assert!(bloom.to_bytes_bounded(bound - bloom.byte_len()).is_some());
+            }
+        }
+        // Trigrams stay bounded whatever the inputs claim.
+        let worst = BodyBloomBuilder::working_set_bound(3, 0.01, u64::MAX);
+        assert!(worst < 48 * 1024 * 1024, "{worst}");
     }
 
     #[test]

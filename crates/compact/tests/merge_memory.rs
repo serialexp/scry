@@ -1,5 +1,5 @@
 //! Merge memory measurement: the admission estimate against what a merge
-//! actually allocates, on production-shaped metrics blocks.
+//! actually allocates, on production-shaped metrics or logs blocks.
 //!
 //! Admission charges every merge an itemised estimate ([`MergeEstimate`]) and
 //! refuses one that does not fit the non-DataFusion budget. On gothab (2026-12)
@@ -18,8 +18,11 @@
 //! cargo test --release -p scry-compact --test merge_memory -- --ignored --nocapture
 //! ```
 //!
+//! Logs blocks mimic request logs: most of a body is random identifiers, which
+//! is what fills a gothab block's body bloom with ~140,000 distinct trigrams.
+//!
 //! Environment knobs (defaults approximate a gothab L0 metrics block):
-//! `ROWS` rows per L0 block (148000), `SERIES` distinct series per block
+//! `SIGNAL` `metrics` or `logs` (`metrics`), `ROWS` rows per L0 block (148000), `SERIES` distinct series per block
 //! (6000), `LABELS` resource labels per series (12), `INPUTS` fan-in (8),
 //! `LEVELS` how many merge levels to measure (2: L0->L1, then L1->L2 over
 //! `INPUTS` L1 blocks), `ENVELOPE_MIB` compaction envelope (8192).
@@ -33,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use object_store::{local::LocalFileSystem, ObjectStore};
-use scry_block::{BlockBuilder, BlockBuilderConfig, MetricsBlockBuilder};
+use scry_block::{BlockBuilder, BlockBuilderConfig, LogsBlockBuilder, MetricsBlockBuilder};
 use scry_catalog::Catalog;
 use scry_compact::{
     compact_partition, estimate_merge, plan_catalog, CompactConfig, CompactResources,
@@ -43,6 +46,7 @@ use scry_proto::generated::{
     DoubleValueV2Input, LabelPair, MetricDescriptorV2, MetricNumberV2, MetricNumberV2Value,
     MetricPointV2, MetricPointV2Value, ScalarPointV2Input,
 };
+use scry_proto::streaming::LogsAppender;
 use scry_proto::streaming_v2::MetricsV2Appender;
 use tempfile::TempDir;
 use tikv_jemalloc_ctl::{epoch, stats};
@@ -222,9 +226,55 @@ async fn build_l0(
     catalog.insert_block(&meta).unwrap();
 }
 
+async fn build_l0_logs(
+    store: &Arc<dyn ObjectStore>,
+    catalog: &Catalog,
+    writer: Uuid,
+    block: usize,
+    rows: usize,
+    streams: usize,
+    labels: usize,
+) {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ (block as u64 + 1);
+    let mut builder = LogsBlockBuilder::new(writer, BlockBuilderConfig::default());
+    for s in 0..streams {
+        let labels = series_labels(s, labels)
+            .into_iter()
+            .map(|l| (l.key.as_bytes().to_vec(), l.value.into_bytes()))
+            .collect();
+        builder.observe_stream(s as u64 + 1, labels);
+    }
+    let base_ts = 1_797_000_000_000_000_000u64 + block as u64 * 60_000_000_000;
+    for row in 0..rows {
+        let mut body =
+            format!("method=GET path=/api/v1/repos status=200 row={row} id=").into_bytes();
+        for _ in 0..200 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            body.push(ALPHABET[(state >> 58) as usize]);
+        }
+        builder.append_entry(
+            (row % streams) as u64 + 1,
+            base_ts + row as u64 * 1_000_000,
+            9,
+            body,
+            vec![],
+        );
+    }
+    let meta = builder
+        .finish_and_upload(store.as_ref())
+        .await
+        .unwrap()
+        .expect("block uploaded");
+    catalog.insert_block(&meta).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "memory measurement; run deliberately in release"]
 async fn merge_memory_against_estimate() {
+    let signal = std::env::var("SIGNAL").unwrap_or_else(|_| "metrics".into());
     let rows = env_or("ROWS", 148_000);
     let series = env_or("SERIES", 6_000);
     let labels = env_or("LABELS", 12);
@@ -243,7 +293,11 @@ async fn merge_memory_against_estimate() {
     let l0_blocks = inputs.pow(levels as u32 - 1) * inputs;
     eprintln!("building {l0_blocks} L0 blocks: {rows} rows, {series} series, {labels} labels each");
     for block in 0..l0_blocks {
-        build_l0(&store, &catalog, writer, block, rows, series, labels).await;
+        match signal.as_str() {
+            "metrics" => build_l0(&store, &catalog, writer, block, rows, series, labels).await,
+            "logs" => build_l0_logs(&store, &catalog, writer, block, rows, series, labels).await,
+            other => panic!("SIGNAL must be metrics or logs, not {other}"),
+        }
     }
     let sample = catalog.list_blocks().unwrap();
     let l0_bytes: u64 = sample.iter().map(|e| e.meta.byte_size).sum();
@@ -259,7 +313,7 @@ async fn merge_memory_against_estimate() {
     let resources = CompactResources::new(config).unwrap();
     let policy = CompactConfig {
         fanout: inputs,
-        signal_filter: Some("metrics".into()),
+        signal_filter: Some(signal.clone()),
         ..CompactConfig::default()
     };
 
@@ -275,9 +329,15 @@ async fn merge_memory_against_estimate() {
             break;
         };
         let level = plan.input_level;
-        let estimate = estimate_merge(&store, "metrics", &plan.inputs, &resources)
-            .await
-            .unwrap();
+        let estimate = estimate_merge(
+            &store,
+            &signal,
+            &plan.inputs,
+            &BlockBuilderConfig::default(),
+            &resources,
+        )
+        .await
+        .unwrap();
         let before = allocated();
         let sampler = PeakSampler::start();
         let outcome = compact_partition(
