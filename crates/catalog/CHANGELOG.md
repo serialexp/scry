@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.26.0 (2026-12-23)
+
+### Features
+
+- add dashboards SQLite index table
+
 ## 0.24.3 (2026-12-21)
 
 ### Bug Fixes

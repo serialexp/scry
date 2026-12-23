@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.26.0 (2026-12-23)
+
+### Bug Fixes
+
+- choose a TLS provider so the pod watcher starts
+
 ## 0.25.0 (2026-12-22)
 
 ### Features
