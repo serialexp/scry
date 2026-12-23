@@ -315,6 +315,11 @@ work is tracked below.
       expansion at `crates/status/src/lib.rs:35`, and `manual_range_contains` at
       `crates/query/tests/end_to_end.rs:323`.
 
+- `crates/binschema-runtime/src/expr.rs` (vendored) trips `unnecessary_map_or`, which
+  stops `cargo clippy -- -D warnings` at that crate. Fix it in binschema's
+  `rust/src/expr.rs`, then regenerate with `scripts/gen-proto-all.sh` from a
+  committed binschema tree (found 2026-12-23).
+
 ## Compaction backlog follow-ups (found 2026-12-12, gothab investigation)
 
 - [x] Compaction admission rejected ~99% of planned merges on gothab (compactd:
