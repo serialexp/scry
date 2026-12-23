@@ -27,6 +27,14 @@ import {
   type IssueListResponseOutput,
   type IssueOccurrencesRequestInput,
   type IssueOccurrencesResponseOutput,
+  type DashboardListRequestInput,
+  type DashboardListResponseOutput,
+  type DashboardGetRequestInput,
+  type DashboardGetResponseOutput,
+  type DashboardPutRequestInput,
+  type DashboardPutResponseOutput,
+  type DashboardDeleteRequestInput,
+  type DashboardDeleteResponseOutput,
   type SchemaMsgOutput,
   type BatchMsgOutput,
   type ResponseSupersededOutput,
@@ -61,6 +69,10 @@ type TaggedFrame =
   | { type: "FleetStatusResponse"; value: FleetStatusResponseOutput }
   | { type: "IssueListResponse"; value: IssueListResponseOutput }
   | { type: "IssueOccurrencesResponse"; value: IssueOccurrencesResponseOutput }
+  | { type: "DashboardListResponse"; value: DashboardListResponseOutput }
+  | { type: "DashboardGetResponse"; value: DashboardGetResponseOutput }
+  | { type: "DashboardPutResponse"; value: DashboardPutResponseOutput }
+  | { type: "DashboardDeleteResponse"; value: DashboardDeleteResponseOutput }
   | { type: "StreamError"; value: StreamErrorOutput };
 
 /** High-level, ergonomic query description (the UI's vocabulary). */
@@ -658,4 +670,142 @@ export async function fetchIssueOccurrences(
   const issue = msg.value.issue_json ? parseIssue(msg.value.issue_json) : null;
   const occurrences = msg.value.occurrences_json.map(parseOccurrence);
   return { issue, occurrences };
+}
+
+// ── Saved dashboards ──────────────────────────────────────────────
+
+/** Lightweight dashboard index entry returned by `DashboardListResponse`. */
+export interface DashboardSummary {
+  id: string;
+  name: string;
+  folder: string;
+  description: string;
+  panel_count: number;
+  updated_at_ms: number;
+  etag: string;
+}
+
+/** Response from `fetchDashboard`: `json` is null when the dashboard does not exist. */
+export interface DashboardGetResult {
+  found: boolean;
+  etag: string;
+  json: string;
+}
+
+/** Response from `putDashboard`: the new object-store etag and canonical JSON. */
+export interface DashboardPutResult {
+  etag: string;
+  json: string;
+}
+
+const DASHBOARD_SUMMARY_STRING_FIELDS = ["id", "name", "folder", "description", "etag"] as const;
+const DASHBOARD_SUMMARY_NUMBER_FIELDS = ["panel_count", "updated_at_ms"] as const;
+
+/** Parse and validate one dashboard summary JSON string from queryd. */
+export function parseDashboardSummary(json: string): DashboardSummary {
+  const parsed: unknown = JSON.parse(json);
+  if (
+    !isRecord(parsed) ||
+    DASHBOARD_SUMMARY_STRING_FIELDS.some((field) => typeof parsed[field] !== "string") ||
+    DASHBOARD_SUMMARY_NUMBER_FIELDS.some((field) => typeof parsed[field] !== "number")
+  ) {
+    throw new Error("queryd returned an invalid dashboard summary");
+  }
+  return parsed as unknown as DashboardSummary;
+}
+
+/** List saved dashboards indexed on the selected queryd target. */
+export async function fetchDashboardList(
+  transport: Transport,
+  addr: string,
+  forceRefresh = false,
+): Promise<DashboardSummary[]> {
+  const value: DashboardListRequestInput = { force_refresh: forceRefresh ? 1 : 0 };
+  const frameInput = {
+    msg: { type: "DashboardListRequest", value },
+  } as unknown as QueryFrameInput;
+  const requestFrame = frame(new QueryFrameEncoder().encode(frameInput));
+  const responseBytes = await transport.query(addr, requestFrame);
+  const msg = decodeMetaResponse(responseBytes);
+  if (msg.type === "StreamError") throw new QueryError(msg.value.code, msg.value.message);
+  if (msg.type !== "DashboardListResponse") {
+    throw new Error(`expected DashboardListResponse, got ${msg.type}`);
+  }
+  return msg.value.dashboards_json.map(parseDashboardSummary);
+}
+
+/** Fetch one saved dashboard JSON document from object storage via queryd. */
+export async function fetchDashboard(
+  transport: Transport,
+  addr: string,
+  id: string,
+): Promise<DashboardGetResult> {
+  const value: DashboardGetRequestInput = { id };
+  const frameInput = {
+    msg: { type: "DashboardGetRequest", value },
+  } as unknown as QueryFrameInput;
+  const requestFrame = frame(new QueryFrameEncoder().encode(frameInput));
+  const responseBytes = await transport.query(addr, requestFrame);
+  const msg = decodeMetaResponse(responseBytes);
+  if (msg.type === "StreamError") throw new QueryError(msg.value.code, msg.value.message);
+  if (msg.type !== "DashboardGetResponse") {
+    throw new Error(`expected DashboardGetResponse, got ${msg.type}`);
+  }
+  return {
+    found: msg.value.found !== 0,
+    etag: msg.value.etag,
+    json: msg.value.dashboard_json,
+  };
+}
+
+/** Save a dashboard JSON document under `_scry/dashboards/v1/<id>.json`.
+ *  `expectedEtag`: `""` = unconditional upsert, `"*"` = create only, or an ETag
+ *  from a previous get/put for optimistic compare-and-swap. */
+export async function putDashboard(
+  transport: Transport,
+  addr: string,
+  id: string,
+  expectedEtag: string,
+  dashboardJson: string,
+): Promise<DashboardPutResult> {
+  const value: DashboardPutRequestInput = {
+    id,
+    expected_etag: expectedEtag,
+    dashboard_json: dashboardJson,
+  };
+  const frameInput = {
+    msg: { type: "DashboardPutRequest", value },
+  } as unknown as QueryFrameInput;
+  const requestFrame = frame(new QueryFrameEncoder().encode(frameInput));
+  const responseBytes = await transport.query(addr, requestFrame);
+  const msg = decodeMetaResponse(responseBytes);
+  if (msg.type === "StreamError") throw new QueryError(msg.value.code, msg.value.message);
+  if (msg.type !== "DashboardPutResponse") {
+    throw new Error(`expected DashboardPutResponse, got ${msg.type}`);
+  }
+  return {
+    etag: msg.value.etag,
+    json: msg.value.dashboard_json,
+  };
+}
+
+/** Delete a saved dashboard from object storage and the catalog index. */
+export async function deleteDashboard(
+  transport: Transport,
+  addr: string,
+  id: string,
+  expectedEtag = "",
+): Promise<boolean> {
+  const value: DashboardDeleteRequestInput = { id, expected_etag: expectedEtag };
+  const frameInput = {
+    msg: { type: "DashboardDeleteRequest", value },
+  } as unknown as QueryFrameInput;
+  const requestFrame = frame(new QueryFrameEncoder().encode(frameInput));
+  const responseBytes = await transport.query(addr, requestFrame);
+  const msg = decodeMetaResponse(responseBytes);
+  if (msg.type === "StreamError") throw new QueryError(msg.value.code, msg.value.message);
+  if (msg.type !== "DashboardDeleteResponse") {
+    throw new Error(`expected DashboardDeleteResponse, got ${msg.type}`);
+  }
+  return msg.value.deleted !== 0;
 }

@@ -23,12 +23,18 @@ import {
   fetchFleetStatus,
   fetchIssueList,
   fetchIssueOccurrences,
+  fetchDashboardList,
+  fetchDashboard,
+  putDashboard,
+  deleteDashboard,
   type QuerySpec,
   type MetaScope,
   type FleetInstance,
   type QueryTiming,
 } from "./protocol/client";
 import { createIssueStore } from "./issueStore";
+import { createDashboardStore } from "./dashboardStore";
+import { dashboardRangeMs, effectivePanelMatchers, type DashboardPanel } from "./dashboards";
 import { LiveUnavailableError } from "./protocol/transport";
 import {
   TailError,
@@ -302,6 +308,7 @@ export async function login(password: string): Promise<boolean> {
 export async function logout(): Promise<void> {
   stopLive();
   setRefreshInterval(0);
+  dashboardStore.stopAutoRefresh();
   try {
     await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
   } finally {
@@ -426,6 +433,38 @@ export const issueStore = createIssueStore(
   },
   () => (inBrowser ? state.target : state.addr),
 );
+
+/** Saved dashboards state, panel execution, and editor draft; see `dashboardStore.ts`. */
+export const dashboardStore = createDashboardStore(
+  {
+    list: (dest, force) => issueRequest((transport) => fetchDashboardList(transport, dest, force)),
+    get: (dest, id) => issueRequest((transport) => fetchDashboard(transport, dest, id)),
+    put: (dest, id, etag, json) =>
+      issueRequest((transport) => putDashboard(transport, dest, id, etag, json)),
+    remove: (dest, id, etag) =>
+      issueRequest((transport) => deleteDashboard(transport, dest, id, etag)),
+    query: (dest, spec) => issueRequest((transport) => runQuery(transport, dest, spec)),
+  },
+  () => (inBrowser ? state.target : state.addr),
+);
+
+/** Populate Explore with a dashboard panel's query parameters and execute it. */
+export function loadPanelIntoExplore(panel: DashboardPanel, rangeLabel: string): void {
+  stopLive();
+  const matchers = effectivePanelMatchers(panel);
+  setState({
+    signal: panel.signal,
+    matchers: matchers.length > 0 ? matchers : [{ name: "", value: "" }],
+    sql: panel.sql ?? "",
+    limit: String(panel.limit ?? 200),
+    traceId: "",
+  });
+  if (panel.signal === "Metrics") {
+    if (panel.agg) setMetricAgg(panel.agg);
+    setMetricGrouped(panel.grouped === true);
+  }
+  applyQuickRange(dashboardRangeMs(rangeLabel), rangeLabel);
+}
 
 function parseBigIntOpt(raw: string): bigint | undefined {
   const t = raw.trim();

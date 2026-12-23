@@ -5,7 +5,13 @@ import {
   QueryFrameEncoder,
   type QueryFrameInput,
 } from "../proto/generated";
-import { runQuery } from "./client";
+import {
+  runQuery,
+  fetchDashboardList,
+  fetchDashboard,
+  putDashboard,
+  deleteDashboard,
+} from "./client";
 import { QUERY_CAP_ATTEMPT_SUPERSESSION, Signal } from "./constants";
 import { deframe, frame } from "./framing";
 import type { Transport } from "./transport";
@@ -116,5 +122,90 @@ describe("runQuery attempt supersession", () => {
         superseded(0, 1),
       ),
     ).rejects.toThrow("invalid ResponseSuperseded attempt transition");
+  });
+});
+
+class MetaStubTransport implements Transport {
+  constructor(
+    private readonly expectedReqType: string,
+    private readonly response: Uint8Array,
+  ) {}
+
+  async query(_addr: string, request: Uint8Array): Promise<Uint8Array> {
+    const [raw] = deframe(request);
+    const decoded = new QueryFrameDecoder(raw!).decode() as unknown as {
+      msg: { type: string; value: unknown };
+    };
+    expect(decoded.msg.type).toBe(this.expectedReqType);
+    return this.response;
+  }
+
+  async tail(): Promise<void> {
+    throw new Error("not used");
+  }
+}
+
+describe("dashboard wire client", () => {
+  it("encodes and decodes list, get, put, and delete frames", async () => {
+    const summaryJson = JSON.stringify({
+      id: "svc-red",
+      name: "Service RED",
+      folder: "Services",
+      description: "",
+      panel_count: 1,
+      updated_at_ms: 1700000000000,
+      etag: '"e1"',
+    });
+
+    const list = await fetchDashboardList(
+      new MetaStubTransport(
+        "DashboardListRequest",
+        responseFrame("DashboardListResponse", { dashboards_json: [summaryJson] }),
+      ),
+      "prod",
+      true,
+    );
+    expect(list).toHaveLength(1);
+    expect(list[0]!.id).toBe("svc-red");
+
+    const got = await fetchDashboard(
+      new MetaStubTransport(
+        "DashboardGetRequest",
+        responseFrame("DashboardGetResponse", {
+          found: 1,
+          etag: '"e1"',
+          dashboard_json: '{"version":1}',
+        }),
+      ),
+      "prod",
+      "svc-red",
+    );
+    expect(got).toEqual({ found: true, etag: '"e1"', json: '{"version":1}' });
+
+    const saved = await putDashboard(
+      new MetaStubTransport(
+        "DashboardPutRequest",
+        responseFrame("DashboardPutResponse", {
+          etag: '"e2"',
+          dashboard_json: '{"version":1}',
+        }),
+      ),
+      "prod",
+      "svc-red",
+      '"e1"',
+      '{"version":1}',
+    );
+    expect(saved).toEqual({ etag: '"e2"', json: '{"version":1}' });
+
+    const deleted = await deleteDashboard(
+      new MetaStubTransport(
+        "DashboardDeleteRequest",
+        responseFrame("DashboardDeleteResponse", { deleted: 1 }),
+      ),
+      "prod",
+      "svc-red",
+      '"e2"',
+    );
+    expect(deleted).toBe(true);
   });
 });
