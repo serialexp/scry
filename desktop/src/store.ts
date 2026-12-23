@@ -281,8 +281,8 @@ export async function checkSession(): Promise<void> {
   try {
     const res = await fetch("/api/me", { credentials: "same-origin" });
     const ok = res.status === 204;
-    setAuthed(ok);
     if (ok) await fetchTargets();
+    setAuthed(ok);
   } catch {
     setAuthed(false);
   } finally {
@@ -299,8 +299,8 @@ export async function login(password: string): Promise<boolean> {
     credentials: "same-origin",
   });
   const ok = res.status === 204;
-  setAuthed(ok);
   if (ok) await fetchTargets();
+  setAuthed(ok);
   return ok;
 }
 
@@ -673,17 +673,20 @@ export async function ensureLabelValues(name: string): Promise<void> {
   const scope = currentMetaScope();
   const dest = metaDest();
   if (inBrowser && (!authed() || dest === "")) return;
-  const seqAtStart = metaSeq;
+  const keyAtStart = scopeKey(scope, dest);
   try {
     const transport = await getTransport();
     const values = await fetchLabelValues(transport, dest, scope, n);
-    if (seqAtStart !== metaSeq) return; // scope changed under us
+    // Fence by scope key rather than `metaSeq`: a concurrent `refreshLabels()`
+    // for the same scope bumps `metaSeq` and clears the cache, which would
+    // otherwise silently drop a valid `__name__` fetch on startup.
+    if (scopeKey(currentMetaScope(), metaDest()) !== keyAtStart) return;
     setLabelValues((prev) => ({ ...prev, [n]: values }));
   } catch (e) {
     // Leave uncached so a later interaction can retry. Surface the failure too:
     // the metrics picker loads `__name__` without opening the fields strip, and
     // silently swallowing this made a dead queryd look like "no metrics".
-    if (seqAtStart !== metaSeq) return;
+    if (scopeKey(currentMetaScope(), metaDest()) !== keyAtStart) return;
     if (e instanceof UnauthorizedError) setAuthed(false);
     setLabelError(e instanceof Error ? e.message : String(e));
     setLabelStatus("error");

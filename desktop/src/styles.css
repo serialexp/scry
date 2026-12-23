@@ -173,6 +173,60 @@ body {
   background: var(--panel-2);
 }
 
+@media (max-width: 780px) {
+  .app-header {
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    gap: 6px 8px;
+  }
+
+  .app-header-right {
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .app-header .version {
+    display: none;
+  }
+
+  .conn-addr,
+  .conn-target {
+    min-width: 0;
+    max-width: 145px;
+    font-size: 11px;
+    padding: 4px 7px;
+  }
+
+  .app-header .logout {
+    padding: 4px 8px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  .app-nav {
+    order: 3;
+    width: 100%;
+    margin-left: 0;
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+
+  .nav-link {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+
+  .qbar-row {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .fields-strip {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+}
+
 .app-loading {
   margin: auto;
   padding: 48px;

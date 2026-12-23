@@ -14,6 +14,7 @@ import { A, useSearchParams } from "@solidjs/router";
 
 import {
   EMPTY_DRAFT,
+  MIN_MONITOR_INTERVAL_SECONDS,
   alertStore,
   displayStatus,
   draftFromMonitor,
@@ -239,7 +240,7 @@ const Alerts: Component = () => {
                   <option value="gt">greater than</option><option value="gte">greater than or equal</option><option value="lt">less than</option><option value="lte">less than or equal</option><option value="eq">equal</option><option value="ne">not equal</option>
                 </select></label>
                 <label>Threshold<input type="number" step="any" value={draft().threshold} onInput={(e) => field("threshold", e.currentTarget.value)} /></label>
-                <label>Evaluate every (seconds)<input type="number" min="1" step="1" value={draft().everySeconds} onInput={(e) => field("everySeconds", e.currentTarget.value)} /></label>
+                <label>Evaluate every (seconds)<input type="number" min={MIN_MONITOR_INTERVAL_SECONDS} step="1" value={draft().everySeconds} onInput={(e) => field("everySeconds", e.currentTarget.value)} /></label>
                 <label>Jitter (seconds)<input type="number" min="0" step="1" value={draft().jitterSeconds} onInput={(e) => field("jitterSeconds", e.currentTarget.value)} /></label>
                 <label>Fire after (seconds)<input type="number" min="0" step="1" value={draft().forSeconds} onInput={(e) => field("forSeconds", e.currentTarget.value)} /></label>
                 <label>Recover after (seconds)<input type="number" min="0" step="1" value={draft().recoverForSeconds} onInput={(e) => field("recoverForSeconds", e.currentTarget.value)} /></label>

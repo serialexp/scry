@@ -55,6 +55,7 @@ const PanelCard: Component<{ panel: DashboardPanel; index: number; total: number
             type="button"
             class="dash-icon-btn"
             title="Refresh panel"
+            aria-label="Refresh panel"
             onClick={() => void dashboardStore.runSinglePanel(props.panel.id)}
           >
             ↻
@@ -63,6 +64,7 @@ const PanelCard: Component<{ panel: DashboardPanel; index: number; total: number
             type="button"
             class="dash-icon-btn"
             title="Open in Explore"
+            aria-label="Open in Explore"
             onClick={openInExplore}
           >
             ↗

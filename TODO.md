@@ -9,9 +9,9 @@
   bounded secret-head scan.
 - Test that an ambient `HTTPS_PROXY` is ignored, and delivery takeover between two
   alertd processes on a real Valkey (`scripts/smoke-alerts.sh` runs one instance).
-- The web UI's top bar is wider than a phone screen, so Fleet, the connection picker
+- [x] The web UI's top bar is wider than a phone screen, so Fleet, the connection picker
   and Log out are off screen.
-- The monitor editor allows intervals of 1-9 s, which the service rejects (minimum 10).
+- [x] The monitor editor allows intervals of 1-9 s, which the service rejects (minimum 10).
 
 ## Error monitoring follow-ups (found 2026-09-26)
 

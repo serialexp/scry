@@ -205,7 +205,10 @@ const MetricsPanelInner: Component = () => {
                 autocomplete="off"
                 placeholder="Search metrics…"
                 value={metricSearch()}
-                onFocus={() => setMetricPickerOpen(true)}
+                onFocus={() => {
+                  setMetricPickerOpen(true);
+                  if (metricNames().length === 0) void ensureLabelValues("__name__");
+                }}
                 onInput={(e) => {
                   setMetricSearch(e.currentTarget.value);
                   setMetricPickerOpen(true);

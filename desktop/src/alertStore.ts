@@ -82,6 +82,8 @@ export interface MonitorDraft {
 
 /** The service's own limit on targets per monitor. */
 export const MAX_NOTIFICATION_TARGETS = 7;
+/** The service's own minimum evaluation interval (seconds). */
+export const MIN_MONITOR_INTERVAL_SECONDS = 10;
 
 export const EMPTY_DRAFT: MonitorDraft = {
   name: "",
@@ -274,7 +276,13 @@ export function monitorFromDraft(
       sql: draft.sql.trim(),
     },
     condition: { comparator: draft.comparator, threshold },
-    every_seconds: positiveInteger(draft.everySeconds, "Interval"),
+    every_seconds: (() => {
+      const seconds = positiveInteger(draft.everySeconds, "Interval");
+      if (seconds < MIN_MONITOR_INTERVAL_SECONDS) {
+        throw new Error(`Interval must be at least ${MIN_MONITOR_INTERVAL_SECONDS} seconds`);
+      }
+      return seconds;
+    })(),
     jitter_seconds: positiveInteger(draft.jitterSeconds, "Jitter", true),
     for_seconds: positiveInteger(draft.forSeconds, "For duration", true),
     recover_for_seconds: positiveInteger(draft.recoverForSeconds, "Recovery duration", true),

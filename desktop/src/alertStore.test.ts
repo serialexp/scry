@@ -178,4 +178,19 @@ describe("AlertApiClient", () => {
     expect(await store.save("prod", monitor({ revision: "2" }), "1")).toBe(false);
     expect(store.alerts.conflict).toContain("Reload before applying");
   });
+
+  it("rejects monitor intervals shorter than 10 seconds", () => {
+    expect(() =>
+      monitorFromDraft(
+        { ...EMPTY_DRAFT, name: "Fast", sql: "SELECT count(*) FROM logs", everySeconds: "9" },
+        "prod",
+      ),
+    ).toThrow("Interval must be at least 10 seconds");
+    expect(
+      monitorFromDraft(
+        { ...EMPTY_DRAFT, name: "Valid", sql: "SELECT count(*) FROM logs", everySeconds: "10" },
+        "prod",
+      ).every_seconds,
+    ).toBe(10);
+  });
 });
