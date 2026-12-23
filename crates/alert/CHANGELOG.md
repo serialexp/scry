@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.25.0 (2026-12-22)
+
+### Features
+
+- commit notification intents with alert transitions
+- hold notifications during silences
+
+### Tests
+
+- compare a frontier gap without cloning it
+
 ## 0.24.3 (2026-12-21)
 
 ### Bug Fixes

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.25.0 (2026-12-22)
+
+### Refactoring
+
+- keep the convergence consumer above the test module
+
 ## 0.24.3 (2026-12-21)
 
 ### Bug Fixes

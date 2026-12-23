@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.25.0 (2026-12-22)
+
+### Features
+
+- commit notification intents with alert transitions
+- deliver monitor notifications from the durable outbox
+- expose notification deliveries and check selected targets
+- hold notifications during silences
+
+### Bug Fixes
+
+- do not send a held alert of a disabled monitor
+
+### Refactoring
+
+- give webhook sending its own bounded transport
+
 ## 0.24.3 (2026-12-21)
 
 ### Bug Fixes
