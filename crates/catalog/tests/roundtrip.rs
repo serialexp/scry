@@ -1547,3 +1547,50 @@ fn compaction_inputs_populates_compacted_from_from_block_lineage() {
     assert_eq!(by_uuid.get(&m1.uuid), Some(&vec![a1, a2]));
     assert_eq!(by_uuid.get(&m2.uuid), Some(&vec![b1]));
 }
+
+#[test]
+fn dashboard_index_upsert_list_reconcile_and_delete() {
+    use scry_catalog::DashboardIndexEntry;
+    use std::collections::HashSet;
+
+    let tmp = TempDir::new().unwrap();
+    let cat = Catalog::open(&tmp.path().join("cat.sqlite"), "scry-dev").unwrap();
+
+    let d1 = DashboardIndexEntry {
+        id: "svc-overview".into(),
+        name: "Service Overview".into(),
+        folder: "Services".into(),
+        description: "RED metrics".into(),
+        panel_count: 4,
+        updated_at_ms: 1_700_000_000_000,
+        etag: "\"e1\"".into(),
+    };
+    let d2 = DashboardIndexEntry {
+        id: "cluster-health".into(),
+        name: "Cluster Health".into(),
+        folder: "Infra".into(),
+        description: String::new(),
+        panel_count: 2,
+        updated_at_ms: 1_700_000_001_000,
+        etag: "\"e2\"".into(),
+    };
+    cat.upsert_dashboard(&d1).unwrap();
+    cat.upsert_dashboard(&d2).unwrap();
+
+    // Ordered by folder ASC, name ASC, id ASC.
+    let listed = cat.list_dashboards().unwrap();
+    assert_eq!(listed, vec![d2.clone(), d1.clone()]);
+
+    // Reconcile updates d1 and removes d2 when absent from present_ids.
+    let mut d1_v2 = d1.clone();
+    d1_v2.panel_count = 6;
+    d1_v2.etag = "\"e1-v2\"".into();
+    let present: HashSet<String> = [d1_v2.id.clone()].into_iter().collect();
+    cat.reconcile_dashboards(&[d1_v2.clone()], &present)
+        .unwrap();
+    assert_eq!(cat.list_dashboards().unwrap(), vec![d1_v2]);
+
+    assert!(cat.delete_dashboard("svc-overview").unwrap());
+    assert!(!cat.delete_dashboard("svc-overview").unwrap());
+    assert!(cat.list_dashboards().unwrap().is_empty());
+}

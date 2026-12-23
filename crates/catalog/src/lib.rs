@@ -73,6 +73,23 @@ pub struct LiveBlockStats {
     pub by_signal: Vec<SignalStats>,
 }
 
+/// One row in the SQLite `dashboards` runtime-lookup index.
+///
+/// The authoritative dashboard JSON lives in object storage under
+/// `_scry/dashboards/v1/<id>.json`. This table mirrors the lightweight
+/// summary fields and object `etag` so listing and searching do not have to
+/// GET every dashboard object on each request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardIndexEntry {
+    pub id: String,
+    pub name: String,
+    pub folder: String,
+    pub description: String,
+    pub panel_count: u32,
+    pub updated_at_ms: u64,
+    pub etag: String,
+}
+
 /// A catalog row, joining the block sidecar with the per-instance
 /// bookkeeping fields (`bucket`, `date`, `level`). Returned by
 /// [`Catalog::list_blocks`] and [`Catalog::get_block`].
@@ -418,6 +435,21 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS block_labels_warmed (
               block_uuid TEXT PRIMARY KEY
             );
+
+            -- Runtime lookup index for saved dashboards whose source of truth
+            -- lives in object storage under `_scry/dashboards/v1/<id>.json`.
+            CREATE TABLE IF NOT EXISTS dashboards (
+              id            TEXT PRIMARY KEY,
+              name          TEXT NOT NULL,
+              folder        TEXT NOT NULL,
+              description   TEXT NOT NULL,
+              panel_count   INTEGER NOT NULL,
+              updated_at_ms INTEGER NOT NULL,
+              etag          TEXT NOT NULL
+            ) WITHOUT ROWID;
+
+            CREATE INDEX IF NOT EXISTS idx_dashboards_folder_name
+              ON dashboards(folder, name, id);
             "#,
             )
             .context("initialising catalog schema")?;
@@ -1839,6 +1871,118 @@ impl Catalog {
             "reconcile complete"
         );
         Ok(report)
+    }
+
+    /// List all indexed dashboards ordered by `(folder, name, id)`.
+    pub fn list_dashboards(&self) -> Result<Vec<DashboardIndexEntry>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, name, folder, description, panel_count, updated_at_ms, etag
+             FROM dashboards
+             ORDER BY folder ASC, name ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let panel_count: i64 = row.get(4)?;
+            let updated_at_ms: i64 = row.get(5)?;
+            Ok(DashboardIndexEntry {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                folder: row.get(2)?,
+                description: row.get(3)?,
+                panel_count: panel_count.max(0) as u32,
+                updated_at_ms: updated_at_ms.max(0) as u64,
+                etag: row.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("listing indexed dashboards")
+    }
+
+    /// Upsert one dashboard index row after reading or writing object storage.
+    pub fn upsert_dashboard(&self, entry: &DashboardIndexEntry) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT INTO dashboards (id, name, folder, description, panel_count, updated_at_ms, etag)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               folder = excluded.folder,
+               description = excluded.description,
+               panel_count = excluded.panel_count,
+               updated_at_ms = excluded.updated_at_ms,
+               etag = excluded.etag",
+        )?;
+        stmt.execute(params![
+            entry.id,
+            entry.name,
+            entry.folder,
+            entry.description,
+            i64::from(entry.panel_count),
+            entry.updated_at_ms.min(i64::MAX as u64) as i64,
+            entry.etag,
+        ])
+        .context("upserting dashboard index row")?;
+        Ok(())
+    }
+
+    /// Remove one dashboard index row. Returns true when a row was deleted.
+    pub fn delete_dashboard(&self, id: &str) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("DELETE FROM dashboards WHERE id = ?1")?;
+        let changed = stmt.execute([id]).context("deleting dashboard index row")?;
+        Ok(changed > 0)
+    }
+
+    /// Apply an object-store dashboard reconciliation diff in one transaction:
+    /// upserts every changed/new dashboard and removes any indexed row whose
+    /// `id` is no longer present in `present_ids`.
+    pub fn reconcile_dashboards(
+        &self,
+        upserts: &[DashboardIndexEntry],
+        present_ids: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO dashboards (id, name, folder, description, panel_count, updated_at_ms, etag)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   folder = excluded.folder,
+                   description = excluded.description,
+                   panel_count = excluded.panel_count,
+                   updated_at_ms = excluded.updated_at_ms,
+                   etag = excluded.etag",
+            )?;
+            for entry in upserts {
+                upsert
+                    .execute(params![
+                        entry.id,
+                        entry.name,
+                        entry.folder,
+                        entry.description,
+                        i64::from(entry.panel_count),
+                        entry.updated_at_ms.min(i64::MAX as u64) as i64,
+                        entry.etag,
+                    ])
+                    .context("reconcile_dashboards upsert")?;
+            }
+        }
+        let stale: Vec<String> = {
+            let mut stmt = tx.prepare_cached("SELECT id FROM dashboards")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|id| !present_ids.contains(id))
+                .collect()
+        };
+        if !stale.is_empty() {
+            let mut del = tx.prepare_cached("DELETE FROM dashboards WHERE id = ?1")?;
+            for id in stale {
+                del.execute([id]).context("reconcile_dashboards delete")?;
+            }
+        }
+        tx.commit().context("committing dashboard reconciliation")?;
+        Ok(())
     }
 }
 
