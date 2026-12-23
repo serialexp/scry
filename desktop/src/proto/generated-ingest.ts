@@ -9,7 +9,6 @@ import { BitStreamEncoder, Endianness } from "./bit-stream.js";
 import { SeekableBitStreamDecoder } from "./seekable-bit-stream.js";
 import { createReader } from "./binary-reader.js";
 import { crc32 } from "./crc32.js";
-import { evaluateExpression } from "./expression-evaluator.js";
 import { BinSchemaError, ErrorCode } from "./errors.js";
 
 /**
@@ -101,204 +100,155 @@ export const enum FrameMsgVariant {
 }
 
 export class FrameEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: FrameInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: FrameInput): void {
     if (value.msg.type === 'Hello') {
       const encoder_value = new HelloEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'HelloAck') {
       const encoder_value = new HelloAckEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'Batch') {
       const encoder_value = new BatchEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'BatchAck') {
       const encoder_value = new BatchAckEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'FlowControl') {
       const encoder_value = new FlowControlEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'AgentStatus') {
       const encoder_value = new AgentStatusEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'Ping') {
       const encoder_value = new PingEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'Pong') {
       const encoder_value = new PongEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'Goodbye') {
       const encoder_value = new GoodbyeEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'Subscribe') {
       const encoder_value = new SubscribeEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'TailRecord') {
       const encoder_value = new TailRecordEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'LiveQuery') {
       const encoder_value = new LiveQueryEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'LiveBatch') {
       const encoder_value = new LiveBatchEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'TailSample') {
       const encoder_value = new TailSampleEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'TailMetricPointV2') {
       const encoder_value = new TailMetricPointV2Encoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'Error') {
       const encoder_value = new Error_Encoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type: ${(value.msg as any).type}`);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a Frame value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: Frame): number {
+  calculateSize(value: FrameInput): number {
     let size = 0;
     if (value.msg.type === 'Hello') {
-      const _enc = new HelloEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'HelloAck') {
-      const _enc = new HelloAckEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'Batch') {
-      const _enc = new BatchEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'BatchAck') {
-      const _enc = new BatchAckEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'FlowControl') {
-      const _enc = new FlowControlEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'AgentStatus') {
-      const _enc = new AgentStatusEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'Ping') {
-      const _enc = new PingEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'Pong') {
-      const _enc = new PongEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'Goodbye') {
-      const _enc = new GoodbyeEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'Subscribe') {
-      const _enc = new SubscribeEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'TailRecord') {
-      const _enc = new TailRecordEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'LiveQuery') {
-      const _enc = new LiveQueryEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'LiveBatch') {
-      const _enc = new LiveBatchEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'TailSample') {
-      const _enc = new TailSampleEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'TailMetricPointV2') {
-      const _enc = new TailMetricPointV2Encoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'Error') {
-      const _enc = new Error_Encoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else {
+      size += new HelloEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'HelloAck') {
+      size += new HelloAckEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'Batch') {
+      size += new BatchEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'BatchAck') {
+      size += new BatchAckEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'FlowControl') {
+      size += new FlowControlEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'AgentStatus') {
+      size += new AgentStatusEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'Ping') {
+      size += new PingEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'Pong') {
+      size += new PongEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'Goodbye') {
+      size += new GoodbyeEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'Subscribe') {
+      size += new SubscribeEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'TailRecord') {
+      size += new TailRecordEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'LiveQuery') {
+      size += new LiveQueryEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'LiveBatch') {
+      size += new LiveBatchEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'TailSample') {
+      size += new TailSampleEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'TailMetricPointV2') {
+      size += new TailMetricPointV2Encoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'Error') {
+      size += new Error_Encoder().calculateSize(value.msg.value);
+    } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type for msg: ${(value.msg as any).type}`);
     }
     return size;
@@ -306,7 +256,7 @@ export class FrameEncoder extends BitStreamEncoder {
 }
 
 export class FrameDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -314,104 +264,59 @@ export class FrameDecoder extends SeekableBitStreamDecoder {
   decode(): FrameOutput {
     const value: any = {};
 
-    const discriminator = this.peekUint8();
-    if (discriminator === 0x01) {
-      const decoder = new HelloDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'Hello', value: decodedValue };
-    }
-    else if (discriminator === 0x02) {
-      const decoder = new HelloAckDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'HelloAck', value: decodedValue };
-    }
-    else if (discriminator === 0x10) {
-      const decoder = new BatchDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'Batch', value: decodedValue };
-    }
-    else if (discriminator === 0x11) {
-      const decoder = new BatchAckDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'BatchAck', value: decodedValue };
-    }
-    else if (discriminator === 0x20) {
-      const decoder = new FlowControlDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'FlowControl', value: decodedValue };
-    }
-    else if (discriminator === 0x21) {
-      const decoder = new AgentStatusDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'AgentStatus', value: decodedValue };
-    }
-    else if (discriminator === 0x30) {
-      const decoder = new PingDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'Ping', value: decodedValue };
-    }
-    else if (discriminator === 0x31) {
-      const decoder = new PongDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'Pong', value: decodedValue };
-    }
-    else if (discriminator === 0x40) {
-      const decoder = new GoodbyeDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'Goodbye', value: decodedValue };
-    }
-    else if (discriminator === 0x50) {
-      const decoder = new SubscribeDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'Subscribe', value: decodedValue };
-    }
-    else if (discriminator === 0x51) {
-      const decoder = new TailRecordDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'TailRecord', value: decodedValue };
-    }
-    else if (discriminator === 0x52) {
-      const decoder = new LiveQueryDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'LiveQuery', value: decodedValue };
-    }
-    else if (discriminator === 0x53) {
-      const decoder = new LiveBatchDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'LiveBatch', value: decodedValue };
-    }
-    else if (discriminator === 0x54) {
-      const decoder = new TailSampleDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'TailSample', value: decodedValue };
-    }
-    else if (discriminator === 0x55) {
-      const decoder = new TailMetricPointV2Decoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'TailMetricPointV2', value: decodedValue };
-    }
-    else if (discriminator === 0xF0) {
-      const decoder = new Error_Decoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'Error', value: decodedValue };
-    } else {
-      throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+    {
+      const discriminator = this.peekUint8();
+      if (discriminator === 1) {
+        const decodedValue = this.decodeWith(new HelloDecoder(this.inputBytes, value));
+        value.msg = { type: 'Hello', value: decodedValue };
+      } else if (discriminator === 2) {
+        const decodedValue = this.decodeWith(new HelloAckDecoder(this.inputBytes, value));
+        value.msg = { type: 'HelloAck', value: decodedValue };
+      } else if (discriminator === 16) {
+        const decodedValue = this.decodeWith(new BatchDecoder(this.inputBytes, value));
+        value.msg = { type: 'Batch', value: decodedValue };
+      } else if (discriminator === 17) {
+        const decodedValue = this.decodeWith(new BatchAckDecoder(this.inputBytes, value));
+        value.msg = { type: 'BatchAck', value: decodedValue };
+      } else if (discriminator === 32) {
+        const decodedValue = this.decodeWith(new FlowControlDecoder(this.inputBytes, value));
+        value.msg = { type: 'FlowControl', value: decodedValue };
+      } else if (discriminator === 33) {
+        const decodedValue = this.decodeWith(new AgentStatusDecoder(this.inputBytes, value));
+        value.msg = { type: 'AgentStatus', value: decodedValue };
+      } else if (discriminator === 48) {
+        const decodedValue = this.decodeWith(new PingDecoder(this.inputBytes, value));
+        value.msg = { type: 'Ping', value: decodedValue };
+      } else if (discriminator === 49) {
+        const decodedValue = this.decodeWith(new PongDecoder(this.inputBytes, value));
+        value.msg = { type: 'Pong', value: decodedValue };
+      } else if (discriminator === 64) {
+        const decodedValue = this.decodeWith(new GoodbyeDecoder(this.inputBytes, value));
+        value.msg = { type: 'Goodbye', value: decodedValue };
+      } else if (discriminator === 80) {
+        const decodedValue = this.decodeWith(new SubscribeDecoder(this.inputBytes, value));
+        value.msg = { type: 'Subscribe', value: decodedValue };
+      } else if (discriminator === 81) {
+        const decodedValue = this.decodeWith(new TailRecordDecoder(this.inputBytes, value));
+        value.msg = { type: 'TailRecord', value: decodedValue };
+      } else if (discriminator === 82) {
+        const decodedValue = this.decodeWith(new LiveQueryDecoder(this.inputBytes, value));
+        value.msg = { type: 'LiveQuery', value: decodedValue };
+      } else if (discriminator === 83) {
+        const decodedValue = this.decodeWith(new LiveBatchDecoder(this.inputBytes, value));
+        value.msg = { type: 'LiveBatch', value: decodedValue };
+      } else if (discriminator === 84) {
+        const decodedValue = this.decodeWith(new TailSampleDecoder(this.inputBytes, value));
+        value.msg = { type: 'TailSample', value: decodedValue };
+      } else if (discriminator === 85) {
+        const decodedValue = this.decodeWith(new TailMetricPointV2Decoder(this.inputBytes, value));
+        value.msg = { type: 'TailMetricPointV2', value: decodedValue };
+      } else if (discriminator === 240) {
+        const decodedValue = this.decodeWith(new Error_Decoder(this.inputBytes, value));
+        value.msg = { type: 'Error', value: decodedValue };
+      } else {
+        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+      }
     }
     return value;
   }
@@ -521,16 +426,17 @@ export interface HelloOutput {
 export type Hello = HelloOutput;
 
 export class HelloEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: HelloInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: HelloInput): void {
     this.writeUint8(1);
     this.writeUint16(value.protocol_version, "big_endian");
     // Validate fixed-length array
@@ -542,55 +448,51 @@ export class HelloEncoder extends BitStreamEncoder {
       this.writeUint8(value_agent_id__iter);
     }
     const value_agent_version_bytes = Array.from(value.agent_version, c => c.charCodeAt(0));
-    this.writeUint8(value_agent_version_bytes.length);
+    this.writeLength(value_agent_version_bytes.length, "uint8", "big_endian");
     for (const byte of value_agent_version_bytes) {
       this.writeUint8(byte);
     }
-    const value_hostname_bytes = new TextEncoder().encode(value.hostname);
-    this.writeUint8(value_hostname_bytes.length);
+    const value_hostname_bytes = new globalThis.TextEncoder().encode(value.hostname);
+    this.writeLength(value_hostname_bytes.length, "uint8", "big_endian");
     for (const byte of value_hostname_bytes) {
       this.writeUint8(byte);
     }
     this.writeUint8(value.signals);
     this.writeUint32(value.capabilities, "big_endian");
-    this.writeUint16(value.resource_attrs.length, "big_endian");
+    this.writeLength(value.resource_attrs.length, "uint16", "big_endian");
     for (let value_resource_attrs__iter_index = 0; value_resource_attrs__iter_index < value.resource_attrs.length; value_resource_attrs__iter_index++) {
       const value_resource_attrs__iter = value.resource_attrs[value_resource_attrs__iter_index];
       const encoder_value_resource_attrs__iter = new LabelPairEncoder();
-      const encoded_value_resource_attrs__iter = encoder_value_resource_attrs__iter.encode(value_resource_attrs__iter);
-      for (const byte of encoded_value_resource_attrs__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_resource_attrs__iter);
+      encoder_value_resource_attrs__iter.encodeContent(value_resource_attrs__iter);
+      this.endNested(encoder_value_resource_attrs__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a Hello value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: Hello): number {
+  calculateSize(value: HelloInput): number {
     let size = 0;
     size += 3; // tag (const) + protocol_version
-    // agent_id: bytes (kind: fixed)
     size += value.agent_id.length;
-    // agent_version: string (ascii)
     size += value.agent_version.length;
-    // hostname: string (utf8)
-    size += new TextEncoder().encode(value.hostname).length;
-    size += 5; // signals + capabilities
-    // resource_attrs: array (kind: length_prefixed)
-    for (const item of value.resource_attrs) {
-      const resource_attrs_itemEncoder = new LabelPairEncoder();
-      size += resource_attrs_itemEncoder.calculateSize(item);
+    size += 1; // agent_version length prefix (uint8)
+    size += new globalThis.TextEncoder().encode(value.hostname).length;
+    size += 6; // hostname length prefix (uint8) + signals + capabilities
+    {
+      const resource_attrs_encoder = new LabelPairEncoder();
+      for (const resource_attrs_item of value.resource_attrs) {
+        size += resource_attrs_encoder.calculateSize(resource_attrs_item);
+      }
     }
-    size += 2; // length prefix (uint16)
+    size += 2; // resource_attrs length prefix (uint16)
     return size;
   }
 }
 
 export class HelloDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -599,6 +501,9 @@ export class HelloDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 1) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 1, got " + value.tag);
+    }
     value.protocol_version = this.readUint16("big_endian");
     value.agent_id = [];
     for (let i = 0; i < 16; i++) {
@@ -607,36 +512,21 @@ export class HelloDecoder extends SeekableBitStreamDecoder {
       value.agent_id.push(agent_id__iter);
     }
     const agent_version_length = this.readUint8();
-    const agent_version_bytes = this.readBytesSlice(agent_version_length);
-    value.agent_version = String.fromCharCode(...agent_version_bytes);
+    value.agent_version = this.decodeText(this.readBytesSlice(agent_version_length), "ascii", "big_endian");
     const hostname_length = this.readUint8();
-    const hostname_bytes = this.readBytesSlice(hostname_length);
-    try {
-      value.hostname = new TextDecoder("utf-8", { fatal: true }).decode(hostname_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.hostname = this.decodeText(this.readBytesSlice(hostname_length), "utf8", "big_endian");
     value.signals = this.readUint8();
     value.capabilities = this.readUint32("big_endian");
     value.resource_attrs = [];
     const resource_attrs_length = this.readUint16("big_endian");
-    for (let i = 0; i < resource_attrs_length; i++) {
+    const resource_attrs_length_checked = this.checkItemCount(resource_attrs_length, 24);
+    for (let i = 0; i < resource_attrs_length_checked; i++) {
       let resource_attrs__iter: any;
       resource_attrs__iter = {};
       const resource_attrs__iter_key_length = this.readUint8();
-      const resource_attrs__iter_key_bytes = this.readBytesSlice(resource_attrs__iter_key_length);
-      try {
-        resource_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(resource_attrs__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      resource_attrs__iter.key = this.decodeText(this.readBytesSlice(resource_attrs__iter_key_length), "utf8", "big_endian");
       const resource_attrs__iter_value_length = this.readUint16("big_endian");
-      const resource_attrs__iter_value_bytes = this.readBytesSlice(resource_attrs__iter_value_length);
-      try {
-        resource_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(resource_attrs__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      resource_attrs__iter.value = this.decodeText(this.readBytesSlice(resource_attrs__iter_value_length), "utf8", "big_endian");
       value.resource_attrs.push(resource_attrs__iter);
     }
     return value;
@@ -735,20 +625,21 @@ export interface HelloAckOutput {
 export type HelloAck = HelloAckOutput;
 
 export class HelloAckEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: HelloAckInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: HelloAckInput): void {
     this.writeUint8(2);
     this.writeUint16(value.protocol_version, "big_endian");
     const value_writer_id_bytes = Array.from(value.writer_id, c => c.charCodeAt(0));
-    this.writeUint8(value_writer_id_bytes.length);
+    this.writeLength(value_writer_id_bytes.length, "uint8", "big_endian");
     for (const byte of value_writer_id_bytes) {
       this.writeUint8(byte);
     }
@@ -757,25 +648,22 @@ export class HelloAckEncoder extends BitStreamEncoder {
     this.writeUint32(value.suggested_batch_bytes, "big_endian");
     this.writeUint32(value.max_batch_bytes, "big_endian");
     this.writeUint16(value.max_inflight_batches, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a HelloAck value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: HelloAck): number {
+  calculateSize(value: HelloAckInput): number {
     let size = 0;
     size += 3; // tag (const) + protocol_version
-    // writer_id: string (ascii)
     size += value.writer_id.length;
-    size += 22; // session_id + capabilities + suggested_batch_bytes + max_batch_bytes + max_inflight_batches
+    size += 23; // writer_id length prefix (uint8) + session_id + capabilities + suggested_batch_bytes + max_batch_bytes + max_inflight_batches
     return size;
   }
 }
 
 export class HelloAckDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -784,10 +672,12 @@ export class HelloAckDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 2) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 2, got " + value.tag);
+    }
     value.protocol_version = this.readUint16("big_endian");
     const writer_id_length = this.readUint8();
-    const writer_id_bytes = this.readBytesSlice(writer_id_length);
-    value.writer_id = String.fromCharCode(...writer_id_bytes);
+    value.writer_id = this.decodeText(this.readBytesSlice(writer_id_length), "ascii", "big_endian");
     value.session_id = this.readUint64("big_endian");
     value.capabilities = this.readUint32("big_endian");
     value.suggested_batch_bytes = this.readUint32("big_endian");
@@ -907,16 +797,17 @@ export interface BatchOutput {
 export type Batch = BatchOutput;
 
 export class BatchEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: BatchInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: BatchInput): void {
     this.writeUint8(16);
     this.writeUint64(value.session_id, "big_endian");
     this.writeUint64(value.batch_id, "big_endian");
@@ -926,30 +817,27 @@ export class BatchEncoder extends BitStreamEncoder {
     this.writeUint32(value.record_count, "big_endian");
     this.writeUint8(value.compression);
     this.writeUint32(value.uncompressed_size, "big_endian");
-    this.writeUint32(value.payload.length, "big_endian");
+    this.writeLength(value.payload.length, "uint32", "big_endian");
     for (let value_payload__iter_index = 0; value_payload__iter_index < value.payload.length; value_payload__iter_index++) {
       const value_payload__iter = value.payload[value_payload__iter_index];
       this.writeUint8(value_payload__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a Batch value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: Batch): number {
+  calculateSize(value: BatchInput): number {
     let size = 0;
     size += 43; // tag (const) + session_id + batch_id + signal + ts_min_unix_nano + ts_max_unix_nano + record_count + compression + uncompressed_size
-    // payload: bytes (kind: length_prefixed)
     size += value.payload.length;
-    size += 4; // length prefix (uint32)
+    size += 4; // payload length prefix (uint32)
     return size;
   }
 }
 
 export class BatchDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -958,6 +846,9 @@ export class BatchDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 16) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 16, got " + value.tag);
+    }
     value.session_id = this.readUint64("big_endian");
     value.batch_id = this.readUint64("big_endian");
     value.signal = this.readUint8();
@@ -968,7 +859,8 @@ export class BatchDecoder extends SeekableBitStreamDecoder {
     value.uncompressed_size = this.readUint32("big_endian");
     value.payload = [];
     const payload_length = this.readUint32("big_endian");
-    for (let i = 0; i < payload_length; i++) {
+    const payload_length_checked = this.checkItemCount(payload_length, 8);
+    for (let i = 0; i < payload_length_checked; i++) {
       let payload__iter: any;
       payload__iter = this.readUint8();
       value.payload.push(payload__iter);
@@ -1059,45 +951,44 @@ export interface BatchAckOutput {
 export type BatchAck = BatchAckOutput;
 
 export class BatchAckEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: BatchAckInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: BatchAckInput): void {
     this.writeUint8(17);
     this.writeUint64(value.session_id, "big_endian");
     this.writeUint64(value.batch_id, "big_endian");
     this.writeUint8(value.status);
     this.writeUint32(value.retry_after_ms, "big_endian");
     this.writeUint16(value.reason_code, "big_endian");
-    const value_message_bytes = new TextEncoder().encode(value.message);
-    this.writeUint16(value_message_bytes.length, "big_endian");
+    const value_message_bytes = new globalThis.TextEncoder().encode(value.message);
+    this.writeLength(value_message_bytes.length, "uint16", "big_endian");
     for (const byte of value_message_bytes) {
       this.writeUint8(byte);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a BatchAck value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: BatchAck): number {
+  calculateSize(value: BatchAckInput): number {
     let size = 0;
     size += 24; // tag (const) + session_id + batch_id + status + retry_after_ms + reason_code
-    // message: string (utf8)
-    size += new TextEncoder().encode(value.message).length;
+    size += new globalThis.TextEncoder().encode(value.message).length;
+    size += 2; // message length prefix (uint16)
     return size;
   }
 }
 
 export class BatchAckDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1106,18 +997,16 @@ export class BatchAckDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 17) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 17, got " + value.tag);
+    }
     value.session_id = this.readUint64("big_endian");
     value.batch_id = this.readUint64("big_endian");
     value.status = this.readUint8();
     value.retry_after_ms = this.readUint32("big_endian");
     value.reason_code = this.readUint16("big_endian");
     const message_length = this.readUint16("big_endian");
-    const message_bytes = this.readBytesSlice(message_length);
-    try {
-      value.message = new TextDecoder("utf-8", { fatal: true }).decode(message_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.message = this.decodeText(this.readBytesSlice(message_length), "utf8", "big_endian");
     return value;
   }
 }
@@ -1192,36 +1081,35 @@ export interface FlowControlOutput {
 export type FlowControl = FlowControlOutput;
 
 export class FlowControlEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: FlowControlInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: FlowControlInput): void {
     this.writeUint8(32);
     this.writeUint64(value.session_id, "big_endian");
     this.writeUint8(value.signal);
     this.writeUint32(value.max_bytes_per_sec, "big_endian");
     this.writeUint16(value.max_batches_inflight, "big_endian");
     this.writeUint32(value.valid_for_ms, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a FlowControl value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: FlowControl): number {
+  calculateSize(_value: FlowControlInput): number {
     return 20; // tag (const) + session_id + signal + max_bytes_per_sec + max_batches_inflight + valid_for_ms
   }
 }
 
 export class FlowControlDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1230,6 +1118,9 @@ export class FlowControlDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 32) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 32, got " + value.tag);
+    }
     value.session_id = this.readUint64("big_endian");
     value.signal = this.readUint8();
     value.max_bytes_per_sec = this.readUint32("big_endian");
@@ -1291,42 +1182,41 @@ export interface AgentStatusOutput {
 export type AgentStatus = AgentStatusOutput;
 
 export class AgentStatusEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: AgentStatusInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: AgentStatusInput): void {
     this.writeUint8(33);
     this.writeUint64(value.session_id, "big_endian");
     this.writeUint64(value.sequence, "big_endian");
-    const value_snapshot_json_bytes = new TextEncoder().encode(value.snapshot_json);
-    this.writeUint32(value_snapshot_json_bytes.length, "big_endian");
+    const value_snapshot_json_bytes = new globalThis.TextEncoder().encode(value.snapshot_json);
+    this.writeLength(value_snapshot_json_bytes.length, "uint32", "big_endian");
     for (const byte of value_snapshot_json_bytes) {
       this.writeUint8(byte);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a AgentStatus value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: AgentStatus): number {
+  calculateSize(value: AgentStatusInput): number {
     let size = 0;
     size += 17; // tag (const) + session_id + sequence
-    // snapshot_json: string (utf8)
-    size += new TextEncoder().encode(value.snapshot_json).length;
+    size += new globalThis.TextEncoder().encode(value.snapshot_json).length;
+    size += 4; // snapshot_json length prefix (uint32)
     return size;
   }
 }
 
 export class AgentStatusDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1335,15 +1225,13 @@ export class AgentStatusDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 33) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 33, got " + value.tag);
+    }
     value.session_id = this.readUint64("big_endian");
     value.sequence = this.readUint64("big_endian");
     const snapshot_json_length = this.readUint32("big_endian");
-    const snapshot_json_bytes = this.readBytesSlice(snapshot_json_length);
-    try {
-      value.snapshot_json = new TextDecoder("utf-8", { fatal: true }).decode(snapshot_json_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.snapshot_json = this.decodeText(this.readBytesSlice(snapshot_json_length), "utf8", "big_endian");
     return value;
   }
 }
@@ -1378,32 +1266,31 @@ export interface PingOutput {
 export type Ping = PingOutput;
 
 export class PingEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: PingInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: PingInput): void {
     this.writeUint8(48);
     this.writeUint64(value.nonce, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a Ping value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: Ping): number {
+  calculateSize(_value: PingInput): number {
     return 9; // tag (const) + nonce
   }
 }
 
 export class PingDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1412,6 +1299,9 @@ export class PingDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 48) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 48, got " + value.tag);
+    }
     value.nonce = this.readUint64("big_endian");
     return value;
   }
@@ -1447,32 +1337,31 @@ export interface PongOutput {
 export type Pong = PongOutput;
 
 export class PongEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: PongInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: PongInput): void {
     this.writeUint8(49);
     this.writeUint64(value.nonce, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a Pong value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: Pong): number {
+  calculateSize(_value: PongInput): number {
     return 9; // tag (const) + nonce
   }
 }
 
 export class PongDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1481,6 +1370,9 @@ export class PongDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 49) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 49, got " + value.tag);
+    }
     value.nonce = this.readUint64("big_endian");
     return value;
   }
@@ -1528,41 +1420,40 @@ export interface GoodbyeOutput {
 export type Goodbye = GoodbyeOutput;
 
 export class GoodbyeEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: GoodbyeInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: GoodbyeInput): void {
     this.writeUint8(64);
     this.writeUint16(value.reason_code, "big_endian");
-    const value_message_bytes = new TextEncoder().encode(value.message);
-    this.writeUint16(value_message_bytes.length, "big_endian");
+    const value_message_bytes = new globalThis.TextEncoder().encode(value.message);
+    this.writeLength(value_message_bytes.length, "uint16", "big_endian");
     for (const byte of value_message_bytes) {
       this.writeUint8(byte);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a Goodbye value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: Goodbye): number {
+  calculateSize(value: GoodbyeInput): number {
     let size = 0;
     size += 3; // tag (const) + reason_code
-    // message: string (utf8)
-    size += new TextEncoder().encode(value.message).length;
+    size += new globalThis.TextEncoder().encode(value.message).length;
+    size += 2; // message length prefix (uint16)
     return size;
   }
 }
 
 export class GoodbyeDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1571,14 +1462,12 @@ export class GoodbyeDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 64) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 64, got " + value.tag);
+    }
     value.reason_code = this.readUint16("big_endian");
     const message_length = this.readUint16("big_endian");
-    const message_bytes = this.readBytesSlice(message_length);
-    try {
-      value.message = new TextDecoder("utf-8", { fatal: true }).decode(message_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.message = this.decodeText(this.readBytesSlice(message_length), "utf8", "big_endian");
     return value;
   }
 }
@@ -1625,41 +1514,40 @@ export interface Error_Output {
 export type Error_ = Error_Output;
 
 export class Error_Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: Error_Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: Error_Input): void {
     this.writeUint8(240);
     this.writeUint16(value.code, "big_endian");
-    const value_message_bytes = new TextEncoder().encode(value.message);
-    this.writeUint16(value_message_bytes.length, "big_endian");
+    const value_message_bytes = new globalThis.TextEncoder().encode(value.message);
+    this.writeLength(value_message_bytes.length, "uint16", "big_endian");
     for (const byte of value_message_bytes) {
       this.writeUint8(byte);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a Error_ value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: Error_): number {
+  calculateSize(value: Error_Input): number {
     let size = 0;
     size += 3; // tag (const) + code
-    // message: string (utf8)
-    size += new TextEncoder().encode(value.message).length;
+    size += new globalThis.TextEncoder().encode(value.message).length;
+    size += 2; // message length prefix (uint16)
     return size;
   }
 }
 
 export class Error_Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1668,14 +1556,12 @@ export class Error_Decoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 240) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 240, got " + value.tag);
+    }
     value.code = this.readUint16("big_endian");
     const message_length = this.readUint16("big_endian");
-    const message_bytes = this.readBytesSlice(message_length);
-    try {
-      value.message = new TextDecoder("utf-8", { fatal: true }).decode(message_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.message = this.decodeText(this.readBytesSlice(message_length), "utf8", "big_endian");
     return value;
   }
 }
@@ -1730,49 +1616,48 @@ export interface SubscribeOutput {
 export type Subscribe = SubscribeOutput;
 
 export class SubscribeEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: SubscribeInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: SubscribeInput): void {
     this.writeUint8(80);
     this.writeUint8(value.signal);
-    this.writeUint16(value.matchers.length, "big_endian");
+    this.writeLength(value.matchers.length, "uint16", "big_endian");
     for (let value_matchers__iter_index = 0; value_matchers__iter_index < value.matchers.length; value_matchers__iter_index++) {
       const value_matchers__iter = value.matchers[value_matchers__iter_index];
       const encoder_value_matchers__iter = new MatcherSpecEncoder();
-      const encoded_value_matchers__iter = encoder_value_matchers__iter.encode(value_matchers__iter);
-      for (const byte of encoded_value_matchers__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_matchers__iter);
+      encoder_value_matchers__iter.encodeContent(value_matchers__iter);
+      this.endNested(encoder_value_matchers__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a Subscribe value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: Subscribe): number {
+  calculateSize(value: SubscribeInput): number {
     let size = 0;
     size += 2; // tag (const) + signal
-    // matchers: array (kind: length_prefixed)
-    for (const item of value.matchers) {
-      const matchers_itemEncoder = new MatcherSpecEncoder();
-      size += matchers_itemEncoder.calculateSize(item);
+    {
+      const matchers_encoder = new MatcherSpecEncoder();
+      for (const matchers_item of value.matchers) {
+        size += matchers_encoder.calculateSize(matchers_item);
+      }
     }
-    size += 2; // length prefix (uint16)
+    size += 2; // matchers length prefix (uint16)
     return size;
   }
 }
 
 export class SubscribeDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1781,19 +1666,18 @@ export class SubscribeDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 80) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 80, got " + value.tag);
+    }
     value.signal = this.readUint8();
     value.matchers = [];
     const matchers_length = this.readUint16("big_endian");
-    for (let i = 0; i < matchers_length; i++) {
+    const matchers_length_checked = this.checkItemCount(matchers_length, 16);
+    for (let i = 0; i < matchers_length_checked; i++) {
       let matchers__iter: any;
       matchers__iter = {};
       const matchers__iter_spec_length = this.readUint16("big_endian");
-      const matchers__iter_spec_bytes = this.readBytesSlice(matchers__iter_spec_length);
-      try {
-        matchers__iter.spec = new TextDecoder("utf-8", { fatal: true }).decode(matchers__iter_spec_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      matchers__iter.spec = this.decodeText(this.readBytesSlice(matchers__iter_spec_length), "utf8", "big_endian");
       value.matchers.push(matchers__iter);
     }
     return value;
@@ -1827,38 +1711,37 @@ export interface MatcherSpecOutput {
 export type MatcherSpec = MatcherSpecOutput;
 
 export class MatcherSpecEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: MatcherSpecInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
-    const value_spec_bytes = new TextEncoder().encode(value.spec);
-    this.writeUint16(value_spec_bytes.length, "big_endian");
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: MatcherSpecInput): void {
+    const value_spec_bytes = new globalThis.TextEncoder().encode(value.spec);
+    this.writeLength(value_spec_bytes.length, "uint16", "big_endian");
     for (const byte of value_spec_bytes) {
       this.writeUint8(byte);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a MatcherSpec value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: MatcherSpec): number {
+  calculateSize(value: MatcherSpecInput): number {
     let size = 0;
-    // spec: string (utf8)
-    size += new TextEncoder().encode(value.spec).length;
+    size += new globalThis.TextEncoder().encode(value.spec).length;
+    size += 2; // spec length prefix (uint16)
     return size;
   }
 }
 
 export class MatcherSpecDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1867,12 +1750,7 @@ export class MatcherSpecDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     const spec_length = this.readUint16("big_endian");
-    const spec_bytes = this.readBytesSlice(spec_length);
-    try {
-      value.spec = new TextDecoder("utf-8", { fatal: true }).decode(spec_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.spec = this.decodeText(this.readBytesSlice(spec_length), "utf8", "big_endian");
     return value;
   }
 }
@@ -1979,73 +1857,72 @@ export interface TailRecordOutput {
 export type TailRecord = TailRecordOutput;
 
 export class TailRecordEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: TailRecordInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: TailRecordInput): void {
     this.writeUint8(81);
     this.writeUint8(value.signal);
     this.writeUint64(value.ts_unix_nano, "big_endian");
     this.writeUint8(value.severity);
-    this.writeUint16(value.labels.length, "big_endian");
+    this.writeLength(value.labels.length, "uint16", "big_endian");
     for (let value_labels__iter_index = 0; value_labels__iter_index < value.labels.length; value_labels__iter_index++) {
       const value_labels__iter = value.labels[value_labels__iter_index];
       const encoder_value_labels__iter = new LabelPairEncoder();
-      const encoded_value_labels__iter = encoder_value_labels__iter.encode(value_labels__iter);
-      for (const byte of encoded_value_labels__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_labels__iter);
+      encoder_value_labels__iter.encodeContent(value_labels__iter);
+      this.endNested(encoder_value_labels__iter);
     }
-    const value_body_bytes = new TextEncoder().encode(value.body);
-    this.writeUint32(value_body_bytes.length, "big_endian");
+    const value_body_bytes = new globalThis.TextEncoder().encode(value.body);
+    this.writeLength(value_body_bytes.length, "uint32", "big_endian");
     for (const byte of value_body_bytes) {
       this.writeUint8(byte);
     }
-    this.writeUint16(value.attributes.length, "big_endian");
+    this.writeLength(value.attributes.length, "uint16", "big_endian");
     for (let value_attributes__iter_index = 0; value_attributes__iter_index < value.attributes.length; value_attributes__iter_index++) {
       const value_attributes__iter = value.attributes[value_attributes__iter_index];
       const encoder_value_attributes__iter = new LabelPairEncoder();
-      const encoded_value_attributes__iter = encoder_value_attributes__iter.encode(value_attributes__iter);
-      for (const byte of encoded_value_attributes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_attributes__iter);
+      encoder_value_attributes__iter.encodeContent(value_attributes__iter);
+      this.endNested(encoder_value_attributes__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a TailRecord value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: TailRecord): number {
+  calculateSize(value: TailRecordInput): number {
     let size = 0;
     size += 11; // tag (const) + signal + ts_unix_nano + severity
-    // labels: array (kind: length_prefixed)
-    for (const item of value.labels) {
-      const labels_itemEncoder = new LabelPairEncoder();
-      size += labels_itemEncoder.calculateSize(item);
+    {
+      const labels_encoder = new LabelPairEncoder();
+      for (const labels_item of value.labels) {
+        size += labels_encoder.calculateSize(labels_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // body: string (utf8)
-    size += new TextEncoder().encode(value.body).length;
-    // attributes: array (kind: length_prefixed)
-    for (const item of value.attributes) {
-      const attributes_itemEncoder = new LabelPairEncoder();
-      size += attributes_itemEncoder.calculateSize(item);
+    size += 2; // labels length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.body).length;
+    size += 4; // body length prefix (uint32)
+    {
+      const attributes_encoder = new LabelPairEncoder();
+      for (const attributes_item of value.attributes) {
+        size += attributes_encoder.calculateSize(attributes_item);
+      }
     }
-    size += 2; // length prefix (uint16)
+    size += 2; // attributes length prefix (uint16)
     return size;
   }
 }
 
 export class TailRecordDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2054,56 +1931,36 @@ export class TailRecordDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 81) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 81, got " + value.tag);
+    }
     value.signal = this.readUint8();
     value.ts_unix_nano = this.readUint64("big_endian");
     value.severity = this.readUint8();
     value.labels = [];
     const labels_length = this.readUint16("big_endian");
-    for (let i = 0; i < labels_length; i++) {
+    const labels_length_checked = this.checkItemCount(labels_length, 24);
+    for (let i = 0; i < labels_length_checked; i++) {
       let labels__iter: any;
       labels__iter = {};
       const labels__iter_key_length = this.readUint8();
-      const labels__iter_key_bytes = this.readBytesSlice(labels__iter_key_length);
-      try {
-        labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.key = this.decodeText(this.readBytesSlice(labels__iter_key_length), "utf8", "big_endian");
       const labels__iter_value_length = this.readUint16("big_endian");
-      const labels__iter_value_bytes = this.readBytesSlice(labels__iter_value_length);
-      try {
-        labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.value = this.decodeText(this.readBytesSlice(labels__iter_value_length), "utf8", "big_endian");
       value.labels.push(labels__iter);
     }
     const body_length = this.readUint32("big_endian");
-    const body_bytes = this.readBytesSlice(body_length);
-    try {
-      value.body = new TextDecoder("utf-8", { fatal: true }).decode(body_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.body = this.decodeText(this.readBytesSlice(body_length), "utf8", "big_endian");
     value.attributes = [];
     const attributes_length = this.readUint16("big_endian");
-    for (let i = 0; i < attributes_length; i++) {
+    const attributes_length_checked = this.checkItemCount(attributes_length, 24);
+    for (let i = 0; i < attributes_length_checked; i++) {
       let attributes__iter: any;
       attributes__iter = {};
       const attributes__iter_key_length = this.readUint8();
-      const attributes__iter_key_bytes = this.readBytesSlice(attributes__iter_key_length);
-      try {
-        attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.key = this.decodeText(this.readBytesSlice(attributes__iter_key_length), "utf8", "big_endian");
       const attributes__iter_value_length = this.readUint16("big_endian");
-      const attributes__iter_value_bytes = this.readBytesSlice(attributes__iter_value_length);
-      try {
-        attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.value = this.decodeText(this.readBytesSlice(attributes__iter_value_length), "utf8", "big_endian");
       value.attributes.push(attributes__iter);
     }
     return value;
@@ -2200,53 +2057,52 @@ export interface TailSampleOutput {
 export type TailSample = TailSampleOutput;
 
 export class TailSampleEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: TailSampleInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: TailSampleInput): void {
     this.writeUint8(84);
     this.writeUint8(value.signal);
     this.writeUint64(value.ts_unix_nano, "big_endian");
     this.writeUint8(value.metric_type);
     this.writeUint64(value.series_fingerprint, "big_endian");
     this.writeFloat64(value.value, "big_endian");
-    this.writeUint16(value.labels.length, "big_endian");
+    this.writeLength(value.labels.length, "uint16", "big_endian");
     for (let value_labels__iter_index = 0; value_labels__iter_index < value.labels.length; value_labels__iter_index++) {
       const value_labels__iter = value.labels[value_labels__iter_index];
       const encoder_value_labels__iter = new LabelPairEncoder();
-      const encoded_value_labels__iter = encoder_value_labels__iter.encode(value_labels__iter);
-      for (const byte of encoded_value_labels__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_labels__iter);
+      encoder_value_labels__iter.encodeContent(value_labels__iter);
+      this.endNested(encoder_value_labels__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a TailSample value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: TailSample): number {
+  calculateSize(value: TailSampleInput): number {
     let size = 0;
     size += 27; // tag (const) + signal + ts_unix_nano + metric_type + series_fingerprint + value
-    // labels: array (kind: length_prefixed)
-    for (const item of value.labels) {
-      const labels_itemEncoder = new LabelPairEncoder();
-      size += labels_itemEncoder.calculateSize(item);
+    {
+      const labels_encoder = new LabelPairEncoder();
+      for (const labels_item of value.labels) {
+        size += labels_encoder.calculateSize(labels_item);
+      }
     }
-    size += 2; // length prefix (uint16)
+    size += 2; // labels length prefix (uint16)
     return size;
   }
 }
 
 export class TailSampleDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2255,6 +2111,9 @@ export class TailSampleDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 84) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 84, got " + value.tag);
+    }
     value.signal = this.readUint8();
     value.ts_unix_nano = this.readUint64("big_endian");
     value.metric_type = this.readUint8();
@@ -2262,23 +2121,14 @@ export class TailSampleDecoder extends SeekableBitStreamDecoder {
     value.value = this.readFloat64("big_endian");
     value.labels = [];
     const labels_length = this.readUint16("big_endian");
-    for (let i = 0; i < labels_length; i++) {
+    const labels_length_checked = this.checkItemCount(labels_length, 24);
+    for (let i = 0; i < labels_length_checked; i++) {
       let labels__iter: any;
       labels__iter = {};
       const labels__iter_key_length = this.readUint8();
-      const labels__iter_key_bytes = this.readBytesSlice(labels__iter_key_length);
-      try {
-        labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.key = this.decodeText(this.readBytesSlice(labels__iter_key_length), "utf8", "big_endian");
       const labels__iter_value_length = this.readUint16("big_endian");
-      const labels__iter_value_bytes = this.readBytesSlice(labels__iter_value_length);
-      try {
-        labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.value = this.decodeText(this.readBytesSlice(labels__iter_value_length), "utf8", "big_endian");
       value.labels.push(labels__iter);
     }
     return value;
@@ -2361,66 +2211,59 @@ export interface TailMetricPointV2Output {
 export type TailMetricPointV2 = TailMetricPointV2Output;
 
 export class TailMetricPointV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: TailMetricPointV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: TailMetricPointV2Input): void {
     this.writeUint8(85);
     this.writeUint8(value.signal);
     this.writeUint64(value.series_fingerprint, "big_endian");
-    this.writeUint16(value.labels.length, "big_endian");
+    this.writeLength(value.labels.length, "uint16", "big_endian");
     for (let value_labels__iter_index = 0; value_labels__iter_index < value.labels.length; value_labels__iter_index++) {
       const value_labels__iter = value.labels[value_labels__iter_index];
       const encoder_value_labels__iter = new LabelPairEncoder();
-      const encoded_value_labels__iter = encoder_value_labels__iter.encode(value_labels__iter);
-      for (const byte of encoded_value_labels__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_labels__iter);
+      encoder_value_labels__iter.encodeContent(value_labels__iter);
+      this.endNested(encoder_value_labels__iter);
     }
     const encoder_descriptor = new MetricDescriptorV2Encoder();
-    const encoded_descriptor = encoder_descriptor.encode(value.descriptor);
-    for (const byte of encoded_descriptor) {
-      this.writeUint8(byte);
-    }
+    this.beginNested(encoder_descriptor);
+    encoder_descriptor.encodeContent(value.descriptor);
+    this.endNested(encoder_descriptor);
     const encoder_point = new MetricPointV2Encoder();
-    const encoded_point = encoder_point.encode(value.point);
-    for (const byte of encoded_point) {
-      this.writeUint8(byte);
-    }
-    return this.finish();
+    this.beginNested(encoder_point);
+    encoder_point.encodeContent(value.point);
+    this.endNested(encoder_point);
   }
 
   /**
    * Calculate the encoded size of a TailMetricPointV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: TailMetricPointV2): number {
+  calculateSize(value: TailMetricPointV2Input): number {
     let size = 0;
     size += 10; // tag (const) + signal + series_fingerprint
-    // labels: array (kind: length_prefixed)
-    for (const item of value.labels) {
-      const labels_itemEncoder = new LabelPairEncoder();
-      size += labels_itemEncoder.calculateSize(item);
+    {
+      const labels_encoder = new LabelPairEncoder();
+      for (const labels_item of value.labels) {
+        size += labels_encoder.calculateSize(labels_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // descriptor: custom type (MetricDescriptorV2)
-    const descriptor_encoder = new MetricDescriptorV2Encoder();
-    size += descriptor_encoder.calculateSize(value.descriptor);
-    // point: custom type (MetricPointV2)
-    const point_encoder = new MetricPointV2Encoder();
-    size += point_encoder.calculateSize(value.point);
+    size += 2; // labels length prefix (uint16)
+    size += new MetricDescriptorV2Encoder().calculateSize(value.descriptor); // descriptor
+    size += new MetricPointV2Encoder().calculateSize(value.point); // point
     return size;
   }
 }
 
 export class TailMetricPointV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2429,138 +2272,80 @@ export class TailMetricPointV2Decoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 85) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 85, got " + value.tag);
+    }
     value.signal = this.readUint8();
     value.series_fingerprint = this.readUint64("big_endian");
     value.labels = [];
     const labels_length = this.readUint16("big_endian");
-    for (let i = 0; i < labels_length; i++) {
+    const labels_length_checked = this.checkItemCount(labels_length, 24);
+    for (let i = 0; i < labels_length_checked; i++) {
       let labels__iter: any;
       labels__iter = {};
       const labels__iter_key_length = this.readUint8();
-      const labels__iter_key_bytes = this.readBytesSlice(labels__iter_key_length);
-      try {
-        labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.key = this.decodeText(this.readBytesSlice(labels__iter_key_length), "utf8", "big_endian");
       const labels__iter_value_length = this.readUint16("big_endian");
-      const labels__iter_value_bytes = this.readBytesSlice(labels__iter_value_length);
-      try {
-        labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.value = this.decodeText(this.readBytesSlice(labels__iter_value_length), "utf8", "big_endian");
       value.labels.push(labels__iter);
     }
     value.descriptor = {};
     value.descriptor.id = this.readUint32("big_endian");
     const descriptor_name_length = this.readUint16("big_endian");
-    const descriptor_name_bytes = this.readBytesSlice(descriptor_name_length);
-    try {
-      value.descriptor.name = new TextDecoder("utf-8", { fatal: true }).decode(descriptor_name_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.descriptor.name = this.decodeText(this.readBytesSlice(descriptor_name_length), "utf8", "big_endian");
     const descriptor_description_length = this.readUint16("big_endian");
-    const descriptor_description_bytes = this.readBytesSlice(descriptor_description_length);
-    try {
-      value.descriptor.description = new TextDecoder("utf-8", { fatal: true }).decode(descriptor_description_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.descriptor.description = this.decodeText(this.readBytesSlice(descriptor_description_length), "utf8", "big_endian");
     const descriptor_unit_length = this.readUint16("big_endian");
-    const descriptor_unit_bytes = this.readBytesSlice(descriptor_unit_length);
-    try {
-      value.descriptor.unit = new TextDecoder("utf-8", { fatal: true }).decode(descriptor_unit_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.descriptor.unit = this.decodeText(this.readBytesSlice(descriptor_unit_length), "utf8", "big_endian");
     value.descriptor.metric_kind = this.readUint8();
     value.descriptor.temporality = this.readUint8();
     value.descriptor.monotonic = this.readUint8();
     value.descriptor.resource_attrs = [];
     const descriptor_resource_attrs_length = this.readUint16("big_endian");
-    for (let i = 0; i < descriptor_resource_attrs_length; i++) {
+    const descriptor_resource_attrs_length_checked = this.checkItemCount(descriptor_resource_attrs_length, 24);
+    for (let i = 0; i < descriptor_resource_attrs_length_checked; i++) {
       let descriptor_resource_attrs__iter: any;
       descriptor_resource_attrs__iter = {};
       const descriptor_resource_attrs__iter_key_length = this.readUint8();
-      const descriptor_resource_attrs__iter_key_bytes = this.readBytesSlice(descriptor_resource_attrs__iter_key_length);
-      try {
-        descriptor_resource_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(descriptor_resource_attrs__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      descriptor_resource_attrs__iter.key = this.decodeText(this.readBytesSlice(descriptor_resource_attrs__iter_key_length), "utf8", "big_endian");
       const descriptor_resource_attrs__iter_value_length = this.readUint16("big_endian");
-      const descriptor_resource_attrs__iter_value_bytes = this.readBytesSlice(descriptor_resource_attrs__iter_value_length);
-      try {
-        descriptor_resource_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(descriptor_resource_attrs__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      descriptor_resource_attrs__iter.value = this.decodeText(this.readBytesSlice(descriptor_resource_attrs__iter_value_length), "utf8", "big_endian");
       value.descriptor.resource_attrs.push(descriptor_resource_attrs__iter);
     }
     const descriptor_scope_name_length = this.readUint8();
-    const descriptor_scope_name_bytes = this.readBytesSlice(descriptor_scope_name_length);
-    try {
-      value.descriptor.scope_name = new TextDecoder("utf-8", { fatal: true }).decode(descriptor_scope_name_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.descriptor.scope_name = this.decodeText(this.readBytesSlice(descriptor_scope_name_length), "utf8", "big_endian");
     const descriptor_scope_version_length = this.readUint8();
-    const descriptor_scope_version_bytes = this.readBytesSlice(descriptor_scope_version_length);
-    try {
-      value.descriptor.scope_version = new TextDecoder("utf-8", { fatal: true }).decode(descriptor_scope_version_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.descriptor.scope_version = this.decodeText(this.readBytesSlice(descriptor_scope_version_length), "utf8", "big_endian");
     value.descriptor.scope_attrs = [];
     const descriptor_scope_attrs_length = this.readUint16("big_endian");
-    for (let i = 0; i < descriptor_scope_attrs_length; i++) {
+    const descriptor_scope_attrs_length_checked = this.checkItemCount(descriptor_scope_attrs_length, 24);
+    for (let i = 0; i < descriptor_scope_attrs_length_checked; i++) {
       let descriptor_scope_attrs__iter: any;
       descriptor_scope_attrs__iter = {};
       const descriptor_scope_attrs__iter_key_length = this.readUint8();
-      const descriptor_scope_attrs__iter_key_bytes = this.readBytesSlice(descriptor_scope_attrs__iter_key_length);
-      try {
-        descriptor_scope_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(descriptor_scope_attrs__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      descriptor_scope_attrs__iter.key = this.decodeText(this.readBytesSlice(descriptor_scope_attrs__iter_key_length), "utf8", "big_endian");
       const descriptor_scope_attrs__iter_value_length = this.readUint16("big_endian");
-      const descriptor_scope_attrs__iter_value_bytes = this.readBytesSlice(descriptor_scope_attrs__iter_value_length);
-      try {
-        descriptor_scope_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(descriptor_scope_attrs__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      descriptor_scope_attrs__iter.value = this.decodeText(this.readBytesSlice(descriptor_scope_attrs__iter_value_length), "utf8", "big_endian");
       value.descriptor.scope_attrs.push(descriptor_scope_attrs__iter);
     }
     value.point = {};
-    const discriminator = this.peekUint8();
-    if (discriminator === 1) {
-      const decoder = new ScalarPointV2Decoder(this.bytes.slice(this.byteOffset), value.point);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.point.value = { type: 'ScalarPointV2', value: decodedValue };
-    }
-    else if (discriminator === 2) {
-      const decoder = new HistogramPointV2Decoder(this.bytes.slice(this.byteOffset), value.point);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.point.value = { type: 'HistogramPointV2', value: decodedValue };
-    }
-    else if (discriminator === 3) {
-      const decoder = new ExponentialHistogramPointV2Decoder(this.bytes.slice(this.byteOffset), value.point);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.point.value = { type: 'ExponentialHistogramPointV2', value: decodedValue };
-    }
-    else if (discriminator === 4) {
-      const decoder = new SummaryPointV2Decoder(this.bytes.slice(this.byteOffset), value.point);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.point.value = { type: 'SummaryPointV2', value: decodedValue };
-    } else {
-      throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+    {
+      const discriminator = this.peekUint8();
+      if (discriminator === 1) {
+        const decodedValue = this.decodeWith(new ScalarPointV2Decoder(this.inputBytes, value.point));
+        value.point.value = { type: 'ScalarPointV2', value: decodedValue };
+      } else if (discriminator === 2) {
+        const decodedValue = this.decodeWith(new HistogramPointV2Decoder(this.inputBytes, value.point));
+        value.point.value = { type: 'HistogramPointV2', value: decodedValue };
+      } else if (discriminator === 3) {
+        const decodedValue = this.decodeWith(new ExponentialHistogramPointV2Decoder(this.inputBytes, value.point));
+        value.point.value = { type: 'ExponentialHistogramPointV2', value: decodedValue };
+      } else if (discriminator === 4) {
+        const decodedValue = this.decodeWith(new SummaryPointV2Decoder(this.inputBytes, value.point));
+        value.point.value = { type: 'SummaryPointV2', value: decodedValue };
+      } else {
+        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+      }
     }
     return value;
   }
@@ -2648,58 +2433,57 @@ export interface LiveQueryOutput {
 export type LiveQuery = LiveQueryOutput;
 
 export class LiveQueryEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LiveQueryInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LiveQueryInput): void {
     this.writeUint8(82);
     this.writeUint8(value.signal);
-    this.writeUint16(value.matchers.length, "big_endian");
+    this.writeLength(value.matchers.length, "uint16", "big_endian");
     for (let value_matchers__iter_index = 0; value_matchers__iter_index < value.matchers.length; value_matchers__iter_index++) {
       const value_matchers__iter = value.matchers[value_matchers__iter_index];
       const encoder_value_matchers__iter = new MatcherSpecEncoder();
-      const encoded_value_matchers__iter = encoder_value_matchers__iter.encode(value_matchers__iter);
-      for (const byte of encoded_value_matchers__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_matchers__iter);
+      encoder_value_matchers__iter.encodeContent(value_matchers__iter);
+      this.endNested(encoder_value_matchers__iter);
     }
     this.writeUint64(value.ts_min_unix_nano, "big_endian");
     this.writeUint64(value.ts_max_unix_nano, "big_endian");
-    const value_body_contains_bytes = new TextEncoder().encode(value.body_contains);
-    this.writeUint32(value_body_contains_bytes.length, "big_endian");
+    const value_body_contains_bytes = new globalThis.TextEncoder().encode(value.body_contains);
+    this.writeLength(value_body_contains_bytes.length, "uint32", "big_endian");
     for (const byte of value_body_contains_bytes) {
       this.writeUint8(byte);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LiveQuery value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LiveQuery): number {
+  calculateSize(value: LiveQueryInput): number {
     let size = 0;
     size += 2; // tag (const) + signal
-    // matchers: array (kind: length_prefixed)
-    for (const item of value.matchers) {
-      const matchers_itemEncoder = new MatcherSpecEncoder();
-      size += matchers_itemEncoder.calculateSize(item);
+    {
+      const matchers_encoder = new MatcherSpecEncoder();
+      for (const matchers_item of value.matchers) {
+        size += matchers_encoder.calculateSize(matchers_item);
+      }
     }
-    size += 18; // length prefix (uint16) + ts_min_unix_nano + ts_max_unix_nano
-    // body_contains: string (utf8)
-    size += new TextEncoder().encode(value.body_contains).length;
+    size += 18; // matchers length prefix (uint16) + ts_min_unix_nano + ts_max_unix_nano
+    size += new globalThis.TextEncoder().encode(value.body_contains).length;
+    size += 4; // body_contains length prefix (uint32)
     return size;
   }
 }
 
 export class LiveQueryDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2708,30 +2492,24 @@ export class LiveQueryDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 82) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 82, got " + value.tag);
+    }
     value.signal = this.readUint8();
     value.matchers = [];
     const matchers_length = this.readUint16("big_endian");
-    for (let i = 0; i < matchers_length; i++) {
+    const matchers_length_checked = this.checkItemCount(matchers_length, 16);
+    for (let i = 0; i < matchers_length_checked; i++) {
       let matchers__iter: any;
       matchers__iter = {};
       const matchers__iter_spec_length = this.readUint16("big_endian");
-      const matchers__iter_spec_bytes = this.readBytesSlice(matchers__iter_spec_length);
-      try {
-        matchers__iter.spec = new TextDecoder("utf-8", { fatal: true }).decode(matchers__iter_spec_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      matchers__iter.spec = this.decodeText(this.readBytesSlice(matchers__iter_spec_length), "utf8", "big_endian");
       value.matchers.push(matchers__iter);
     }
     value.ts_min_unix_nano = this.readUint64("big_endian");
     value.ts_max_unix_nano = this.readUint64("big_endian");
     const body_contains_length = this.readUint32("big_endian");
-    const body_contains_bytes = this.readBytesSlice(body_contains_length);
-    try {
-      value.body_contains = new TextDecoder("utf-8", { fatal: true }).decode(body_contains_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.body_contains = this.decodeText(this.readBytesSlice(body_contains_length), "utf8", "big_endian");
     return value;
   }
 }
@@ -2786,16 +2564,17 @@ export interface LiveBatchOutput {
 export type LiveBatch = LiveBatchOutput;
 
 export class LiveBatchEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LiveBatchInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LiveBatchInput): void {
     this.writeUint8(83);
     // Validate fixed-length array
     if (value.writer_uuid.length !== 16) {
@@ -2805,39 +2584,36 @@ export class LiveBatchEncoder extends BitStreamEncoder {
       const value_writer_uuid__iter = value.writer_uuid[value_writer_uuid__iter_index];
       this.writeUint8(value_writer_uuid__iter);
     }
-    this.writeUint32(value.records.length, "big_endian");
+    this.writeLength(value.records.length, "uint32", "big_endian");
     for (let value_records__iter_index = 0; value_records__iter_index < value.records.length; value_records__iter_index++) {
       const value_records__iter = value.records[value_records__iter_index];
       const encoder_value_records__iter = new LiveRecordEncoder();
-      const encoded_value_records__iter = encoder_value_records__iter.encode(value_records__iter);
-      for (const byte of encoded_value_records__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_records__iter);
+      encoder_value_records__iter.encodeContent(value_records__iter);
+      this.endNested(encoder_value_records__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LiveBatch value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LiveBatch): number {
+  calculateSize(value: LiveBatchInput): number {
     let size = 0;
     size += 1; // tag (const)
-    // writer_uuid: bytes (kind: fixed)
     size += value.writer_uuid.length;
-    // records: array (kind: length_prefixed)
-    for (const item of value.records) {
-      const records_itemEncoder = new LiveRecordEncoder();
-      size += records_itemEncoder.calculateSize(item);
+    {
+      const records_encoder = new LiveRecordEncoder();
+      for (const records_item of value.records) {
+        size += records_encoder.calculateSize(records_item);
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // records length prefix (uint32)
     return size;
   }
 }
 
 export class LiveBatchDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2846,6 +2622,9 @@ export class LiveBatchDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 83) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 83, got " + value.tag);
+    }
     value.writer_uuid = [];
     for (let i = 0; i < 16; i++) {
       let writer_uuid__iter: any;
@@ -2854,7 +2633,8 @@ export class LiveBatchDecoder extends SeekableBitStreamDecoder {
     }
     value.records = [];
     const records_length = this.readUint32("big_endian");
-    for (let i = 0; i < records_length; i++) {
+    const records_length_checked = this.checkItemCount(records_length, 232);
+    for (let i = 0; i < records_length_checked; i++) {
       let records__iter: any;
       records__iter = {};
       records__iter.wal_shard = this.readUint32("big_endian");
@@ -2863,51 +2643,28 @@ export class LiveBatchDecoder extends SeekableBitStreamDecoder {
       records__iter.severity = this.readUint8();
       records__iter.labels = [];
       const records__iter_labels_length = this.readUint16("big_endian");
-      for (let i = 0; i < records__iter_labels_length; i++) {
+      const records__iter_labels_length_checked = this.checkItemCount(records__iter_labels_length, 24);
+      for (let i = 0; i < records__iter_labels_length_checked; i++) {
         let records__iter_labels__iter: any;
         records__iter_labels__iter = {};
         const records__iter_labels__iter_key_length = this.readUint8();
-        const records__iter_labels__iter_key_bytes = this.readBytesSlice(records__iter_labels__iter_key_length);
-        try {
-          records__iter_labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(records__iter_labels__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        records__iter_labels__iter.key = this.decodeText(this.readBytesSlice(records__iter_labels__iter_key_length), "utf8", "big_endian");
         const records__iter_labels__iter_value_length = this.readUint16("big_endian");
-        const records__iter_labels__iter_value_bytes = this.readBytesSlice(records__iter_labels__iter_value_length);
-        try {
-          records__iter_labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(records__iter_labels__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        records__iter_labels__iter.value = this.decodeText(this.readBytesSlice(records__iter_labels__iter_value_length), "utf8", "big_endian");
         records__iter.labels.push(records__iter_labels__iter);
       }
       const records__iter_body_length = this.readUint32("big_endian");
-      const records__iter_body_bytes = this.readBytesSlice(records__iter_body_length);
-      try {
-        records__iter.body = new TextDecoder("utf-8", { fatal: true }).decode(records__iter_body_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      records__iter.body = this.decodeText(this.readBytesSlice(records__iter_body_length), "utf8", "big_endian");
       records__iter.attributes = [];
       const records__iter_attributes_length = this.readUint16("big_endian");
-      for (let i = 0; i < records__iter_attributes_length; i++) {
+      const records__iter_attributes_length_checked = this.checkItemCount(records__iter_attributes_length, 24);
+      for (let i = 0; i < records__iter_attributes_length_checked; i++) {
         let records__iter_attributes__iter: any;
         records__iter_attributes__iter = {};
         const records__iter_attributes__iter_key_length = this.readUint8();
-        const records__iter_attributes__iter_key_bytes = this.readBytesSlice(records__iter_attributes__iter_key_length);
-        try {
-          records__iter_attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(records__iter_attributes__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        records__iter_attributes__iter.key = this.decodeText(this.readBytesSlice(records__iter_attributes__iter_key_length), "utf8", "big_endian");
         const records__iter_attributes__iter_value_length = this.readUint16("big_endian");
-        const records__iter_attributes__iter_value_bytes = this.readBytesSlice(records__iter_attributes__iter_value_length);
-        try {
-          records__iter_attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(records__iter_attributes__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        records__iter_attributes__iter.value = this.decodeText(this.readBytesSlice(records__iter_attributes__iter_value_length), "utf8", "big_endian");
         records__iter.attributes.push(records__iter_attributes__iter);
       }
       value.records.push(records__iter);
@@ -3023,73 +2780,72 @@ export interface LiveRecordOutput {
 export type LiveRecord = LiveRecordOutput;
 
 export class LiveRecordEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LiveRecordInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LiveRecordInput): void {
     this.writeUint32(value.wal_shard, "big_endian");
     this.writeUint64(value.wal_seg, "big_endian");
     this.writeUint64(value.ts_unix_nano, "big_endian");
     this.writeUint8(value.severity);
-    this.writeUint16(value.labels.length, "big_endian");
+    this.writeLength(value.labels.length, "uint16", "big_endian");
     for (let value_labels__iter_index = 0; value_labels__iter_index < value.labels.length; value_labels__iter_index++) {
       const value_labels__iter = value.labels[value_labels__iter_index];
       const encoder_value_labels__iter = new LabelPairEncoder();
-      const encoded_value_labels__iter = encoder_value_labels__iter.encode(value_labels__iter);
-      for (const byte of encoded_value_labels__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_labels__iter);
+      encoder_value_labels__iter.encodeContent(value_labels__iter);
+      this.endNested(encoder_value_labels__iter);
     }
-    const value_body_bytes = new TextEncoder().encode(value.body);
-    this.writeUint32(value_body_bytes.length, "big_endian");
+    const value_body_bytes = new globalThis.TextEncoder().encode(value.body);
+    this.writeLength(value_body_bytes.length, "uint32", "big_endian");
     for (const byte of value_body_bytes) {
       this.writeUint8(byte);
     }
-    this.writeUint16(value.attributes.length, "big_endian");
+    this.writeLength(value.attributes.length, "uint16", "big_endian");
     for (let value_attributes__iter_index = 0; value_attributes__iter_index < value.attributes.length; value_attributes__iter_index++) {
       const value_attributes__iter = value.attributes[value_attributes__iter_index];
       const encoder_value_attributes__iter = new LabelPairEncoder();
-      const encoded_value_attributes__iter = encoder_value_attributes__iter.encode(value_attributes__iter);
-      for (const byte of encoded_value_attributes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_attributes__iter);
+      encoder_value_attributes__iter.encodeContent(value_attributes__iter);
+      this.endNested(encoder_value_attributes__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LiveRecord value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LiveRecord): number {
+  calculateSize(value: LiveRecordInput): number {
     let size = 0;
     size += 21; // wal_shard + wal_seg + ts_unix_nano + severity
-    // labels: array (kind: length_prefixed)
-    for (const item of value.labels) {
-      const labels_itemEncoder = new LabelPairEncoder();
-      size += labels_itemEncoder.calculateSize(item);
+    {
+      const labels_encoder = new LabelPairEncoder();
+      for (const labels_item of value.labels) {
+        size += labels_encoder.calculateSize(labels_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // body: string (utf8)
-    size += new TextEncoder().encode(value.body).length;
-    // attributes: array (kind: length_prefixed)
-    for (const item of value.attributes) {
-      const attributes_itemEncoder = new LabelPairEncoder();
-      size += attributes_itemEncoder.calculateSize(item);
+    size += 2; // labels length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.body).length;
+    size += 4; // body length prefix (uint32)
+    {
+      const attributes_encoder = new LabelPairEncoder();
+      for (const attributes_item of value.attributes) {
+        size += attributes_encoder.calculateSize(attributes_item);
+      }
     }
-    size += 2; // length prefix (uint16)
+    size += 2; // attributes length prefix (uint16)
     return size;
   }
 }
 
 export class LiveRecordDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -3103,51 +2859,28 @@ export class LiveRecordDecoder extends SeekableBitStreamDecoder {
     value.severity = this.readUint8();
     value.labels = [];
     const labels_length = this.readUint16("big_endian");
-    for (let i = 0; i < labels_length; i++) {
+    const labels_length_checked = this.checkItemCount(labels_length, 24);
+    for (let i = 0; i < labels_length_checked; i++) {
       let labels__iter: any;
       labels__iter = {};
       const labels__iter_key_length = this.readUint8();
-      const labels__iter_key_bytes = this.readBytesSlice(labels__iter_key_length);
-      try {
-        labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.key = this.decodeText(this.readBytesSlice(labels__iter_key_length), "utf8", "big_endian");
       const labels__iter_value_length = this.readUint16("big_endian");
-      const labels__iter_value_bytes = this.readBytesSlice(labels__iter_value_length);
-      try {
-        labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.value = this.decodeText(this.readBytesSlice(labels__iter_value_length), "utf8", "big_endian");
       value.labels.push(labels__iter);
     }
     const body_length = this.readUint32("big_endian");
-    const body_bytes = this.readBytesSlice(body_length);
-    try {
-      value.body = new TextDecoder("utf-8", { fatal: true }).decode(body_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.body = this.decodeText(this.readBytesSlice(body_length), "utf8", "big_endian");
     value.attributes = [];
     const attributes_length = this.readUint16("big_endian");
-    for (let i = 0; i < attributes_length; i++) {
+    const attributes_length_checked = this.checkItemCount(attributes_length, 24);
+    for (let i = 0; i < attributes_length_checked; i++) {
       let attributes__iter: any;
       attributes__iter = {};
       const attributes__iter_key_length = this.readUint8();
-      const attributes__iter_key_bytes = this.readBytesSlice(attributes__iter_key_length);
-      try {
-        attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.key = this.decodeText(this.readBytesSlice(attributes__iter_key_length), "utf8", "big_endian");
       const attributes__iter_value_length = this.readUint16("big_endian");
-      const attributes__iter_value_bytes = this.readBytesSlice(attributes__iter_value_length);
-      try {
-        attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.value = this.decodeText(this.readBytesSlice(attributes__iter_value_length), "utf8", "big_endian");
       value.attributes.push(attributes__iter);
     }
     return value;
@@ -3193,45 +2926,44 @@ export interface LabelPairOutput {
 export type LabelPair = LabelPairOutput;
 
 export class LabelPairEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LabelPairInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
-    const value_key_bytes = new TextEncoder().encode(value.key);
-    this.writeUint8(value_key_bytes.length);
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LabelPairInput): void {
+    const value_key_bytes = new globalThis.TextEncoder().encode(value.key);
+    this.writeLength(value_key_bytes.length, "uint8", "big_endian");
     for (const byte of value_key_bytes) {
       this.writeUint8(byte);
     }
-    const value_value_bytes = new TextEncoder().encode(value.value);
-    this.writeUint16(value_value_bytes.length, "big_endian");
+    const value_value_bytes = new globalThis.TextEncoder().encode(value.value);
+    this.writeLength(value_value_bytes.length, "uint16", "big_endian");
     for (const byte of value_value_bytes) {
       this.writeUint8(byte);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LabelPair value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LabelPair): number {
+  calculateSize(value: LabelPairInput): number {
     let size = 0;
-    // key: string (utf8)
-    size += new TextEncoder().encode(value.key).length;
-    // value: string (utf8)
-    size += new TextEncoder().encode(value.value).length;
+    size += new globalThis.TextEncoder().encode(value.key).length;
+    size += 1; // key length prefix (uint8)
+    size += new globalThis.TextEncoder().encode(value.value).length;
+    size += 2; // value length prefix (uint16)
     return size;
   }
 }
 
 export class LabelPairDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -3240,19 +2972,9 @@ export class LabelPairDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     const key_length = this.readUint8();
-    const key_bytes = this.readBytesSlice(key_length);
-    try {
-      value.key = new TextDecoder("utf-8", { fatal: true }).decode(key_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.key = this.decodeText(this.readBytesSlice(key_length), "utf8", "big_endian");
     const value_length = this.readUint16("big_endian");
-    const value_bytes = this.readBytesSlice(value_length);
-    try {
-      value.value = new TextDecoder("utf-8", { fatal: true }).decode(value_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.value = this.decodeText(this.readBytesSlice(value_length), "utf8", "big_endian");
     return value;
   }
 }
@@ -3312,61 +3034,60 @@ export interface MetricsBatchOutput {
 export type MetricsBatch = MetricsBatchOutput;
 
 export class MetricsBatchEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: MetricsBatchInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
-    this.writeUint32(value.series.length, "big_endian");
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: MetricsBatchInput): void {
+    this.writeLength(value.series.length, "uint32", "big_endian");
     for (let value_series__iter_index = 0; value_series__iter_index < value.series.length; value_series__iter_index++) {
       const value_series__iter = value.series[value_series__iter_index];
       const encoder_value_series__iter = new SeriesDictEntryEncoder();
-      const encoded_value_series__iter = encoder_value_series__iter.encode(value_series__iter);
-      for (const byte of encoded_value_series__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_series__iter);
+      encoder_value_series__iter.encodeContent(value_series__iter);
+      this.endNested(encoder_value_series__iter);
     }
-    this.writeUint32(value.samples.length, "big_endian");
+    this.writeLength(value.samples.length, "uint32", "big_endian");
     for (let value_samples__iter_index = 0; value_samples__iter_index < value.samples.length; value_samples__iter_index++) {
       const value_samples__iter = value.samples[value_samples__iter_index];
       const encoder_value_samples__iter = new MetricSampleEncoder();
-      const encoded_value_samples__iter = encoder_value_samples__iter.encode(value_samples__iter);
-      for (const byte of encoded_value_samples__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_samples__iter);
+      encoder_value_samples__iter.encodeContent(value_samples__iter);
+      this.endNested(encoder_value_samples__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a MetricsBatch value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: MetricsBatch): number {
+  calculateSize(value: MetricsBatchInput): number {
     let size = 0;
-    // series: array (kind: length_prefixed)
-    for (const item of value.series) {
-      const series_itemEncoder = new SeriesDictEntryEncoder();
-      size += series_itemEncoder.calculateSize(item);
+    {
+      const series_encoder = new SeriesDictEntryEncoder();
+      for (const series_item of value.series) {
+        size += series_encoder.calculateSize(series_item);
+      }
     }
-    size += 4; // length prefix (uint32)
-    // samples: array (kind: length_prefixed)
-    for (const item of value.samples) {
-      const samples_itemEncoder = new MetricSampleEncoder();
-      size += samples_itemEncoder.calculateSize(item);
+    size += 4; // series length prefix (uint32)
+    {
+      const samples_encoder = new MetricSampleEncoder();
+      for (const samples_item of value.samples) {
+        size += samples_encoder.calculateSize(samples_item);
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // samples length prefix (uint32)
     return size;
   }
 }
 
 export class MetricsBatchDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -3376,37 +3097,30 @@ export class MetricsBatchDecoder extends SeekableBitStreamDecoder {
 
     value.series = [];
     const series_length = this.readUint32("big_endian");
-    for (let i = 0; i < series_length; i++) {
+    const series_length_checked = this.checkItemCount(series_length, 88);
+    for (let i = 0; i < series_length_checked; i++) {
       let series__iter: any;
       series__iter = {};
       series__iter.fingerprint = this.readUint64("big_endian");
       series__iter.metric_type = this.readUint8();
       series__iter.labels = [];
       const series__iter_labels_length = this.readUint16("big_endian");
-      for (let i = 0; i < series__iter_labels_length; i++) {
+      const series__iter_labels_length_checked = this.checkItemCount(series__iter_labels_length, 24);
+      for (let i = 0; i < series__iter_labels_length_checked; i++) {
         let series__iter_labels__iter: any;
         series__iter_labels__iter = {};
         const series__iter_labels__iter_key_length = this.readUint8();
-        const series__iter_labels__iter_key_bytes = this.readBytesSlice(series__iter_labels__iter_key_length);
-        try {
-          series__iter_labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(series__iter_labels__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        series__iter_labels__iter.key = this.decodeText(this.readBytesSlice(series__iter_labels__iter_key_length), "utf8", "big_endian");
         const series__iter_labels__iter_value_length = this.readUint16("big_endian");
-        const series__iter_labels__iter_value_bytes = this.readBytesSlice(series__iter_labels__iter_value_length);
-        try {
-          series__iter_labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(series__iter_labels__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        series__iter_labels__iter.value = this.decodeText(this.readBytesSlice(series__iter_labels__iter_value_length), "utf8", "big_endian");
         series__iter.labels.push(series__iter_labels__iter);
       }
       value.series.push(series__iter);
     }
     value.samples = [];
     const samples_length = this.readUint32("big_endian");
-    for (let i = 0; i < samples_length; i++) {
+    const samples_length_checked = this.checkItemCount(samples_length, 192);
+    for (let i = 0; i < samples_length_checked; i++) {
       let samples__iter: any;
       samples__iter = {};
       samples__iter.fingerprint = this.readUint64("big_endian");
@@ -3473,49 +3187,48 @@ export interface SeriesDictEntryOutput {
 export type SeriesDictEntry = SeriesDictEntryOutput;
 
 export class SeriesDictEntryEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: SeriesDictEntryInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: SeriesDictEntryInput): void {
     this.writeUint64(value.fingerprint, "big_endian");
     this.writeUint8(value.metric_type);
-    this.writeUint16(value.labels.length, "big_endian");
+    this.writeLength(value.labels.length, "uint16", "big_endian");
     for (let value_labels__iter_index = 0; value_labels__iter_index < value.labels.length; value_labels__iter_index++) {
       const value_labels__iter = value.labels[value_labels__iter_index];
       const encoder_value_labels__iter = new LabelPairEncoder();
-      const encoded_value_labels__iter = encoder_value_labels__iter.encode(value_labels__iter);
-      for (const byte of encoded_value_labels__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_labels__iter);
+      encoder_value_labels__iter.encodeContent(value_labels__iter);
+      this.endNested(encoder_value_labels__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a SeriesDictEntry value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: SeriesDictEntry): number {
+  calculateSize(value: SeriesDictEntryInput): number {
     let size = 0;
     size += 9; // fingerprint + metric_type
-    // labels: array (kind: length_prefixed)
-    for (const item of value.labels) {
-      const labels_itemEncoder = new LabelPairEncoder();
-      size += labels_itemEncoder.calculateSize(item);
+    {
+      const labels_encoder = new LabelPairEncoder();
+      for (const labels_item of value.labels) {
+        size += labels_encoder.calculateSize(labels_item);
+      }
     }
-    size += 2; // length prefix (uint16)
+    size += 2; // labels length prefix (uint16)
     return size;
   }
 }
 
 export class SeriesDictEntryDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -3527,23 +3240,14 @@ export class SeriesDictEntryDecoder extends SeekableBitStreamDecoder {
     value.metric_type = this.readUint8();
     value.labels = [];
     const labels_length = this.readUint16("big_endian");
-    for (let i = 0; i < labels_length; i++) {
+    const labels_length_checked = this.checkItemCount(labels_length, 24);
+    for (let i = 0; i < labels_length_checked; i++) {
       let labels__iter: any;
       labels__iter = {};
       const labels__iter_key_length = this.readUint8();
-      const labels__iter_key_bytes = this.readBytesSlice(labels__iter_key_length);
-      try {
-        labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.key = this.decodeText(this.readBytesSlice(labels__iter_key_length), "utf8", "big_endian");
       const labels__iter_value_length = this.readUint16("big_endian");
-      const labels__iter_value_bytes = this.readBytesSlice(labels__iter_value_length);
-      try {
-        labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.value = this.decodeText(this.readBytesSlice(labels__iter_value_length), "utf8", "big_endian");
       value.labels.push(labels__iter);
     }
     return value;
@@ -3595,33 +3299,32 @@ export interface MetricSampleOutput {
 export type MetricSample = MetricSampleOutput;
 
 export class MetricSampleEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: MetricSampleInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: MetricSampleInput): void {
     this.writeUint64(value.fingerprint, "big_endian");
     this.writeUint64(value.ts_unix_nano, "big_endian");
     this.writeFloat64(value.value, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a MetricSample value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: MetricSample): number {
+  calculateSize(_value: MetricSampleInput): number {
     return 24; // fingerprint + ts_unix_nano + value
   }
 }
 
 export class MetricSampleDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -3671,46 +3374,45 @@ export interface LogsBatchOutput {
 export type LogsBatch = LogsBatchOutput;
 
 export class LogsBatchEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LogsBatchInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
-    this.writeUint32(value.streams.length, "big_endian");
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LogsBatchInput): void {
+    this.writeLength(value.streams.length, "uint32", "big_endian");
     for (let value_streams__iter_index = 0; value_streams__iter_index < value.streams.length; value_streams__iter_index++) {
       const value_streams__iter = value.streams[value_streams__iter_index];
       const encoder_value_streams__iter = new LogStreamEncoder();
-      const encoded_value_streams__iter = encoder_value_streams__iter.encode(value_streams__iter);
-      for (const byte of encoded_value_streams__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_streams__iter);
+      encoder_value_streams__iter.encodeContent(value_streams__iter);
+      this.endNested(encoder_value_streams__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LogsBatch value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LogsBatch): number {
+  calculateSize(value: LogsBatchInput): number {
     let size = 0;
-    // streams: array (kind: length_prefixed)
-    for (const item of value.streams) {
-      const streams_itemEncoder = new LogStreamEncoder();
-      size += streams_itemEncoder.calculateSize(item);
+    {
+      const streams_encoder = new LogStreamEncoder();
+      for (const streams_item of value.streams) {
+        size += streams_encoder.calculateSize(streams_item);
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // streams length prefix (uint32)
     return size;
   }
 }
 
 export class LogsBatchDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -3720,64 +3422,43 @@ export class LogsBatchDecoder extends SeekableBitStreamDecoder {
 
     value.streams = [];
     const streams_length = this.readUint32("big_endian");
-    for (let i = 0; i < streams_length; i++) {
+    const streams_length_checked = this.checkItemCount(streams_length, 112);
+    for (let i = 0; i < streams_length_checked; i++) {
       let streams__iter: any;
       streams__iter = {};
       streams__iter.fingerprint = this.readUint64("big_endian");
       streams__iter.labels = [];
       const streams__iter_labels_length = this.readUint16("big_endian");
-      for (let i = 0; i < streams__iter_labels_length; i++) {
+      const streams__iter_labels_length_checked = this.checkItemCount(streams__iter_labels_length, 24);
+      for (let i = 0; i < streams__iter_labels_length_checked; i++) {
         let streams__iter_labels__iter: any;
         streams__iter_labels__iter = {};
         const streams__iter_labels__iter_key_length = this.readUint8();
-        const streams__iter_labels__iter_key_bytes = this.readBytesSlice(streams__iter_labels__iter_key_length);
-        try {
-          streams__iter_labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(streams__iter_labels__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        streams__iter_labels__iter.key = this.decodeText(this.readBytesSlice(streams__iter_labels__iter_key_length), "utf8", "big_endian");
         const streams__iter_labels__iter_value_length = this.readUint16("big_endian");
-        const streams__iter_labels__iter_value_bytes = this.readBytesSlice(streams__iter_labels__iter_value_length);
-        try {
-          streams__iter_labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(streams__iter_labels__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        streams__iter_labels__iter.value = this.decodeText(this.readBytesSlice(streams__iter_labels__iter_value_length), "utf8", "big_endian");
         streams__iter.labels.push(streams__iter_labels__iter);
       }
       streams__iter.entries = [];
       const streams__iter_entries_length = this.readUint32("big_endian");
-      for (let i = 0; i < streams__iter_entries_length; i++) {
+      const streams__iter_entries_length_checked = this.checkItemCount(streams__iter_entries_length, 120);
+      for (let i = 0; i < streams__iter_entries_length_checked; i++) {
         let streams__iter_entries__iter: any;
         streams__iter_entries__iter = {};
         streams__iter_entries__iter.ts_unix_nano = this.readUint64("big_endian");
         streams__iter_entries__iter.severity = this.readUint8();
         const streams__iter_entries__iter_body_length = this.readUint32("big_endian");
-        const streams__iter_entries__iter_body_bytes = this.readBytesSlice(streams__iter_entries__iter_body_length);
-        try {
-          streams__iter_entries__iter.body = new TextDecoder("utf-8", { fatal: true }).decode(streams__iter_entries__iter_body_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        streams__iter_entries__iter.body = this.decodeText(this.readBytesSlice(streams__iter_entries__iter_body_length), "utf8", "big_endian");
         streams__iter_entries__iter.attributes = [];
         const streams__iter_entries__iter_attributes_length = this.readUint16("big_endian");
-        for (let i = 0; i < streams__iter_entries__iter_attributes_length; i++) {
+        const streams__iter_entries__iter_attributes_length_checked = this.checkItemCount(streams__iter_entries__iter_attributes_length, 24);
+        for (let i = 0; i < streams__iter_entries__iter_attributes_length_checked; i++) {
           let streams__iter_entries__iter_attributes__iter: any;
           streams__iter_entries__iter_attributes__iter = {};
           const streams__iter_entries__iter_attributes__iter_key_length = this.readUint8();
-          const streams__iter_entries__iter_attributes__iter_key_bytes = this.readBytesSlice(streams__iter_entries__iter_attributes__iter_key_length);
-          try {
-            streams__iter_entries__iter_attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(streams__iter_entries__iter_attributes__iter_key_bytes);
-          } catch (e) {
-            throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-          }
+          streams__iter_entries__iter_attributes__iter.key = this.decodeText(this.readBytesSlice(streams__iter_entries__iter_attributes__iter_key_length), "utf8", "big_endian");
           const streams__iter_entries__iter_attributes__iter_value_length = this.readUint16("big_endian");
-          const streams__iter_entries__iter_attributes__iter_value_bytes = this.readBytesSlice(streams__iter_entries__iter_attributes__iter_value_length);
-          try {
-            streams__iter_entries__iter_attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(streams__iter_entries__iter_attributes__iter_value_bytes);
-          } catch (e) {
-            throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-          }
+          streams__iter_entries__iter_attributes__iter.value = this.decodeText(this.readBytesSlice(streams__iter_entries__iter_attributes__iter_value_length), "utf8", "big_endian");
           streams__iter_entries__iter.attributes.push(streams__iter_entries__iter_attributes__iter);
         }
         streams__iter.entries.push(streams__iter_entries__iter);
@@ -3833,49 +3514,48 @@ export interface LogsBatchV2Output {
 export type LogsBatchV2 = LogsBatchV2Output;
 
 export class LogsBatchV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LogsBatchV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LogsBatchV2Input): void {
     this.writeUint32(1397502464, "big_endian");
     this.writeUint16(1, "big_endian");
-    this.writeUint32(value.records.length, "big_endian");
+    this.writeLength(value.records.length, "uint32", "big_endian");
     for (let value_records__iter_index = 0; value_records__iter_index < value.records.length; value_records__iter_index++) {
       const value_records__iter = value.records[value_records__iter_index];
       const encoder_value_records__iter = new OpaqueLogRecordV2Encoder();
-      const encoded_value_records__iter = encoder_value_records__iter.encode(value_records__iter);
-      for (const byte of encoded_value_records__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_records__iter);
+      encoder_value_records__iter.encodeContent(value_records__iter);
+      this.endNested(encoder_value_records__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LogsBatchV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LogsBatchV2): number {
+  calculateSize(value: LogsBatchV2Input): number {
     let size = 0;
     size += 6; // magic (const) + raw_version (const)
-    // records: array (kind: length_prefixed)
-    for (const item of value.records) {
-      const records_itemEncoder = new OpaqueLogRecordV2Encoder();
-      size += records_itemEncoder.calculateSize(item);
+    {
+      const records_encoder = new OpaqueLogRecordV2Encoder();
+      for (const records_item of value.records) {
+        size += records_encoder.calculateSize(records_item);
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // records length prefix (uint32)
     return size;
   }
 }
 
 export class LogsBatchV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -3884,15 +3564,23 @@ export class LogsBatchV2Decoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.magic = this.readUint32("big_endian");
+    if (value.magic !== 1397502464) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'magic': expected the constant 1397502464, got " + value.magic);
+    }
     value.raw_version = this.readUint16("big_endian");
+    if (value.raw_version !== 1) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'raw_version': expected the constant 1, got " + value.raw_version);
+    }
     value.records = [];
     const records_length = this.readUint32("big_endian");
-    for (let i = 0; i < records_length; i++) {
+    const records_length_checked = this.checkItemCount(records_length, 32);
+    for (let i = 0; i < records_length_checked; i++) {
       let records__iter: any;
       records__iter = {};
       records__iter.value = [];
       const records__iter_value_length = this.readUint32("big_endian");
-      for (let i = 0; i < records__iter_value_length; i++) {
+      const records__iter_value_length_checked = this.checkItemCount(records__iter_value_length, 8);
+      for (let i = 0; i < records__iter_value_length_checked; i++) {
         let records__iter_value__iter: any;
         records__iter_value__iter = this.readUint8();
         records__iter.value.push(records__iter_value__iter);
@@ -3928,39 +3616,37 @@ export interface OpaqueLogRecordV2Output {
 export type OpaqueLogRecordV2 = OpaqueLogRecordV2Output;
 
 export class OpaqueLogRecordV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: OpaqueLogRecordV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
-    this.writeUint32(value.value.length, "big_endian");
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: OpaqueLogRecordV2Input): void {
+    this.writeLength(value.value.length, "uint32", "big_endian");
     for (let value_value__iter_index = 0; value_value__iter_index < value.value.length; value_value__iter_index++) {
       const value_value__iter = value.value[value_value__iter_index];
       this.writeUint8(value_value__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a OpaqueLogRecordV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: OpaqueLogRecordV2): number {
+  calculateSize(value: OpaqueLogRecordV2Input): number {
     let size = 0;
-    // value: bytes (kind: length_prefixed)
     size += value.value.length;
-    size += 4; // length prefix (uint32)
+    size += 4; // value length prefix (uint32)
     return size;
   }
 }
 
 export class OpaqueLogRecordV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -3970,7 +3656,8 @@ export class OpaqueLogRecordV2Decoder extends SeekableBitStreamDecoder {
 
     value.value = [];
     const value_length = this.readUint32("big_endian");
-    for (let i = 0; i < value_length; i++) {
+    const value_length_checked = this.checkItemCount(value_length, 8);
+    for (let i = 0; i < value_length_checked; i++) {
       let value__iter: any;
       value__iter = this.readUint8();
       value.value.push(value__iter);
@@ -4044,63 +3731,62 @@ export interface LogStreamOutput {
 export type LogStream = LogStreamOutput;
 
 export class LogStreamEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LogStreamInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LogStreamInput): void {
     this.writeUint64(value.fingerprint, "big_endian");
-    this.writeUint16(value.labels.length, "big_endian");
+    this.writeLength(value.labels.length, "uint16", "big_endian");
     for (let value_labels__iter_index = 0; value_labels__iter_index < value.labels.length; value_labels__iter_index++) {
       const value_labels__iter = value.labels[value_labels__iter_index];
       const encoder_value_labels__iter = new LabelPairEncoder();
-      const encoded_value_labels__iter = encoder_value_labels__iter.encode(value_labels__iter);
-      for (const byte of encoded_value_labels__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_labels__iter);
+      encoder_value_labels__iter.encodeContent(value_labels__iter);
+      this.endNested(encoder_value_labels__iter);
     }
-    this.writeUint32(value.entries.length, "big_endian");
+    this.writeLength(value.entries.length, "uint32", "big_endian");
     for (let value_entries__iter_index = 0; value_entries__iter_index < value.entries.length; value_entries__iter_index++) {
       const value_entries__iter = value.entries[value_entries__iter_index];
       const encoder_value_entries__iter = new LogEntryEncoder();
-      const encoded_value_entries__iter = encoder_value_entries__iter.encode(value_entries__iter);
-      for (const byte of encoded_value_entries__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_entries__iter);
+      encoder_value_entries__iter.encodeContent(value_entries__iter);
+      this.endNested(encoder_value_entries__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LogStream value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LogStream): number {
+  calculateSize(value: LogStreamInput): number {
     let size = 0;
     size += 8; // fingerprint
-    // labels: array (kind: length_prefixed)
-    for (const item of value.labels) {
-      const labels_itemEncoder = new LabelPairEncoder();
-      size += labels_itemEncoder.calculateSize(item);
+    {
+      const labels_encoder = new LabelPairEncoder();
+      for (const labels_item of value.labels) {
+        size += labels_encoder.calculateSize(labels_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // entries: array (kind: length_prefixed)
-    for (const item of value.entries) {
-      const entries_itemEncoder = new LogEntryEncoder();
-      size += entries_itemEncoder.calculateSize(item);
+    size += 2; // labels length prefix (uint16)
+    {
+      const entries_encoder = new LogEntryEncoder();
+      for (const entries_item of value.entries) {
+        size += entries_encoder.calculateSize(entries_item);
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // entries length prefix (uint32)
     return size;
   }
 }
 
 export class LogStreamDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -4111,58 +3797,36 @@ export class LogStreamDecoder extends SeekableBitStreamDecoder {
     value.fingerprint = this.readUint64("big_endian");
     value.labels = [];
     const labels_length = this.readUint16("big_endian");
-    for (let i = 0; i < labels_length; i++) {
+    const labels_length_checked = this.checkItemCount(labels_length, 24);
+    for (let i = 0; i < labels_length_checked; i++) {
       let labels__iter: any;
       labels__iter = {};
       const labels__iter_key_length = this.readUint8();
-      const labels__iter_key_bytes = this.readBytesSlice(labels__iter_key_length);
-      try {
-        labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.key = this.decodeText(this.readBytesSlice(labels__iter_key_length), "utf8", "big_endian");
       const labels__iter_value_length = this.readUint16("big_endian");
-      const labels__iter_value_bytes = this.readBytesSlice(labels__iter_value_length);
-      try {
-        labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.value = this.decodeText(this.readBytesSlice(labels__iter_value_length), "utf8", "big_endian");
       value.labels.push(labels__iter);
     }
     value.entries = [];
     const entries_length = this.readUint32("big_endian");
-    for (let i = 0; i < entries_length; i++) {
+    const entries_length_checked = this.checkItemCount(entries_length, 120);
+    for (let i = 0; i < entries_length_checked; i++) {
       let entries__iter: any;
       entries__iter = {};
       entries__iter.ts_unix_nano = this.readUint64("big_endian");
       entries__iter.severity = this.readUint8();
       const entries__iter_body_length = this.readUint32("big_endian");
-      const entries__iter_body_bytes = this.readBytesSlice(entries__iter_body_length);
-      try {
-        entries__iter.body = new TextDecoder("utf-8", { fatal: true }).decode(entries__iter_body_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      entries__iter.body = this.decodeText(this.readBytesSlice(entries__iter_body_length), "utf8", "big_endian");
       entries__iter.attributes = [];
       const entries__iter_attributes_length = this.readUint16("big_endian");
-      for (let i = 0; i < entries__iter_attributes_length; i++) {
+      const entries__iter_attributes_length_checked = this.checkItemCount(entries__iter_attributes_length, 24);
+      for (let i = 0; i < entries__iter_attributes_length_checked; i++) {
         let entries__iter_attributes__iter: any;
         entries__iter_attributes__iter = {};
         const entries__iter_attributes__iter_key_length = this.readUint8();
-        const entries__iter_attributes__iter_key_bytes = this.readBytesSlice(entries__iter_attributes__iter_key_length);
-        try {
-          entries__iter_attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(entries__iter_attributes__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        entries__iter_attributes__iter.key = this.decodeText(this.readBytesSlice(entries__iter_attributes__iter_key_length), "utf8", "big_endian");
         const entries__iter_attributes__iter_value_length = this.readUint16("big_endian");
-        const entries__iter_attributes__iter_value_bytes = this.readBytesSlice(entries__iter_attributes__iter_value_length);
-        try {
-          entries__iter_attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(entries__iter_attributes__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        entries__iter_attributes__iter.value = this.decodeText(this.readBytesSlice(entries__iter_attributes__iter_value_length), "utf8", "big_endian");
         entries__iter.attributes.push(entries__iter_attributes__iter);
       }
       value.entries.push(entries__iter);
@@ -4238,56 +3902,55 @@ export interface LogEntryOutput {
 export type LogEntry = LogEntryOutput;
 
 export class LogEntryEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LogEntryInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LogEntryInput): void {
     this.writeUint64(value.ts_unix_nano, "big_endian");
     this.writeUint8(value.severity);
-    const value_body_bytes = new TextEncoder().encode(value.body);
-    this.writeUint32(value_body_bytes.length, "big_endian");
+    const value_body_bytes = new globalThis.TextEncoder().encode(value.body);
+    this.writeLength(value_body_bytes.length, "uint32", "big_endian");
     for (const byte of value_body_bytes) {
       this.writeUint8(byte);
     }
-    this.writeUint16(value.attributes.length, "big_endian");
+    this.writeLength(value.attributes.length, "uint16", "big_endian");
     for (let value_attributes__iter_index = 0; value_attributes__iter_index < value.attributes.length; value_attributes__iter_index++) {
       const value_attributes__iter = value.attributes[value_attributes__iter_index];
       const encoder_value_attributes__iter = new LabelPairEncoder();
-      const encoded_value_attributes__iter = encoder_value_attributes__iter.encode(value_attributes__iter);
-      for (const byte of encoded_value_attributes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_attributes__iter);
+      encoder_value_attributes__iter.encodeContent(value_attributes__iter);
+      this.endNested(encoder_value_attributes__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LogEntry value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LogEntry): number {
+  calculateSize(value: LogEntryInput): number {
     let size = 0;
     size += 9; // ts_unix_nano + severity
-    // body: string (utf8)
-    size += new TextEncoder().encode(value.body).length;
-    // attributes: array (kind: length_prefixed)
-    for (const item of value.attributes) {
-      const attributes_itemEncoder = new LabelPairEncoder();
-      size += attributes_itemEncoder.calculateSize(item);
+    size += new globalThis.TextEncoder().encode(value.body).length;
+    size += 4; // body length prefix (uint32)
+    {
+      const attributes_encoder = new LabelPairEncoder();
+      for (const attributes_item of value.attributes) {
+        size += attributes_encoder.calculateSize(attributes_item);
+      }
     }
-    size += 2; // length prefix (uint16)
+    size += 2; // attributes length prefix (uint16)
     return size;
   }
 }
 
 export class LogEntryDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -4298,31 +3961,17 @@ export class LogEntryDecoder extends SeekableBitStreamDecoder {
     value.ts_unix_nano = this.readUint64("big_endian");
     value.severity = this.readUint8();
     const body_length = this.readUint32("big_endian");
-    const body_bytes = this.readBytesSlice(body_length);
-    try {
-      value.body = new TextDecoder("utf-8", { fatal: true }).decode(body_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.body = this.decodeText(this.readBytesSlice(body_length), "utf8", "big_endian");
     value.attributes = [];
     const attributes_length = this.readUint16("big_endian");
-    for (let i = 0; i < attributes_length; i++) {
+    const attributes_length_checked = this.checkItemCount(attributes_length, 24);
+    for (let i = 0; i < attributes_length_checked; i++) {
       let attributes__iter: any;
       attributes__iter = {};
       const attributes__iter_key_length = this.readUint8();
-      const attributes__iter_key_bytes = this.readBytesSlice(attributes__iter_key_length);
-      try {
-        attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.key = this.decodeText(this.readBytesSlice(attributes__iter_key_length), "utf8", "big_endian");
       const attributes__iter_value_length = this.readUint16("big_endian");
-      const attributes__iter_value_bytes = this.readBytesSlice(attributes__iter_value_length);
-      try {
-        attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.value = this.decodeText(this.readBytesSlice(attributes__iter_value_length), "utf8", "big_endian");
       value.attributes.push(attributes__iter);
     }
     return value;
@@ -4404,76 +4053,75 @@ export interface TracesBatchOutput {
 export type TracesBatch = TracesBatchOutput;
 
 export class TracesBatchEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: TracesBatchInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
-    this.writeUint16(value.resources.length, "big_endian");
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: TracesBatchInput): void {
+    this.writeLength(value.resources.length, "uint16", "big_endian");
     for (let value_resources__iter_index = 0; value_resources__iter_index < value.resources.length; value_resources__iter_index++) {
       const value_resources__iter = value.resources[value_resources__iter_index];
       const encoder_value_resources__iter = new ResourceEntryEncoder();
-      const encoded_value_resources__iter = encoder_value_resources__iter.encode(value_resources__iter);
-      for (const byte of encoded_value_resources__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_resources__iter);
+      encoder_value_resources__iter.encodeContent(value_resources__iter);
+      this.endNested(encoder_value_resources__iter);
     }
-    this.writeUint16(value.scopes.length, "big_endian");
+    this.writeLength(value.scopes.length, "uint16", "big_endian");
     for (let value_scopes__iter_index = 0; value_scopes__iter_index < value.scopes.length; value_scopes__iter_index++) {
       const value_scopes__iter = value.scopes[value_scopes__iter_index];
       const encoder_value_scopes__iter = new ScopeEntryEncoder();
-      const encoded_value_scopes__iter = encoder_value_scopes__iter.encode(value_scopes__iter);
-      for (const byte of encoded_value_scopes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_scopes__iter);
+      encoder_value_scopes__iter.encodeContent(value_scopes__iter);
+      this.endNested(encoder_value_scopes__iter);
     }
-    this.writeUint32(value.spans.length, "big_endian");
+    this.writeLength(value.spans.length, "uint32", "big_endian");
     for (let value_spans__iter_index = 0; value_spans__iter_index < value.spans.length; value_spans__iter_index++) {
       const value_spans__iter = value.spans[value_spans__iter_index];
       const encoder_value_spans__iter = new SpanEncoder();
-      const encoded_value_spans__iter = encoder_value_spans__iter.encode(value_spans__iter);
-      for (const byte of encoded_value_spans__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_spans__iter);
+      encoder_value_spans__iter.encodeContent(value_spans__iter);
+      this.endNested(encoder_value_spans__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a TracesBatch value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: TracesBatch): number {
+  calculateSize(value: TracesBatchInput): number {
     let size = 0;
-    // resources: array (kind: length_prefixed)
-    for (const item of value.resources) {
-      const resources_itemEncoder = new ResourceEntryEncoder();
-      size += resources_itemEncoder.calculateSize(item);
+    {
+      const resources_encoder = new ResourceEntryEncoder();
+      for (const resources_item of value.resources) {
+        size += resources_encoder.calculateSize(resources_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // scopes: array (kind: length_prefixed)
-    for (const item of value.scopes) {
-      const scopes_itemEncoder = new ScopeEntryEncoder();
-      size += scopes_itemEncoder.calculateSize(item);
+    size += 2; // resources length prefix (uint16)
+    {
+      const scopes_encoder = new ScopeEntryEncoder();
+      for (const scopes_item of value.scopes) {
+        size += scopes_encoder.calculateSize(scopes_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // spans: array (kind: length_prefixed)
-    for (const item of value.spans) {
-      const spans_itemEncoder = new SpanEncoder();
-      size += spans_itemEncoder.calculateSize(item);
+    size += 2; // scopes length prefix (uint16)
+    {
+      const spans_encoder = new SpanEncoder();
+      for (const spans_item of value.spans) {
+        size += spans_encoder.calculateSize(spans_item);
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // spans length prefix (uint32)
     return size;
   }
 }
 
 export class TracesBatchDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -4483,52 +4131,40 @@ export class TracesBatchDecoder extends SeekableBitStreamDecoder {
 
     value.resources = [];
     const resources_length = this.readUint16("big_endian");
-    for (let i = 0; i < resources_length; i++) {
+    const resources_length_checked = this.checkItemCount(resources_length, 16);
+    for (let i = 0; i < resources_length_checked; i++) {
       let resources__iter: any;
       resources__iter = {};
       resources__iter.labels = [];
       const resources__iter_labels_length = this.readUint16("big_endian");
-      for (let i = 0; i < resources__iter_labels_length; i++) {
+      const resources__iter_labels_length_checked = this.checkItemCount(resources__iter_labels_length, 24);
+      for (let i = 0; i < resources__iter_labels_length_checked; i++) {
         let resources__iter_labels__iter: any;
         resources__iter_labels__iter = {};
         const resources__iter_labels__iter_key_length = this.readUint8();
-        const resources__iter_labels__iter_key_bytes = this.readBytesSlice(resources__iter_labels__iter_key_length);
-        try {
-          resources__iter_labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(resources__iter_labels__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        resources__iter_labels__iter.key = this.decodeText(this.readBytesSlice(resources__iter_labels__iter_key_length), "utf8", "big_endian");
         const resources__iter_labels__iter_value_length = this.readUint16("big_endian");
-        const resources__iter_labels__iter_value_bytes = this.readBytesSlice(resources__iter_labels__iter_value_length);
-        try {
-          resources__iter_labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(resources__iter_labels__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        resources__iter_labels__iter.value = this.decodeText(this.readBytesSlice(resources__iter_labels__iter_value_length), "utf8", "big_endian");
         resources__iter.labels.push(resources__iter_labels__iter);
       }
       value.resources.push(resources__iter);
     }
     value.scopes = [];
     const scopes_length = this.readUint16("big_endian");
-    for (let i = 0; i < scopes_length; i++) {
+    const scopes_length_checked = this.checkItemCount(scopes_length, 16);
+    for (let i = 0; i < scopes_length_checked; i++) {
       let scopes__iter: any;
       scopes__iter = {};
       const scopes__iter_name_length = this.readUint8();
-      const scopes__iter_name_bytes = this.readBytesSlice(scopes__iter_name_length);
-      try {
-        scopes__iter.name = new TextDecoder("utf-8", { fatal: true }).decode(scopes__iter_name_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      scopes__iter.name = this.decodeText(this.readBytesSlice(scopes__iter_name_length), "utf8", "big_endian");
       const scopes__iter_version_length = this.readUint8();
-      const scopes__iter_version_bytes = this.readBytesSlice(scopes__iter_version_length);
-      scopes__iter.version = String.fromCharCode(...scopes__iter_version_bytes);
+      scopes__iter.version = this.decodeText(this.readBytesSlice(scopes__iter_version_length), "ascii", "big_endian");
       value.scopes.push(scopes__iter);
     }
     value.spans = [];
     const spans_length = this.readUint32("big_endian");
-    for (let i = 0; i < spans_length; i++) {
+    const spans_length_checked = this.checkItemCount(spans_length, 448);
+    for (let i = 0; i < spans_length_checked; i++) {
       let spans__iter: any;
       spans__iter = {};
       spans__iter.resource_idx = this.readUint16("big_endian");
@@ -4555,83 +4191,52 @@ export class TracesBatchDecoder extends SeekableBitStreamDecoder {
         }
       }
       const spans__iter_name_length = this.readUint16("big_endian");
-      const spans__iter_name_bytes = this.readBytesSlice(spans__iter_name_length);
-      try {
-        spans__iter.name = new TextDecoder("utf-8", { fatal: true }).decode(spans__iter_name_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      spans__iter.name = this.decodeText(this.readBytesSlice(spans__iter_name_length), "utf8", "big_endian");
       spans__iter.kind = this.readUint8();
       spans__iter.start_unix_nano = this.readUint64("big_endian");
       spans__iter.end_unix_nano = this.readUint64("big_endian");
       spans__iter.status_code = this.readUint8();
       const spans__iter_status_message_length = this.readUint16("big_endian");
-      const spans__iter_status_message_bytes = this.readBytesSlice(spans__iter_status_message_length);
-      try {
-        spans__iter.status_message = new TextDecoder("utf-8", { fatal: true }).decode(spans__iter_status_message_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      spans__iter.status_message = this.decodeText(this.readBytesSlice(spans__iter_status_message_length), "utf8", "big_endian");
       spans__iter.attributes = [];
       const spans__iter_attributes_length = this.readUint16("big_endian");
-      for (let i = 0; i < spans__iter_attributes_length; i++) {
+      const spans__iter_attributes_length_checked = this.checkItemCount(spans__iter_attributes_length, 24);
+      for (let i = 0; i < spans__iter_attributes_length_checked; i++) {
         let spans__iter_attributes__iter: any;
         spans__iter_attributes__iter = {};
         const spans__iter_attributes__iter_key_length = this.readUint8();
-        const spans__iter_attributes__iter_key_bytes = this.readBytesSlice(spans__iter_attributes__iter_key_length);
-        try {
-          spans__iter_attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(spans__iter_attributes__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        spans__iter_attributes__iter.key = this.decodeText(this.readBytesSlice(spans__iter_attributes__iter_key_length), "utf8", "big_endian");
         const spans__iter_attributes__iter_value_length = this.readUint16("big_endian");
-        const spans__iter_attributes__iter_value_bytes = this.readBytesSlice(spans__iter_attributes__iter_value_length);
-        try {
-          spans__iter_attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(spans__iter_attributes__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        spans__iter_attributes__iter.value = this.decodeText(this.readBytesSlice(spans__iter_attributes__iter_value_length), "utf8", "big_endian");
         spans__iter.attributes.push(spans__iter_attributes__iter);
       }
       spans__iter.events = [];
       const spans__iter_events_length = this.readUint16("big_endian");
-      for (let i = 0; i < spans__iter_events_length; i++) {
+      const spans__iter_events_length_checked = this.checkItemCount(spans__iter_events_length, 88);
+      for (let i = 0; i < spans__iter_events_length_checked; i++) {
         let spans__iter_events__iter: any;
         spans__iter_events__iter = {};
         spans__iter_events__iter.ts_unix_nano = this.readUint64("big_endian");
         const spans__iter_events__iter_name_length = this.readUint16("big_endian");
-        const spans__iter_events__iter_name_bytes = this.readBytesSlice(spans__iter_events__iter_name_length);
-        try {
-          spans__iter_events__iter.name = new TextDecoder("utf-8", { fatal: true }).decode(spans__iter_events__iter_name_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        spans__iter_events__iter.name = this.decodeText(this.readBytesSlice(spans__iter_events__iter_name_length), "utf8", "big_endian");
         spans__iter_events__iter.attributes = [];
         const spans__iter_events__iter_attributes_length = this.readUint8();
-        for (let i = 0; i < spans__iter_events__iter_attributes_length; i++) {
+        const spans__iter_events__iter_attributes_length_checked = this.checkItemCount(spans__iter_events__iter_attributes_length, 24);
+        for (let i = 0; i < spans__iter_events__iter_attributes_length_checked; i++) {
           let spans__iter_events__iter_attributes__iter: any;
           spans__iter_events__iter_attributes__iter = {};
           const spans__iter_events__iter_attributes__iter_key_length = this.readUint8();
-          const spans__iter_events__iter_attributes__iter_key_bytes = this.readBytesSlice(spans__iter_events__iter_attributes__iter_key_length);
-          try {
-            spans__iter_events__iter_attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(spans__iter_events__iter_attributes__iter_key_bytes);
-          } catch (e) {
-            throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-          }
+          spans__iter_events__iter_attributes__iter.key = this.decodeText(this.readBytesSlice(spans__iter_events__iter_attributes__iter_key_length), "utf8", "big_endian");
           const spans__iter_events__iter_attributes__iter_value_length = this.readUint16("big_endian");
-          const spans__iter_events__iter_attributes__iter_value_bytes = this.readBytesSlice(spans__iter_events__iter_attributes__iter_value_length);
-          try {
-            spans__iter_events__iter_attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(spans__iter_events__iter_attributes__iter_value_bytes);
-          } catch (e) {
-            throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-          }
+          spans__iter_events__iter_attributes__iter.value = this.decodeText(this.readBytesSlice(spans__iter_events__iter_attributes__iter_value_length), "utf8", "big_endian");
           spans__iter_events__iter.attributes.push(spans__iter_events__iter_attributes__iter);
         }
         spans__iter.events.push(spans__iter_events__iter);
       }
       spans__iter.links = [];
       const spans__iter_links_length = this.readUint8();
-      for (let i = 0; i < spans__iter_links_length; i++) {
+      const spans__iter_links_length_checked = this.checkItemCount(spans__iter_links_length, 200);
+      for (let i = 0; i < spans__iter_links_length_checked; i++) {
         let spans__iter_links__iter: any;
         spans__iter_links__iter = {};
         spans__iter_links__iter.trace_id = [];
@@ -4648,23 +4253,14 @@ export class TracesBatchDecoder extends SeekableBitStreamDecoder {
         }
         spans__iter_links__iter.attributes = [];
         const spans__iter_links__iter_attributes_length = this.readUint8();
-        for (let i = 0; i < spans__iter_links__iter_attributes_length; i++) {
+        const spans__iter_links__iter_attributes_length_checked = this.checkItemCount(spans__iter_links__iter_attributes_length, 24);
+        for (let i = 0; i < spans__iter_links__iter_attributes_length_checked; i++) {
           let spans__iter_links__iter_attributes__iter: any;
           spans__iter_links__iter_attributes__iter = {};
           const spans__iter_links__iter_attributes__iter_key_length = this.readUint8();
-          const spans__iter_links__iter_attributes__iter_key_bytes = this.readBytesSlice(spans__iter_links__iter_attributes__iter_key_length);
-          try {
-            spans__iter_links__iter_attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(spans__iter_links__iter_attributes__iter_key_bytes);
-          } catch (e) {
-            throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-          }
+          spans__iter_links__iter_attributes__iter.key = this.decodeText(this.readBytesSlice(spans__iter_links__iter_attributes__iter_key_length), "utf8", "big_endian");
           const spans__iter_links__iter_attributes__iter_value_length = this.readUint16("big_endian");
-          const spans__iter_links__iter_attributes__iter_value_bytes = this.readBytesSlice(spans__iter_links__iter_attributes__iter_value_length);
-          try {
-            spans__iter_links__iter_attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(spans__iter_links__iter_attributes__iter_value_bytes);
-          } catch (e) {
-            throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-          }
+          spans__iter_links__iter_attributes__iter.value = this.decodeText(this.readBytesSlice(spans__iter_links__iter_attributes__iter_value_length), "utf8", "big_endian");
           spans__iter_links__iter.attributes.push(spans__iter_links__iter_attributes__iter);
         }
         spans__iter.links.push(spans__iter_links__iter);
@@ -4704,46 +4300,45 @@ export interface ResourceEntryOutput {
 export type ResourceEntry = ResourceEntryOutput;
 
 export class ResourceEntryEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: ResourceEntryInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
-    this.writeUint16(value.labels.length, "big_endian");
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: ResourceEntryInput): void {
+    this.writeLength(value.labels.length, "uint16", "big_endian");
     for (let value_labels__iter_index = 0; value_labels__iter_index < value.labels.length; value_labels__iter_index++) {
       const value_labels__iter = value.labels[value_labels__iter_index];
       const encoder_value_labels__iter = new LabelPairEncoder();
-      const encoded_value_labels__iter = encoder_value_labels__iter.encode(value_labels__iter);
-      for (const byte of encoded_value_labels__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_labels__iter);
+      encoder_value_labels__iter.encodeContent(value_labels__iter);
+      this.endNested(encoder_value_labels__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a ResourceEntry value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: ResourceEntry): number {
+  calculateSize(value: ResourceEntryInput): number {
     let size = 0;
-    // labels: array (kind: length_prefixed)
-    for (const item of value.labels) {
-      const labels_itemEncoder = new LabelPairEncoder();
-      size += labels_itemEncoder.calculateSize(item);
+    {
+      const labels_encoder = new LabelPairEncoder();
+      for (const labels_item of value.labels) {
+        size += labels_encoder.calculateSize(labels_item);
+      }
     }
-    size += 2; // length prefix (uint16)
+    size += 2; // labels length prefix (uint16)
     return size;
   }
 }
 
 export class ResourceEntryDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -4753,23 +4348,14 @@ export class ResourceEntryDecoder extends SeekableBitStreamDecoder {
 
     value.labels = [];
     const labels_length = this.readUint16("big_endian");
-    for (let i = 0; i < labels_length; i++) {
+    const labels_length_checked = this.checkItemCount(labels_length, 24);
+    for (let i = 0; i < labels_length_checked; i++) {
       let labels__iter: any;
       labels__iter = {};
       const labels__iter_key_length = this.readUint8();
-      const labels__iter_key_bytes = this.readBytesSlice(labels__iter_key_length);
-      try {
-        labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.key = this.decodeText(this.readBytesSlice(labels__iter_key_length), "utf8", "big_endian");
       const labels__iter_value_length = this.readUint16("big_endian");
-      const labels__iter_value_bytes = this.readBytesSlice(labels__iter_value_length);
-      try {
-        labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.value = this.decodeText(this.readBytesSlice(labels__iter_value_length), "utf8", "big_endian");
       value.labels.push(labels__iter);
     }
     return value;
@@ -4809,45 +4395,44 @@ export interface ScopeEntryOutput {
 export type ScopeEntry = ScopeEntryOutput;
 
 export class ScopeEntryEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: ScopeEntryInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
-    const value_name_bytes = new TextEncoder().encode(value.name);
-    this.writeUint8(value_name_bytes.length);
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: ScopeEntryInput): void {
+    const value_name_bytes = new globalThis.TextEncoder().encode(value.name);
+    this.writeLength(value_name_bytes.length, "uint8", "big_endian");
     for (const byte of value_name_bytes) {
       this.writeUint8(byte);
     }
     const value_version_bytes = Array.from(value.version, c => c.charCodeAt(0));
-    this.writeUint8(value_version_bytes.length);
+    this.writeLength(value_version_bytes.length, "uint8", "big_endian");
     for (const byte of value_version_bytes) {
       this.writeUint8(byte);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a ScopeEntry value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: ScopeEntry): number {
+  calculateSize(value: ScopeEntryInput): number {
     let size = 0;
-    // name: string (utf8)
-    size += new TextEncoder().encode(value.name).length;
-    // version: string (ascii)
+    size += new globalThis.TextEncoder().encode(value.name).length;
+    size += 1; // name length prefix (uint8)
     size += value.version.length;
+    size += 1; // version length prefix (uint8)
     return size;
   }
 }
 
 export class ScopeEntryDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -4856,15 +4441,9 @@ export class ScopeEntryDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     const name_length = this.readUint8();
-    const name_bytes = this.readBytesSlice(name_length);
-    try {
-      value.name = new TextDecoder("utf-8", { fatal: true }).decode(name_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.name = this.decodeText(this.readBytesSlice(name_length), "utf8", "big_endian");
     const version_length = this.readUint8();
-    const version_bytes = this.readBytesSlice(version_length);
-    value.version = String.fromCharCode(...version_bytes);
+    value.version = this.decodeText(this.readBytesSlice(version_length), "ascii", "big_endian");
     return value;
   }
 }
@@ -5058,16 +4637,17 @@ export interface SpanOutput {
 export type Span = SpanOutput;
 
 export class SpanEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: SpanInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: SpanInput): void {
     this.writeUint16(value.resource_idx, "big_endian");
     this.writeUint16(value.scope_idx, "big_endian");
     // Validate fixed-length array
@@ -5099,8 +4679,8 @@ export class SpanEncoder extends BitStreamEncoder {
         this.writeUint8(value_parent_span_id__iter);
       }
     }
-    const value_name_bytes = new TextEncoder().encode(value.name);
-    this.writeUint16(value_name_bytes.length, "big_endian");
+    const value_name_bytes = new globalThis.TextEncoder().encode(value.name);
+    this.writeLength(value_name_bytes.length, "uint16", "big_endian");
     for (const byte of value_name_bytes) {
       this.writeUint8(byte);
     }
@@ -5108,87 +4688,80 @@ export class SpanEncoder extends BitStreamEncoder {
     this.writeUint64(value.start_unix_nano, "big_endian");
     this.writeUint64(value.end_unix_nano, "big_endian");
     this.writeUint8(value.status_code);
-    const value_status_message_bytes = new TextEncoder().encode(value.status_message);
-    this.writeUint16(value_status_message_bytes.length, "big_endian");
+    const value_status_message_bytes = new globalThis.TextEncoder().encode(value.status_message);
+    this.writeLength(value_status_message_bytes.length, "uint16", "big_endian");
     for (const byte of value_status_message_bytes) {
       this.writeUint8(byte);
     }
-    this.writeUint16(value.attributes.length, "big_endian");
+    this.writeLength(value.attributes.length, "uint16", "big_endian");
     for (let value_attributes__iter_index = 0; value_attributes__iter_index < value.attributes.length; value_attributes__iter_index++) {
       const value_attributes__iter = value.attributes[value_attributes__iter_index];
       const encoder_value_attributes__iter = new LabelPairEncoder();
-      const encoded_value_attributes__iter = encoder_value_attributes__iter.encode(value_attributes__iter);
-      for (const byte of encoded_value_attributes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_attributes__iter);
+      encoder_value_attributes__iter.encodeContent(value_attributes__iter);
+      this.endNested(encoder_value_attributes__iter);
     }
-    this.writeUint16(value.events.length, "big_endian");
+    this.writeLength(value.events.length, "uint16", "big_endian");
     for (let value_events__iter_index = 0; value_events__iter_index < value.events.length; value_events__iter_index++) {
       const value_events__iter = value.events[value_events__iter_index];
       const encoder_value_events__iter = new SpanEventEncoder();
-      const encoded_value_events__iter = encoder_value_events__iter.encode(value_events__iter);
-      for (const byte of encoded_value_events__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_events__iter);
+      encoder_value_events__iter.encodeContent(value_events__iter);
+      this.endNested(encoder_value_events__iter);
     }
-    this.writeUint8(value.links.length);
+    this.writeLength(value.links.length, "uint8", "big_endian");
     for (let value_links__iter_index = 0; value_links__iter_index < value.links.length; value_links__iter_index++) {
       const value_links__iter = value.links[value_links__iter_index];
       const encoder_value_links__iter = new SpanLinkEncoder();
-      const encoded_value_links__iter = encoder_value_links__iter.encode(value_links__iter);
-      for (const byte of encoded_value_links__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_links__iter);
+      encoder_value_links__iter.encodeContent(value_links__iter);
+      this.endNested(encoder_value_links__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a Span value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: Span): number {
+  calculateSize(value: SpanInput): number {
     let size = 0;
     size += 4; // resource_idx + scope_idx
-    // trace_id: bytes (kind: fixed)
     size += value.trace_id.length;
-    // span_id: bytes (kind: fixed)
     size += value.span_id.length;
-    // parent_span_id: optional (presence: uint8)
     size += 1; // parent_span_id presence indicator
     if (value.parent_span_id !== undefined && value.parent_span_id !== null) {
-      // parent_span_id: bytes (kind: fixed)
       size += value.parent_span_id.length;
     }
-    // name: string (utf8)
-    size += new TextEncoder().encode(value.name).length;
-    size += 18; // kind + start_unix_nano + end_unix_nano + status_code
-    // status_message: string (utf8)
-    size += new TextEncoder().encode(value.status_message).length;
-    // attributes: array (kind: length_prefixed)
-    for (const item of value.attributes) {
-      const attributes_itemEncoder = new LabelPairEncoder();
-      size += attributes_itemEncoder.calculateSize(item);
+    size += new globalThis.TextEncoder().encode(value.name).length;
+    size += 20; // name length prefix (uint16) + kind + start_unix_nano + end_unix_nano + status_code
+    size += new globalThis.TextEncoder().encode(value.status_message).length;
+    size += 2; // status_message length prefix (uint16)
+    {
+      const attributes_encoder = new LabelPairEncoder();
+      for (const attributes_item of value.attributes) {
+        size += attributes_encoder.calculateSize(attributes_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // events: array (kind: length_prefixed)
-    for (const item of value.events) {
-      const events_itemEncoder = new SpanEventEncoder();
-      size += events_itemEncoder.calculateSize(item);
+    size += 2; // attributes length prefix (uint16)
+    {
+      const events_encoder = new SpanEventEncoder();
+      for (const events_item of value.events) {
+        size += events_encoder.calculateSize(events_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // links: array (kind: length_prefixed)
-    for (const item of value.links) {
-      const links_itemEncoder = new SpanLinkEncoder();
-      size += links_itemEncoder.calculateSize(item);
+    size += 2; // events length prefix (uint16)
+    {
+      const links_encoder = new SpanLinkEncoder();
+      for (const links_item of value.links) {
+        size += links_encoder.calculateSize(links_item);
+      }
     }
-    size += 1; // length prefix (uint8)
+    size += 1; // links length prefix (uint8)
     return size;
   }
 }
 
 export class SpanDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -5220,83 +4793,52 @@ export class SpanDecoder extends SeekableBitStreamDecoder {
       }
     }
     const name_length = this.readUint16("big_endian");
-    const name_bytes = this.readBytesSlice(name_length);
-    try {
-      value.name = new TextDecoder("utf-8", { fatal: true }).decode(name_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.name = this.decodeText(this.readBytesSlice(name_length), "utf8", "big_endian");
     value.kind = this.readUint8();
     value.start_unix_nano = this.readUint64("big_endian");
     value.end_unix_nano = this.readUint64("big_endian");
     value.status_code = this.readUint8();
     const status_message_length = this.readUint16("big_endian");
-    const status_message_bytes = this.readBytesSlice(status_message_length);
-    try {
-      value.status_message = new TextDecoder("utf-8", { fatal: true }).decode(status_message_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.status_message = this.decodeText(this.readBytesSlice(status_message_length), "utf8", "big_endian");
     value.attributes = [];
     const attributes_length = this.readUint16("big_endian");
-    for (let i = 0; i < attributes_length; i++) {
+    const attributes_length_checked = this.checkItemCount(attributes_length, 24);
+    for (let i = 0; i < attributes_length_checked; i++) {
       let attributes__iter: any;
       attributes__iter = {};
       const attributes__iter_key_length = this.readUint8();
-      const attributes__iter_key_bytes = this.readBytesSlice(attributes__iter_key_length);
-      try {
-        attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.key = this.decodeText(this.readBytesSlice(attributes__iter_key_length), "utf8", "big_endian");
       const attributes__iter_value_length = this.readUint16("big_endian");
-      const attributes__iter_value_bytes = this.readBytesSlice(attributes__iter_value_length);
-      try {
-        attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.value = this.decodeText(this.readBytesSlice(attributes__iter_value_length), "utf8", "big_endian");
       value.attributes.push(attributes__iter);
     }
     value.events = [];
     const events_length = this.readUint16("big_endian");
-    for (let i = 0; i < events_length; i++) {
+    const events_length_checked = this.checkItemCount(events_length, 88);
+    for (let i = 0; i < events_length_checked; i++) {
       let events__iter: any;
       events__iter = {};
       events__iter.ts_unix_nano = this.readUint64("big_endian");
       const events__iter_name_length = this.readUint16("big_endian");
-      const events__iter_name_bytes = this.readBytesSlice(events__iter_name_length);
-      try {
-        events__iter.name = new TextDecoder("utf-8", { fatal: true }).decode(events__iter_name_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      events__iter.name = this.decodeText(this.readBytesSlice(events__iter_name_length), "utf8", "big_endian");
       events__iter.attributes = [];
       const events__iter_attributes_length = this.readUint8();
-      for (let i = 0; i < events__iter_attributes_length; i++) {
+      const events__iter_attributes_length_checked = this.checkItemCount(events__iter_attributes_length, 24);
+      for (let i = 0; i < events__iter_attributes_length_checked; i++) {
         let events__iter_attributes__iter: any;
         events__iter_attributes__iter = {};
         const events__iter_attributes__iter_key_length = this.readUint8();
-        const events__iter_attributes__iter_key_bytes = this.readBytesSlice(events__iter_attributes__iter_key_length);
-        try {
-          events__iter_attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(events__iter_attributes__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        events__iter_attributes__iter.key = this.decodeText(this.readBytesSlice(events__iter_attributes__iter_key_length), "utf8", "big_endian");
         const events__iter_attributes__iter_value_length = this.readUint16("big_endian");
-        const events__iter_attributes__iter_value_bytes = this.readBytesSlice(events__iter_attributes__iter_value_length);
-        try {
-          events__iter_attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(events__iter_attributes__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        events__iter_attributes__iter.value = this.decodeText(this.readBytesSlice(events__iter_attributes__iter_value_length), "utf8", "big_endian");
         events__iter.attributes.push(events__iter_attributes__iter);
       }
       value.events.push(events__iter);
     }
     value.links = [];
     const links_length = this.readUint8();
-    for (let i = 0; i < links_length; i++) {
+    const links_length_checked = this.checkItemCount(links_length, 200);
+    for (let i = 0; i < links_length_checked; i++) {
       let links__iter: any;
       links__iter = {};
       links__iter.trace_id = [];
@@ -5313,23 +4855,14 @@ export class SpanDecoder extends SeekableBitStreamDecoder {
       }
       links__iter.attributes = [];
       const links__iter_attributes_length = this.readUint8();
-      for (let i = 0; i < links__iter_attributes_length; i++) {
+      const links__iter_attributes_length_checked = this.checkItemCount(links__iter_attributes_length, 24);
+      for (let i = 0; i < links__iter_attributes_length_checked; i++) {
         let links__iter_attributes__iter: any;
         links__iter_attributes__iter = {};
         const links__iter_attributes__iter_key_length = this.readUint8();
-        const links__iter_attributes__iter_key_bytes = this.readBytesSlice(links__iter_attributes__iter_key_length);
-        try {
-          links__iter_attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(links__iter_attributes__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        links__iter_attributes__iter.key = this.decodeText(this.readBytesSlice(links__iter_attributes__iter_key_length), "utf8", "big_endian");
         const links__iter_attributes__iter_value_length = this.readUint16("big_endian");
-        const links__iter_attributes__iter_value_bytes = this.readBytesSlice(links__iter_attributes__iter_value_length);
-        try {
-          links__iter_attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(links__iter_attributes__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        links__iter_attributes__iter.value = this.decodeText(this.readBytesSlice(links__iter_attributes__iter_value_length), "utf8", "big_endian");
         links__iter.attributes.push(links__iter_attributes__iter);
       }
       value.links.push(links__iter);
@@ -5389,55 +4922,54 @@ export interface SpanEventOutput {
 export type SpanEvent = SpanEventOutput;
 
 export class SpanEventEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: SpanEventInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: SpanEventInput): void {
     this.writeUint64(value.ts_unix_nano, "big_endian");
-    const value_name_bytes = new TextEncoder().encode(value.name);
-    this.writeUint16(value_name_bytes.length, "big_endian");
+    const value_name_bytes = new globalThis.TextEncoder().encode(value.name);
+    this.writeLength(value_name_bytes.length, "uint16", "big_endian");
     for (const byte of value_name_bytes) {
       this.writeUint8(byte);
     }
-    this.writeUint8(value.attributes.length);
+    this.writeLength(value.attributes.length, "uint8", "big_endian");
     for (let value_attributes__iter_index = 0; value_attributes__iter_index < value.attributes.length; value_attributes__iter_index++) {
       const value_attributes__iter = value.attributes[value_attributes__iter_index];
       const encoder_value_attributes__iter = new LabelPairEncoder();
-      const encoded_value_attributes__iter = encoder_value_attributes__iter.encode(value_attributes__iter);
-      for (const byte of encoded_value_attributes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_attributes__iter);
+      encoder_value_attributes__iter.encodeContent(value_attributes__iter);
+      this.endNested(encoder_value_attributes__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a SpanEvent value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: SpanEvent): number {
+  calculateSize(value: SpanEventInput): number {
     let size = 0;
     size += 8; // ts_unix_nano
-    // name: string (utf8)
-    size += new TextEncoder().encode(value.name).length;
-    // attributes: array (kind: length_prefixed)
-    for (const item of value.attributes) {
-      const attributes_itemEncoder = new LabelPairEncoder();
-      size += attributes_itemEncoder.calculateSize(item);
+    size += new globalThis.TextEncoder().encode(value.name).length;
+    size += 2; // name length prefix (uint16)
+    {
+      const attributes_encoder = new LabelPairEncoder();
+      for (const attributes_item of value.attributes) {
+        size += attributes_encoder.calculateSize(attributes_item);
+      }
     }
-    size += 1; // length prefix (uint8)
+    size += 1; // attributes length prefix (uint8)
     return size;
   }
 }
 
 export class SpanEventDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -5447,31 +4979,17 @@ export class SpanEventDecoder extends SeekableBitStreamDecoder {
 
     value.ts_unix_nano = this.readUint64("big_endian");
     const name_length = this.readUint16("big_endian");
-    const name_bytes = this.readBytesSlice(name_length);
-    try {
-      value.name = new TextDecoder("utf-8", { fatal: true }).decode(name_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.name = this.decodeText(this.readBytesSlice(name_length), "utf8", "big_endian");
     value.attributes = [];
     const attributes_length = this.readUint8();
-    for (let i = 0; i < attributes_length; i++) {
+    const attributes_length_checked = this.checkItemCount(attributes_length, 24);
+    for (let i = 0; i < attributes_length_checked; i++) {
       let attributes__iter: any;
       attributes__iter = {};
       const attributes__iter_key_length = this.readUint8();
-      const attributes__iter_key_bytes = this.readBytesSlice(attributes__iter_key_length);
-      try {
-        attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.key = this.decodeText(this.readBytesSlice(attributes__iter_key_length), "utf8", "big_endian");
       const attributes__iter_value_length = this.readUint16("big_endian");
-      const attributes__iter_value_bytes = this.readBytesSlice(attributes__iter_value_length);
-      try {
-        attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.value = this.decodeText(this.readBytesSlice(attributes__iter_value_length), "utf8", "big_endian");
       value.attributes.push(attributes__iter);
     }
     return value;
@@ -5527,16 +5045,17 @@ export interface SpanLinkOutput {
 export type SpanLink = SpanLinkOutput;
 
 export class SpanLinkEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: SpanLinkInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: SpanLinkInput): void {
     // Validate fixed-length array
     if (value.trace_id.length !== 16) {
       throw new Error(`Array 'trace_id' must have exactly 16 elements, got ${value.trace_id.length}`);
@@ -5553,40 +5072,36 @@ export class SpanLinkEncoder extends BitStreamEncoder {
       const value_span_id__iter = value.span_id[value_span_id__iter_index];
       this.writeUint8(value_span_id__iter);
     }
-    this.writeUint8(value.attributes.length);
+    this.writeLength(value.attributes.length, "uint8", "big_endian");
     for (let value_attributes__iter_index = 0; value_attributes__iter_index < value.attributes.length; value_attributes__iter_index++) {
       const value_attributes__iter = value.attributes[value_attributes__iter_index];
       const encoder_value_attributes__iter = new LabelPairEncoder();
-      const encoded_value_attributes__iter = encoder_value_attributes__iter.encode(value_attributes__iter);
-      for (const byte of encoded_value_attributes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_attributes__iter);
+      encoder_value_attributes__iter.encodeContent(value_attributes__iter);
+      this.endNested(encoder_value_attributes__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a SpanLink value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: SpanLink): number {
+  calculateSize(value: SpanLinkInput): number {
     let size = 0;
-    // trace_id: bytes (kind: fixed)
     size += value.trace_id.length;
-    // span_id: bytes (kind: fixed)
     size += value.span_id.length;
-    // attributes: array (kind: length_prefixed)
-    for (const item of value.attributes) {
-      const attributes_itemEncoder = new LabelPairEncoder();
-      size += attributes_itemEncoder.calculateSize(item);
+    {
+      const attributes_encoder = new LabelPairEncoder();
+      for (const attributes_item of value.attributes) {
+        size += attributes_encoder.calculateSize(attributes_item);
+      }
     }
-    size += 1; // length prefix (uint8)
+    size += 1; // attributes length prefix (uint8)
     return size;
   }
 }
 
 export class SpanLinkDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -5608,23 +5123,14 @@ export class SpanLinkDecoder extends SeekableBitStreamDecoder {
     }
     value.attributes = [];
     const attributes_length = this.readUint8();
-    for (let i = 0; i < attributes_length; i++) {
+    const attributes_length_checked = this.checkItemCount(attributes_length, 24);
+    for (let i = 0; i < attributes_length_checked; i++) {
       let attributes__iter: any;
       attributes__iter = {};
       const attributes__iter_key_length = this.readUint8();
-      const attributes__iter_key_bytes = this.readBytesSlice(attributes__iter_key_length);
-      try {
-        attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.key = this.decodeText(this.readBytesSlice(attributes__iter_key_length), "utf8", "big_endian");
       const attributes__iter_value_length = this.readUint16("big_endian");
-      const attributes__iter_value_bytes = this.readBytesSlice(attributes__iter_value_length);
-      try {
-        attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.value = this.decodeText(this.readBytesSlice(attributes__iter_value_length), "utf8", "big_endian");
       value.attributes.push(attributes__iter);
     }
     return value;
@@ -5666,46 +5172,45 @@ export interface ProfilesBatchOutput {
 export type ProfilesBatch = ProfilesBatchOutput;
 
 export class ProfilesBatchEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: ProfilesBatchInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
-    this.writeUint32(value.samples.length, "big_endian");
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: ProfilesBatchInput): void {
+    this.writeLength(value.samples.length, "uint32", "big_endian");
     for (let value_samples__iter_index = 0; value_samples__iter_index < value.samples.length; value_samples__iter_index++) {
       const value_samples__iter = value.samples[value_samples__iter_index];
       const encoder_value_samples__iter = new ProfileBlobEncoder();
-      const encoded_value_samples__iter = encoder_value_samples__iter.encode(value_samples__iter);
-      for (const byte of encoded_value_samples__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_samples__iter);
+      encoder_value_samples__iter.encodeContent(value_samples__iter);
+      this.endNested(encoder_value_samples__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a ProfilesBatch value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: ProfilesBatch): number {
+  calculateSize(value: ProfilesBatchInput): number {
     let size = 0;
-    // samples: array (kind: length_prefixed)
-    for (const item of value.samples) {
-      const samples_itemEncoder = new ProfileBlobEncoder();
-      size += samples_itemEncoder.calculateSize(item);
+    {
+      const samples_encoder = new ProfileBlobEncoder();
+      for (const samples_item of value.samples) {
+        size += samples_encoder.calculateSize(samples_item);
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // samples length prefix (uint32)
     return size;
   }
 }
 
 export class ProfilesBatchDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -5715,36 +5220,29 @@ export class ProfilesBatchDecoder extends SeekableBitStreamDecoder {
 
     value.samples = [];
     const samples_length = this.readUint32("big_endian");
-    for (let i = 0; i < samples_length; i++) {
+    const samples_length_checked = this.checkItemCount(samples_length, 184);
+    for (let i = 0; i < samples_length_checked; i++) {
       let samples__iter: any;
       samples__iter = {};
       samples__iter.ts_unix_nano = this.readUint64("big_endian");
       samples__iter.duration_nano = this.readUint64("big_endian");
       samples__iter.labels = [];
       const samples__iter_labels_length = this.readUint16("big_endian");
-      for (let i = 0; i < samples__iter_labels_length; i++) {
+      const samples__iter_labels_length_checked = this.checkItemCount(samples__iter_labels_length, 24);
+      for (let i = 0; i < samples__iter_labels_length_checked; i++) {
         let samples__iter_labels__iter: any;
         samples__iter_labels__iter = {};
         const samples__iter_labels__iter_key_length = this.readUint8();
-        const samples__iter_labels__iter_key_bytes = this.readBytesSlice(samples__iter_labels__iter_key_length);
-        try {
-          samples__iter_labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(samples__iter_labels__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        samples__iter_labels__iter.key = this.decodeText(this.readBytesSlice(samples__iter_labels__iter_key_length), "utf8", "big_endian");
         const samples__iter_labels__iter_value_length = this.readUint16("big_endian");
-        const samples__iter_labels__iter_value_bytes = this.readBytesSlice(samples__iter_labels__iter_value_length);
-        try {
-          samples__iter_labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(samples__iter_labels__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        samples__iter_labels__iter.value = this.decodeText(this.readBytesSlice(samples__iter_labels__iter_value_length), "utf8", "big_endian");
         samples__iter.labels.push(samples__iter_labels__iter);
       }
       samples__iter.format = this.readUint8();
       samples__iter.data = [];
       const samples__iter_data_length = this.readUint32("big_endian");
-      for (let i = 0; i < samples__iter_data_length; i++) {
+      const samples__iter_data_length_checked = this.checkItemCount(samples__iter_data_length, 8);
+      for (let i = 0; i < samples__iter_data_length_checked; i++) {
         let samples__iter_data__iter: any;
         samples__iter_data__iter = this.readUint8();
         samples__iter.data.push(samples__iter_data__iter);
@@ -5824,58 +5322,56 @@ export interface ProfileBlobOutput {
 export type ProfileBlob = ProfileBlobOutput;
 
 export class ProfileBlobEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: ProfileBlobInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: ProfileBlobInput): void {
     this.writeUint64(value.ts_unix_nano, "big_endian");
     this.writeUint64(value.duration_nano, "big_endian");
-    this.writeUint16(value.labels.length, "big_endian");
+    this.writeLength(value.labels.length, "uint16", "big_endian");
     for (let value_labels__iter_index = 0; value_labels__iter_index < value.labels.length; value_labels__iter_index++) {
       const value_labels__iter = value.labels[value_labels__iter_index];
       const encoder_value_labels__iter = new LabelPairEncoder();
-      const encoded_value_labels__iter = encoder_value_labels__iter.encode(value_labels__iter);
-      for (const byte of encoded_value_labels__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_labels__iter);
+      encoder_value_labels__iter.encodeContent(value_labels__iter);
+      this.endNested(encoder_value_labels__iter);
     }
     this.writeUint8(value.format);
-    this.writeUint32(value.data.length, "big_endian");
+    this.writeLength(value.data.length, "uint32", "big_endian");
     for (let value_data__iter_index = 0; value_data__iter_index < value.data.length; value_data__iter_index++) {
       const value_data__iter = value.data[value_data__iter_index];
       this.writeUint8(value_data__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a ProfileBlob value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: ProfileBlob): number {
+  calculateSize(value: ProfileBlobInput): number {
     let size = 0;
     size += 16; // ts_unix_nano + duration_nano
-    // labels: array (kind: length_prefixed)
-    for (const item of value.labels) {
-      const labels_itemEncoder = new LabelPairEncoder();
-      size += labels_itemEncoder.calculateSize(item);
+    {
+      const labels_encoder = new LabelPairEncoder();
+      for (const labels_item of value.labels) {
+        size += labels_encoder.calculateSize(labels_item);
+      }
     }
-    size += 3; // length prefix (uint16) + format
-    // data: bytes (kind: length_prefixed)
+    size += 3; // labels length prefix (uint16) + format
     size += value.data.length;
-    size += 4; // length prefix (uint32)
+    size += 4; // data length prefix (uint32)
     return size;
   }
 }
 
 export class ProfileBlobDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -5887,29 +5383,21 @@ export class ProfileBlobDecoder extends SeekableBitStreamDecoder {
     value.duration_nano = this.readUint64("big_endian");
     value.labels = [];
     const labels_length = this.readUint16("big_endian");
-    for (let i = 0; i < labels_length; i++) {
+    const labels_length_checked = this.checkItemCount(labels_length, 24);
+    for (let i = 0; i < labels_length_checked; i++) {
       let labels__iter: any;
       labels__iter = {};
       const labels__iter_key_length = this.readUint8();
-      const labels__iter_key_bytes = this.readBytesSlice(labels__iter_key_length);
-      try {
-        labels__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.key = this.decodeText(this.readBytesSlice(labels__iter_key_length), "utf8", "big_endian");
       const labels__iter_value_length = this.readUint16("big_endian");
-      const labels__iter_value_bytes = this.readBytesSlice(labels__iter_value_length);
-      try {
-        labels__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(labels__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      labels__iter.value = this.decodeText(this.readBytesSlice(labels__iter_value_length), "utf8", "big_endian");
       value.labels.push(labels__iter);
     }
     value.format = this.readUint8();
     value.data = [];
     const data_length = this.readUint32("big_endian");
-    for (let i = 0; i < data_length; i++) {
+    const data_length_checked = this.checkItemCount(data_length, 8);
+    for (let i = 0; i < data_length_checked; i++) {
       let data__iter: any;
       data__iter = this.readUint8();
       value.data.push(data__iter);
@@ -5953,46 +5441,45 @@ export interface DummyBatchOutput {
 export type DummyBatch = DummyBatchOutput;
 
 export class DummyBatchEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: DummyBatchInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
-    this.writeUint32(value.records.length, "big_endian");
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: DummyBatchInput): void {
+    this.writeLength(value.records.length, "uint32", "big_endian");
     for (let value_records__iter_index = 0; value_records__iter_index < value.records.length; value_records__iter_index++) {
       const value_records__iter = value.records[value_records__iter_index];
       const encoder_value_records__iter = new DummyRecordEncoder();
-      const encoded_value_records__iter = encoder_value_records__iter.encode(value_records__iter);
-      for (const byte of encoded_value_records__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_records__iter);
+      encoder_value_records__iter.encodeContent(value_records__iter);
+      this.endNested(encoder_value_records__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a DummyBatch value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: DummyBatch): number {
+  calculateSize(value: DummyBatchInput): number {
     let size = 0;
-    // records: array (kind: length_prefixed)
-    for (const item of value.records) {
-      const records_itemEncoder = new DummyRecordEncoder();
-      size += records_itemEncoder.calculateSize(item);
+    {
+      const records_encoder = new DummyRecordEncoder();
+      for (const records_item of value.records) {
+        size += records_encoder.calculateSize(records_item);
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // records length prefix (uint32)
     return size;
   }
 }
 
 export class DummyBatchDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -6002,20 +5489,17 @@ export class DummyBatchDecoder extends SeekableBitStreamDecoder {
 
     value.records = [];
     const records_length = this.readUint32("big_endian");
-    for (let i = 0; i < records_length; i++) {
+    const records_length_checked = this.checkItemCount(records_length, 112);
+    for (let i = 0; i < records_length_checked; i++) {
       let records__iter: any;
       records__iter = {};
       records__iter.ts_unix_nano = this.readUint64("big_endian");
       const records__iter_key_length = this.readUint16("big_endian");
-      const records__iter_key_bytes = this.readBytesSlice(records__iter_key_length);
-      try {
-        records__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(records__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      records__iter.key = this.decodeText(this.readBytesSlice(records__iter_key_length), "utf8", "big_endian");
       records__iter.value = [];
       const records__iter_value_length = this.readUint32("big_endian");
-      for (let i = 0; i < records__iter_value_length; i++) {
+      const records__iter_value_length_checked = this.checkItemCount(records__iter_value_length, 8);
+      for (let i = 0; i < records__iter_value_length_checked; i++) {
         let records__iter_value__iter: any;
         records__iter_value__iter = this.readUint8();
         records__iter.value.push(records__iter_value__iter);
@@ -6073,48 +5557,46 @@ export interface DummyRecordOutput {
 export type DummyRecord = DummyRecordOutput;
 
 export class DummyRecordEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: DummyRecordInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: DummyRecordInput): void {
     this.writeUint64(value.ts_unix_nano, "big_endian");
-    const value_key_bytes = new TextEncoder().encode(value.key);
-    this.writeUint16(value_key_bytes.length, "big_endian");
+    const value_key_bytes = new globalThis.TextEncoder().encode(value.key);
+    this.writeLength(value_key_bytes.length, "uint16", "big_endian");
     for (const byte of value_key_bytes) {
       this.writeUint8(byte);
     }
-    this.writeUint32(value.value.length, "big_endian");
+    this.writeLength(value.value.length, "uint32", "big_endian");
     for (let value_value__iter_index = 0; value_value__iter_index < value.value.length; value_value__iter_index++) {
       const value_value__iter = value.value[value_value__iter_index];
       this.writeUint8(value_value__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a DummyRecord value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: DummyRecord): number {
+  calculateSize(value: DummyRecordInput): number {
     let size = 0;
     size += 8; // ts_unix_nano
-    // key: string (utf8)
-    size += new TextEncoder().encode(value.key).length;
-    // value: bytes (kind: length_prefixed)
+    size += new globalThis.TextEncoder().encode(value.key).length;
+    size += 2; // key length prefix (uint16)
     size += value.value.length;
-    size += 4; // length prefix (uint32)
+    size += 4; // value length prefix (uint32)
     return size;
   }
 }
 
 export class DummyRecordDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -6124,15 +5606,11 @@ export class DummyRecordDecoder extends SeekableBitStreamDecoder {
 
     value.ts_unix_nano = this.readUint64("big_endian");
     const key_length = this.readUint16("big_endian");
-    const key_bytes = this.readBytesSlice(key_length);
-    try {
-      value.key = new TextDecoder("utf-8", { fatal: true }).decode(key_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.key = this.decodeText(this.readBytesSlice(key_length), "utf8", "big_endian");
     value.value = [];
     const value_length = this.readUint32("big_endian");
-    for (let i = 0; i < value_length; i++) {
+    const value_length_checked = this.checkItemCount(value_length, 8);
+    for (let i = 0; i < value_length_checked; i++) {
       let value__iter: any;
       value__iter = this.readUint8();
       value.value.push(value__iter);
@@ -6201,63 +5679,62 @@ export interface MetricsBatchV2Output {
 export type MetricsBatchV2 = MetricsBatchV2Output;
 
 export class MetricsBatchV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: MetricsBatchV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: MetricsBatchV2Input): void {
     this.writeUint32(1397568000, "big_endian");
-    this.writeUint32(value.descriptors.length, "big_endian");
+    this.writeLength(value.descriptors.length, "uint32", "big_endian");
     for (let value_descriptors__iter_index = 0; value_descriptors__iter_index < value.descriptors.length; value_descriptors__iter_index++) {
       const value_descriptors__iter = value.descriptors[value_descriptors__iter_index];
       const encoder_value_descriptors__iter = new MetricDescriptorV2Encoder();
-      const encoded_value_descriptors__iter = encoder_value_descriptors__iter.encode(value_descriptors__iter);
-      for (const byte of encoded_value_descriptors__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_descriptors__iter);
+      encoder_value_descriptors__iter.encodeContent(value_descriptors__iter);
+      this.endNested(encoder_value_descriptors__iter);
     }
-    this.writeUint32(value.points.length, "big_endian");
+    this.writeLength(value.points.length, "uint32", "big_endian");
     for (let value_points__iter_index = 0; value_points__iter_index < value.points.length; value_points__iter_index++) {
       const value_points__iter = value.points[value_points__iter_index];
       const encoder_value_points__iter = new MetricPointV2Encoder();
-      const encoded_value_points__iter = encoder_value_points__iter.encode(value_points__iter);
-      for (const byte of encoded_value_points__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_points__iter);
+      encoder_value_points__iter.encodeContent(value_points__iter);
+      this.endNested(encoder_value_points__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a MetricsBatchV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: MetricsBatchV2): number {
+  calculateSize(value: MetricsBatchV2Input): number {
     let size = 0;
     size += 4; // magic (const)
-    // descriptors: array (kind: length_prefixed)
-    for (const item of value.descriptors) {
-      const descriptors_itemEncoder = new MetricDescriptorV2Encoder();
-      size += descriptors_itemEncoder.calculateSize(item);
+    {
+      const descriptors_encoder = new MetricDescriptorV2Encoder();
+      for (const descriptors_item of value.descriptors) {
+        size += descriptors_encoder.calculateSize(descriptors_item);
+      }
     }
-    size += 4; // length prefix (uint32)
-    // points: array (kind: length_prefixed)
-    for (const item of value.points) {
-      const points_itemEncoder = new MetricPointV2Encoder();
-      size += points_itemEncoder.calculateSize(item);
+    size += 4; // descriptors length prefix (uint32)
+    {
+      const points_encoder = new MetricPointV2Encoder();
+      for (const points_item of value.points) {
+        size += points_encoder.calculateSize(points_item);
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // points length prefix (uint32)
     return size;
   }
 }
 
 export class MetricsBatchV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -6266,125 +5743,78 @@ export class MetricsBatchV2Decoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.magic = this.readUint32("big_endian");
+    if (value.magic !== 1397568000) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'magic': expected the constant 1397568000, got " + value.magic);
+    }
     value.descriptors = [];
     const descriptors_length = this.readUint32("big_endian");
-    for (let i = 0; i < descriptors_length; i++) {
+    const descriptors_length_checked = this.checkItemCount(descriptors_length, 152);
+    for (let i = 0; i < descriptors_length_checked; i++) {
       let descriptors__iter: any;
       descriptors__iter = {};
       descriptors__iter.id = this.readUint32("big_endian");
       const descriptors__iter_name_length = this.readUint16("big_endian");
-      const descriptors__iter_name_bytes = this.readBytesSlice(descriptors__iter_name_length);
-      try {
-        descriptors__iter.name = new TextDecoder("utf-8", { fatal: true }).decode(descriptors__iter_name_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      descriptors__iter.name = this.decodeText(this.readBytesSlice(descriptors__iter_name_length), "utf8", "big_endian");
       const descriptors__iter_description_length = this.readUint16("big_endian");
-      const descriptors__iter_description_bytes = this.readBytesSlice(descriptors__iter_description_length);
-      try {
-        descriptors__iter.description = new TextDecoder("utf-8", { fatal: true }).decode(descriptors__iter_description_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      descriptors__iter.description = this.decodeText(this.readBytesSlice(descriptors__iter_description_length), "utf8", "big_endian");
       const descriptors__iter_unit_length = this.readUint16("big_endian");
-      const descriptors__iter_unit_bytes = this.readBytesSlice(descriptors__iter_unit_length);
-      try {
-        descriptors__iter.unit = new TextDecoder("utf-8", { fatal: true }).decode(descriptors__iter_unit_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      descriptors__iter.unit = this.decodeText(this.readBytesSlice(descriptors__iter_unit_length), "utf8", "big_endian");
       descriptors__iter.metric_kind = this.readUint8();
       descriptors__iter.temporality = this.readUint8();
       descriptors__iter.monotonic = this.readUint8();
       descriptors__iter.resource_attrs = [];
       const descriptors__iter_resource_attrs_length = this.readUint16("big_endian");
-      for (let i = 0; i < descriptors__iter_resource_attrs_length; i++) {
+      const descriptors__iter_resource_attrs_length_checked = this.checkItemCount(descriptors__iter_resource_attrs_length, 24);
+      for (let i = 0; i < descriptors__iter_resource_attrs_length_checked; i++) {
         let descriptors__iter_resource_attrs__iter: any;
         descriptors__iter_resource_attrs__iter = {};
         const descriptors__iter_resource_attrs__iter_key_length = this.readUint8();
-        const descriptors__iter_resource_attrs__iter_key_bytes = this.readBytesSlice(descriptors__iter_resource_attrs__iter_key_length);
-        try {
-          descriptors__iter_resource_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(descriptors__iter_resource_attrs__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        descriptors__iter_resource_attrs__iter.key = this.decodeText(this.readBytesSlice(descriptors__iter_resource_attrs__iter_key_length), "utf8", "big_endian");
         const descriptors__iter_resource_attrs__iter_value_length = this.readUint16("big_endian");
-        const descriptors__iter_resource_attrs__iter_value_bytes = this.readBytesSlice(descriptors__iter_resource_attrs__iter_value_length);
-        try {
-          descriptors__iter_resource_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(descriptors__iter_resource_attrs__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        descriptors__iter_resource_attrs__iter.value = this.decodeText(this.readBytesSlice(descriptors__iter_resource_attrs__iter_value_length), "utf8", "big_endian");
         descriptors__iter.resource_attrs.push(descriptors__iter_resource_attrs__iter);
       }
       const descriptors__iter_scope_name_length = this.readUint8();
-      const descriptors__iter_scope_name_bytes = this.readBytesSlice(descriptors__iter_scope_name_length);
-      try {
-        descriptors__iter.scope_name = new TextDecoder("utf-8", { fatal: true }).decode(descriptors__iter_scope_name_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      descriptors__iter.scope_name = this.decodeText(this.readBytesSlice(descriptors__iter_scope_name_length), "utf8", "big_endian");
       const descriptors__iter_scope_version_length = this.readUint8();
-      const descriptors__iter_scope_version_bytes = this.readBytesSlice(descriptors__iter_scope_version_length);
-      try {
-        descriptors__iter.scope_version = new TextDecoder("utf-8", { fatal: true }).decode(descriptors__iter_scope_version_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      descriptors__iter.scope_version = this.decodeText(this.readBytesSlice(descriptors__iter_scope_version_length), "utf8", "big_endian");
       descriptors__iter.scope_attrs = [];
       const descriptors__iter_scope_attrs_length = this.readUint16("big_endian");
-      for (let i = 0; i < descriptors__iter_scope_attrs_length; i++) {
+      const descriptors__iter_scope_attrs_length_checked = this.checkItemCount(descriptors__iter_scope_attrs_length, 24);
+      for (let i = 0; i < descriptors__iter_scope_attrs_length_checked; i++) {
         let descriptors__iter_scope_attrs__iter: any;
         descriptors__iter_scope_attrs__iter = {};
         const descriptors__iter_scope_attrs__iter_key_length = this.readUint8();
-        const descriptors__iter_scope_attrs__iter_key_bytes = this.readBytesSlice(descriptors__iter_scope_attrs__iter_key_length);
-        try {
-          descriptors__iter_scope_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(descriptors__iter_scope_attrs__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        descriptors__iter_scope_attrs__iter.key = this.decodeText(this.readBytesSlice(descriptors__iter_scope_attrs__iter_key_length), "utf8", "big_endian");
         const descriptors__iter_scope_attrs__iter_value_length = this.readUint16("big_endian");
-        const descriptors__iter_scope_attrs__iter_value_bytes = this.readBytesSlice(descriptors__iter_scope_attrs__iter_value_length);
-        try {
-          descriptors__iter_scope_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(descriptors__iter_scope_attrs__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        descriptors__iter_scope_attrs__iter.value = this.decodeText(this.readBytesSlice(descriptors__iter_scope_attrs__iter_value_length), "utf8", "big_endian");
         descriptors__iter.scope_attrs.push(descriptors__iter_scope_attrs__iter);
       }
       value.descriptors.push(descriptors__iter);
     }
     value.points = [];
     const points_length = this.readUint32("big_endian");
-    for (let i = 0; i < points_length; i++) {
+    const points_length_checked = this.checkItemCount(points_length, 304);
+    for (let i = 0; i < points_length_checked; i++) {
       let points__iter: any;
       points__iter = {};
-      const discriminator = this.peekUint8();
-      if (discriminator === 1) {
-        const decoder = new ScalarPointV2Decoder(this.bytes.slice(this.byteOffset), points__iter);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        points__iter.value = { type: 'ScalarPointV2', value: decodedValue };
-      }
-      else if (discriminator === 2) {
-        const decoder = new HistogramPointV2Decoder(this.bytes.slice(this.byteOffset), points__iter);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        points__iter.value = { type: 'HistogramPointV2', value: decodedValue };
-      }
-      else if (discriminator === 3) {
-        const decoder = new ExponentialHistogramPointV2Decoder(this.bytes.slice(this.byteOffset), points__iter);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        points__iter.value = { type: 'ExponentialHistogramPointV2', value: decodedValue };
-      }
-      else if (discriminator === 4) {
-        const decoder = new SummaryPointV2Decoder(this.bytes.slice(this.byteOffset), points__iter);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        points__iter.value = { type: 'SummaryPointV2', value: decodedValue };
-      } else {
-        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+      {
+        const discriminator = this.peekUint8();
+        if (discriminator === 1) {
+          const decodedValue = this.decodeWith(new ScalarPointV2Decoder(this.inputBytes, points__iter));
+          points__iter.value = { type: 'ScalarPointV2', value: decodedValue };
+        } else if (discriminator === 2) {
+          const decodedValue = this.decodeWith(new HistogramPointV2Decoder(this.inputBytes, points__iter));
+          points__iter.value = { type: 'HistogramPointV2', value: decodedValue };
+        } else if (discriminator === 3) {
+          const decodedValue = this.decodeWith(new ExponentialHistogramPointV2Decoder(this.inputBytes, points__iter));
+          points__iter.value = { type: 'ExponentialHistogramPointV2', value: decodedValue };
+        } else if (discriminator === 4) {
+          const decodedValue = this.decodeWith(new SummaryPointV2Decoder(this.inputBytes, points__iter));
+          points__iter.value = { type: 'SummaryPointV2', value: decodedValue };
+        } else {
+          throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+        }
       }
       value.points.push(points__iter);
     }
@@ -6547,102 +5977,100 @@ export interface MetricDescriptorV2Output {
 export type MetricDescriptorV2 = MetricDescriptorV2Output;
 
 export class MetricDescriptorV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: MetricDescriptorV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: MetricDescriptorV2Input): void {
     this.writeUint32(value.id, "big_endian");
-    const value_name_bytes = new TextEncoder().encode(value.name);
-    this.writeUint16(value_name_bytes.length, "big_endian");
+    const value_name_bytes = new globalThis.TextEncoder().encode(value.name);
+    this.writeLength(value_name_bytes.length, "uint16", "big_endian");
     for (const byte of value_name_bytes) {
       this.writeUint8(byte);
     }
-    const value_description_bytes = new TextEncoder().encode(value.description);
-    this.writeUint16(value_description_bytes.length, "big_endian");
+    const value_description_bytes = new globalThis.TextEncoder().encode(value.description);
+    this.writeLength(value_description_bytes.length, "uint16", "big_endian");
     for (const byte of value_description_bytes) {
       this.writeUint8(byte);
     }
-    const value_unit_bytes = new TextEncoder().encode(value.unit);
-    this.writeUint16(value_unit_bytes.length, "big_endian");
+    const value_unit_bytes = new globalThis.TextEncoder().encode(value.unit);
+    this.writeLength(value_unit_bytes.length, "uint16", "big_endian");
     for (const byte of value_unit_bytes) {
       this.writeUint8(byte);
     }
     this.writeUint8(value.metric_kind);
     this.writeUint8(value.temporality);
     this.writeUint8(value.monotonic);
-    this.writeUint16(value.resource_attrs.length, "big_endian");
+    this.writeLength(value.resource_attrs.length, "uint16", "big_endian");
     for (let value_resource_attrs__iter_index = 0; value_resource_attrs__iter_index < value.resource_attrs.length; value_resource_attrs__iter_index++) {
       const value_resource_attrs__iter = value.resource_attrs[value_resource_attrs__iter_index];
       const encoder_value_resource_attrs__iter = new LabelPairEncoder();
-      const encoded_value_resource_attrs__iter = encoder_value_resource_attrs__iter.encode(value_resource_attrs__iter);
-      for (const byte of encoded_value_resource_attrs__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_resource_attrs__iter);
+      encoder_value_resource_attrs__iter.encodeContent(value_resource_attrs__iter);
+      this.endNested(encoder_value_resource_attrs__iter);
     }
-    const value_scope_name_bytes = new TextEncoder().encode(value.scope_name);
-    this.writeUint8(value_scope_name_bytes.length);
+    const value_scope_name_bytes = new globalThis.TextEncoder().encode(value.scope_name);
+    this.writeLength(value_scope_name_bytes.length, "uint8", "big_endian");
     for (const byte of value_scope_name_bytes) {
       this.writeUint8(byte);
     }
-    const value_scope_version_bytes = new TextEncoder().encode(value.scope_version);
-    this.writeUint8(value_scope_version_bytes.length);
+    const value_scope_version_bytes = new globalThis.TextEncoder().encode(value.scope_version);
+    this.writeLength(value_scope_version_bytes.length, "uint8", "big_endian");
     for (const byte of value_scope_version_bytes) {
       this.writeUint8(byte);
     }
-    this.writeUint16(value.scope_attrs.length, "big_endian");
+    this.writeLength(value.scope_attrs.length, "uint16", "big_endian");
     for (let value_scope_attrs__iter_index = 0; value_scope_attrs__iter_index < value.scope_attrs.length; value_scope_attrs__iter_index++) {
       const value_scope_attrs__iter = value.scope_attrs[value_scope_attrs__iter_index];
       const encoder_value_scope_attrs__iter = new LabelPairEncoder();
-      const encoded_value_scope_attrs__iter = encoder_value_scope_attrs__iter.encode(value_scope_attrs__iter);
-      for (const byte of encoded_value_scope_attrs__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_scope_attrs__iter);
+      encoder_value_scope_attrs__iter.encodeContent(value_scope_attrs__iter);
+      this.endNested(encoder_value_scope_attrs__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a MetricDescriptorV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: MetricDescriptorV2): number {
+  calculateSize(value: MetricDescriptorV2Input): number {
     let size = 0;
     size += 4; // id
-    // name: string (utf8)
-    size += new TextEncoder().encode(value.name).length;
-    // description: string (utf8)
-    size += new TextEncoder().encode(value.description).length;
-    // unit: string (utf8)
-    size += new TextEncoder().encode(value.unit).length;
-    size += 3; // metric_kind + temporality + monotonic
-    // resource_attrs: array (kind: length_prefixed)
-    for (const item of value.resource_attrs) {
-      const resource_attrs_itemEncoder = new LabelPairEncoder();
-      size += resource_attrs_itemEncoder.calculateSize(item);
+    size += new globalThis.TextEncoder().encode(value.name).length;
+    size += 2; // name length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.description).length;
+    size += 2; // description length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.unit).length;
+    size += 5; // unit length prefix (uint16) + metric_kind + temporality + monotonic
+    {
+      const resource_attrs_encoder = new LabelPairEncoder();
+      for (const resource_attrs_item of value.resource_attrs) {
+        size += resource_attrs_encoder.calculateSize(resource_attrs_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // scope_name: string (utf8)
-    size += new TextEncoder().encode(value.scope_name).length;
-    // scope_version: string (utf8)
-    size += new TextEncoder().encode(value.scope_version).length;
-    // scope_attrs: array (kind: length_prefixed)
-    for (const item of value.scope_attrs) {
-      const scope_attrs_itemEncoder = new LabelPairEncoder();
-      size += scope_attrs_itemEncoder.calculateSize(item);
+    size += 2; // resource_attrs length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.scope_name).length;
+    size += 1; // scope_name length prefix (uint8)
+    size += new globalThis.TextEncoder().encode(value.scope_version).length;
+    size += 1; // scope_version length prefix (uint8)
+    {
+      const scope_attrs_encoder = new LabelPairEncoder();
+      for (const scope_attrs_item of value.scope_attrs) {
+        size += scope_attrs_encoder.calculateSize(scope_attrs_item);
+      }
     }
-    size += 2; // length prefix (uint16)
+    size += 2; // scope_attrs length prefix (uint16)
     return size;
   }
 }
 
 export class MetricDescriptorV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -6652,83 +6080,40 @@ export class MetricDescriptorV2Decoder extends SeekableBitStreamDecoder {
 
     value.id = this.readUint32("big_endian");
     const name_length = this.readUint16("big_endian");
-    const name_bytes = this.readBytesSlice(name_length);
-    try {
-      value.name = new TextDecoder("utf-8", { fatal: true }).decode(name_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.name = this.decodeText(this.readBytesSlice(name_length), "utf8", "big_endian");
     const description_length = this.readUint16("big_endian");
-    const description_bytes = this.readBytesSlice(description_length);
-    try {
-      value.description = new TextDecoder("utf-8", { fatal: true }).decode(description_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.description = this.decodeText(this.readBytesSlice(description_length), "utf8", "big_endian");
     const unit_length = this.readUint16("big_endian");
-    const unit_bytes = this.readBytesSlice(unit_length);
-    try {
-      value.unit = new TextDecoder("utf-8", { fatal: true }).decode(unit_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.unit = this.decodeText(this.readBytesSlice(unit_length), "utf8", "big_endian");
     value.metric_kind = this.readUint8();
     value.temporality = this.readUint8();
     value.monotonic = this.readUint8();
     value.resource_attrs = [];
     const resource_attrs_length = this.readUint16("big_endian");
-    for (let i = 0; i < resource_attrs_length; i++) {
+    const resource_attrs_length_checked = this.checkItemCount(resource_attrs_length, 24);
+    for (let i = 0; i < resource_attrs_length_checked; i++) {
       let resource_attrs__iter: any;
       resource_attrs__iter = {};
       const resource_attrs__iter_key_length = this.readUint8();
-      const resource_attrs__iter_key_bytes = this.readBytesSlice(resource_attrs__iter_key_length);
-      try {
-        resource_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(resource_attrs__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      resource_attrs__iter.key = this.decodeText(this.readBytesSlice(resource_attrs__iter_key_length), "utf8", "big_endian");
       const resource_attrs__iter_value_length = this.readUint16("big_endian");
-      const resource_attrs__iter_value_bytes = this.readBytesSlice(resource_attrs__iter_value_length);
-      try {
-        resource_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(resource_attrs__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      resource_attrs__iter.value = this.decodeText(this.readBytesSlice(resource_attrs__iter_value_length), "utf8", "big_endian");
       value.resource_attrs.push(resource_attrs__iter);
     }
     const scope_name_length = this.readUint8();
-    const scope_name_bytes = this.readBytesSlice(scope_name_length);
-    try {
-      value.scope_name = new TextDecoder("utf-8", { fatal: true }).decode(scope_name_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.scope_name = this.decodeText(this.readBytesSlice(scope_name_length), "utf8", "big_endian");
     const scope_version_length = this.readUint8();
-    const scope_version_bytes = this.readBytesSlice(scope_version_length);
-    try {
-      value.scope_version = new TextDecoder("utf-8", { fatal: true }).decode(scope_version_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.scope_version = this.decodeText(this.readBytesSlice(scope_version_length), "utf8", "big_endian");
     value.scope_attrs = [];
     const scope_attrs_length = this.readUint16("big_endian");
-    for (let i = 0; i < scope_attrs_length; i++) {
+    const scope_attrs_length_checked = this.checkItemCount(scope_attrs_length, 24);
+    for (let i = 0; i < scope_attrs_length_checked; i++) {
       let scope_attrs__iter: any;
       scope_attrs__iter = {};
       const scope_attrs__iter_key_length = this.readUint8();
-      const scope_attrs__iter_key_bytes = this.readBytesSlice(scope_attrs__iter_key_length);
-      try {
-        scope_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(scope_attrs__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      scope_attrs__iter.key = this.decodeText(this.readBytesSlice(scope_attrs__iter_key_length), "utf8", "big_endian");
       const scope_attrs__iter_value_length = this.readUint16("big_endian");
-      const scope_attrs__iter_value_bytes = this.readBytesSlice(scope_attrs__iter_value_length);
-      try {
-        scope_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(scope_attrs__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      scope_attrs__iter.value = this.decodeText(this.readBytesSlice(scope_attrs__iter_value_length), "utf8", "big_endian");
       value.scope_attrs.push(scope_attrs__iter);
     }
     return value;
@@ -6788,72 +6173,59 @@ export const enum MetricPointV2ValueVariant {
 }
 
 export class MetricPointV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: MetricPointV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: MetricPointV2Input): void {
     if (value.value.type === 'ScalarPointV2') {
       const encoder_value = new ScalarPointV2Encoder();
-      const encoded_value = encoder_value.encode(value.value.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.value.value);
+      this.endNested(encoder_value);
     }
     else if (value.value.type === 'HistogramPointV2') {
       const encoder_value = new HistogramPointV2Encoder();
-      const encoded_value = encoder_value.encode(value.value.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.value.value);
+      this.endNested(encoder_value);
     }
     else if (value.value.type === 'ExponentialHistogramPointV2') {
       const encoder_value = new ExponentialHistogramPointV2Encoder();
-      const encoded_value = encoder_value.encode(value.value.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.value.value);
+      this.endNested(encoder_value);
     }
     else if (value.value.type === 'SummaryPointV2') {
       const encoder_value = new SummaryPointV2Encoder();
-      const encoded_value = encoder_value.encode(value.value.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.value.value);
+      this.endNested(encoder_value);
     } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type: ${(value.value as any).type}`);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a MetricPointV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: MetricPointV2): number {
+  calculateSize(value: MetricPointV2Input): number {
     let size = 0;
     if (value.value.type === 'ScalarPointV2') {
-      const _enc = new ScalarPointV2Encoder();
-      size += _enc.calculateSize(value.value.value);
-    }
-    else if (value.value.type === 'HistogramPointV2') {
-      const _enc = new HistogramPointV2Encoder();
-      size += _enc.calculateSize(value.value.value);
-    }
-    else if (value.value.type === 'ExponentialHistogramPointV2') {
-      const _enc = new ExponentialHistogramPointV2Encoder();
-      size += _enc.calculateSize(value.value.value);
-    }
-    else if (value.value.type === 'SummaryPointV2') {
-      const _enc = new SummaryPointV2Encoder();
-      size += _enc.calculateSize(value.value.value);
-    }
-    else {
+      size += new ScalarPointV2Encoder().calculateSize(value.value.value);
+    } else if (value.value.type === 'HistogramPointV2') {
+      size += new HistogramPointV2Encoder().calculateSize(value.value.value);
+    } else if (value.value.type === 'ExponentialHistogramPointV2') {
+      size += new ExponentialHistogramPointV2Encoder().calculateSize(value.value.value);
+    } else if (value.value.type === 'SummaryPointV2') {
+      size += new SummaryPointV2Encoder().calculateSize(value.value.value);
+    } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type for value: ${(value.value as any).type}`);
     }
     return size;
@@ -6861,7 +6233,7 @@ export class MetricPointV2Encoder extends BitStreamEncoder {
 }
 
 export class MetricPointV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -6869,32 +6241,23 @@ export class MetricPointV2Decoder extends SeekableBitStreamDecoder {
   decode(): MetricPointV2Output {
     const value: any = {};
 
-    const discriminator = this.peekUint8();
-    if (discriminator === 1) {
-      const decoder = new ScalarPointV2Decoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.value = { type: 'ScalarPointV2', value: decodedValue };
-    }
-    else if (discriminator === 2) {
-      const decoder = new HistogramPointV2Decoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.value = { type: 'HistogramPointV2', value: decodedValue };
-    }
-    else if (discriminator === 3) {
-      const decoder = new ExponentialHistogramPointV2Decoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.value = { type: 'ExponentialHistogramPointV2', value: decodedValue };
-    }
-    else if (discriminator === 4) {
-      const decoder = new SummaryPointV2Decoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.value = { type: 'SummaryPointV2', value: decodedValue };
-    } else {
-      throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+    {
+      const discriminator = this.peekUint8();
+      if (discriminator === 1) {
+        const decodedValue = this.decodeWith(new ScalarPointV2Decoder(this.inputBytes, value));
+        value.value = { type: 'ScalarPointV2', value: decodedValue };
+      } else if (discriminator === 2) {
+        const decodedValue = this.decodeWith(new HistogramPointV2Decoder(this.inputBytes, value));
+        value.value = { type: 'HistogramPointV2', value: decodedValue };
+      } else if (discriminator === 3) {
+        const decodedValue = this.decodeWith(new ExponentialHistogramPointV2Decoder(this.inputBytes, value));
+        value.value = { type: 'ExponentialHistogramPointV2', value: decodedValue };
+      } else if (discriminator === 4) {
+        const decodedValue = this.decodeWith(new SummaryPointV2Decoder(this.inputBytes, value));
+        value.value = { type: 'SummaryPointV2', value: decodedValue };
+      } else {
+        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+      }
     }
     return value;
   }
@@ -7008,75 +6371,71 @@ export interface ScalarPointV2Output {
 export type ScalarPointV2 = ScalarPointV2Output;
 
 export class ScalarPointV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: ScalarPointV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: ScalarPointV2Input): void {
     this.writeUint8(1);
     this.writeUint32(value.descriptor_id, "big_endian");
     this.writeUint64(value.start_unix_nano, "big_endian");
     this.writeUint64(value.ts_unix_nano, "big_endian");
     this.writeUint32(value.flags, "big_endian");
-    this.writeUint16(value.attributes.length, "big_endian");
+    this.writeLength(value.attributes.length, "uint16", "big_endian");
     for (let value_attributes__iter_index = 0; value_attributes__iter_index < value.attributes.length; value_attributes__iter_index++) {
       const value_attributes__iter = value.attributes[value_attributes__iter_index];
       const encoder_value_attributes__iter = new LabelPairEncoder();
-      const encoded_value_attributes__iter = encoder_value_attributes__iter.encode(value_attributes__iter);
-      for (const byte of encoded_value_attributes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_attributes__iter);
+      encoder_value_attributes__iter.encodeContent(value_attributes__iter);
+      this.endNested(encoder_value_attributes__iter);
     }
-    this.writeUint16(value.exemplars.length, "big_endian");
+    this.writeLength(value.exemplars.length, "uint16", "big_endian");
     for (let value_exemplars__iter_index = 0; value_exemplars__iter_index < value.exemplars.length; value_exemplars__iter_index++) {
       const value_exemplars__iter = value.exemplars[value_exemplars__iter_index];
       const encoder_value_exemplars__iter = new MetricExemplarV2Encoder();
-      const encoded_value_exemplars__iter = encoder_value_exemplars__iter.encode(value_exemplars__iter);
-      for (const byte of encoded_value_exemplars__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_exemplars__iter);
+      encoder_value_exemplars__iter.encodeContent(value_exemplars__iter);
+      this.endNested(encoder_value_exemplars__iter);
     }
     const encoder_number = new MetricNumberV2Encoder();
-    const encoded_number = encoder_number.encode(value.number);
-    for (const byte of encoded_number) {
-      this.writeUint8(byte);
-    }
-    return this.finish();
+    this.beginNested(encoder_number);
+    encoder_number.encodeContent(value.number);
+    this.endNested(encoder_number);
   }
 
   /**
    * Calculate the encoded size of a ScalarPointV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: ScalarPointV2): number {
+  calculateSize(value: ScalarPointV2Input): number {
     let size = 0;
     size += 25; // tag (const) + descriptor_id + start_unix_nano + ts_unix_nano + flags
-    // attributes: array (kind: length_prefixed)
-    for (const item of value.attributes) {
-      const attributes_itemEncoder = new LabelPairEncoder();
-      size += attributes_itemEncoder.calculateSize(item);
+    {
+      const attributes_encoder = new LabelPairEncoder();
+      for (const attributes_item of value.attributes) {
+        size += attributes_encoder.calculateSize(attributes_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // exemplars: array (kind: length_prefixed)
-    for (const item of value.exemplars) {
-      const exemplars_itemEncoder = new MetricExemplarV2Encoder();
-      size += exemplars_itemEncoder.calculateSize(item);
+    size += 2; // attributes length prefix (uint16)
+    {
+      const exemplars_encoder = new MetricExemplarV2Encoder();
+      for (const exemplars_item of value.exemplars) {
+        size += exemplars_encoder.calculateSize(exemplars_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // number: custom type (MetricNumberV2)
-    const number_encoder = new MetricNumberV2Encoder();
-    size += number_encoder.calculateSize(value.number);
+    size += 2; // exemplars length prefix (uint16)
+    size += new MetricNumberV2Encoder().calculateSize(value.number); // number
     return size;
   }
 }
 
 export class ScalarPointV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -7085,72 +6444,55 @@ export class ScalarPointV2Decoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 1) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 1, got " + value.tag);
+    }
     value.descriptor_id = this.readUint32("big_endian");
     value.start_unix_nano = this.readUint64("big_endian");
     value.ts_unix_nano = this.readUint64("big_endian");
     value.flags = this.readUint32("big_endian");
     value.attributes = [];
     const attributes_length = this.readUint16("big_endian");
-    for (let i = 0; i < attributes_length; i++) {
+    const attributes_length_checked = this.checkItemCount(attributes_length, 24);
+    for (let i = 0; i < attributes_length_checked; i++) {
       let attributes__iter: any;
       attributes__iter = {};
       const attributes__iter_key_length = this.readUint8();
-      const attributes__iter_key_bytes = this.readBytesSlice(attributes__iter_key_length);
-      try {
-        attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.key = this.decodeText(this.readBytesSlice(attributes__iter_key_length), "utf8", "big_endian");
       const attributes__iter_value_length = this.readUint16("big_endian");
-      const attributes__iter_value_bytes = this.readBytesSlice(attributes__iter_value_length);
-      try {
-        attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.value = this.decodeText(this.readBytesSlice(attributes__iter_value_length), "utf8", "big_endian");
       value.attributes.push(attributes__iter);
     }
     value.exemplars = [];
     const exemplars_length = this.readUint16("big_endian");
-    for (let i = 0; i < exemplars_length; i++) {
+    const exemplars_length_checked = this.checkItemCount(exemplars_length, 344);
+    for (let i = 0; i < exemplars_length_checked; i++) {
       let exemplars__iter: any;
       exemplars__iter = {};
       exemplars__iter.ts_unix_nano = this.readUint64("big_endian");
       exemplars__iter.number = {};
-      const discriminator = this.peekUint8();
-      if (discriminator === 1) {
-        const decoder = new IntegerValueV2Decoder(this.bytes.slice(this.byteOffset), exemplars__iter.number);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        exemplars__iter.number.value = { type: 'IntegerValueV2', value: decodedValue };
-      }
-      else if (discriminator === 2) {
-        const decoder = new DoubleValueV2Decoder(this.bytes.slice(this.byteOffset), exemplars__iter.number);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        exemplars__iter.number.value = { type: 'DoubleValueV2', value: decodedValue };
-      } else {
-        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+      {
+        const discriminator = this.peekUint8();
+        if (discriminator === 1) {
+          const decodedValue = this.decodeWith(new IntegerValueV2Decoder(this.inputBytes, exemplars__iter.number));
+          exemplars__iter.number.value = { type: 'IntegerValueV2', value: decodedValue };
+        } else if (discriminator === 2) {
+          const decodedValue = this.decodeWith(new DoubleValueV2Decoder(this.inputBytes, exemplars__iter.number));
+          exemplars__iter.number.value = { type: 'DoubleValueV2', value: decodedValue };
+        } else {
+          throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+        }
       }
       exemplars__iter.filtered_attrs = [];
       const exemplars__iter_filtered_attrs_length = this.readUint16("big_endian");
-      for (let i = 0; i < exemplars__iter_filtered_attrs_length; i++) {
+      const exemplars__iter_filtered_attrs_length_checked = this.checkItemCount(exemplars__iter_filtered_attrs_length, 24);
+      for (let i = 0; i < exemplars__iter_filtered_attrs_length_checked; i++) {
         let exemplars__iter_filtered_attrs__iter: any;
         exemplars__iter_filtered_attrs__iter = {};
         const exemplars__iter_filtered_attrs__iter_key_length = this.readUint8();
-        const exemplars__iter_filtered_attrs__iter_key_bytes = this.readBytesSlice(exemplars__iter_filtered_attrs__iter_key_length);
-        try {
-          exemplars__iter_filtered_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(exemplars__iter_filtered_attrs__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        exemplars__iter_filtered_attrs__iter.key = this.decodeText(this.readBytesSlice(exemplars__iter_filtered_attrs__iter_key_length), "utf8", "big_endian");
         const exemplars__iter_filtered_attrs__iter_value_length = this.readUint16("big_endian");
-        const exemplars__iter_filtered_attrs__iter_value_bytes = this.readBytesSlice(exemplars__iter_filtered_attrs__iter_value_length);
-        try {
-          exemplars__iter_filtered_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(exemplars__iter_filtered_attrs__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        exemplars__iter_filtered_attrs__iter.value = this.decodeText(this.readBytesSlice(exemplars__iter_filtered_attrs__iter_value_length), "utf8", "big_endian");
         exemplars__iter.filtered_attrs.push(exemplars__iter_filtered_attrs__iter);
       }
       exemplars__iter.trace_id = [];
@@ -7168,20 +6510,17 @@ export class ScalarPointV2Decoder extends SeekableBitStreamDecoder {
       value.exemplars.push(exemplars__iter);
     }
     value.number = {};
-    const discriminator = this.peekUint8();
-    if (discriminator === 1) {
-      const decoder = new IntegerValueV2Decoder(this.bytes.slice(this.byteOffset), value.number);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.number.value = { type: 'IntegerValueV2', value: decodedValue };
-    }
-    else if (discriminator === 2) {
-      const decoder = new DoubleValueV2Decoder(this.bytes.slice(this.byteOffset), value.number);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.number.value = { type: 'DoubleValueV2', value: decodedValue };
-    } else {
-      throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+    {
+      const discriminator = this.peekUint8();
+      if (discriminator === 1) {
+        const decodedValue = this.decodeWith(new IntegerValueV2Decoder(this.inputBytes, value.number));
+        value.number.value = { type: 'IntegerValueV2', value: decodedValue };
+      } else if (discriminator === 2) {
+        const decodedValue = this.decodeWith(new DoubleValueV2Decoder(this.inputBytes, value.number));
+        value.number.value = { type: 'DoubleValueV2', value: decodedValue };
+      } else {
+        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+      }
     }
     return value;
   }
@@ -7397,38 +6736,37 @@ export interface HistogramPointV2Output {
 export type HistogramPointV2 = HistogramPointV2Output;
 
 export class HistogramPointV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: HistogramPointV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: HistogramPointV2Input): void {
     this.writeUint8(2);
     this.writeUint32(value.descriptor_id, "big_endian");
     this.writeUint64(value.start_unix_nano, "big_endian");
     this.writeUint64(value.ts_unix_nano, "big_endian");
     this.writeUint32(value.flags, "big_endian");
-    this.writeUint16(value.attributes.length, "big_endian");
+    this.writeLength(value.attributes.length, "uint16", "big_endian");
     for (let value_attributes__iter_index = 0; value_attributes__iter_index < value.attributes.length; value_attributes__iter_index++) {
       const value_attributes__iter = value.attributes[value_attributes__iter_index];
       const encoder_value_attributes__iter = new LabelPairEncoder();
-      const encoded_value_attributes__iter = encoder_value_attributes__iter.encode(value_attributes__iter);
-      for (const byte of encoded_value_attributes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_attributes__iter);
+      encoder_value_attributes__iter.encodeContent(value_attributes__iter);
+      this.endNested(encoder_value_attributes__iter);
     }
-    this.writeUint16(value.exemplars.length, "big_endian");
+    this.writeLength(value.exemplars.length, "uint16", "big_endian");
     for (let value_exemplars__iter_index = 0; value_exemplars__iter_index < value.exemplars.length; value_exemplars__iter_index++) {
       const value_exemplars__iter = value.exemplars[value_exemplars__iter_index];
       const encoder_value_exemplars__iter = new MetricExemplarV2Encoder();
-      const encoded_value_exemplars__iter = encoder_value_exemplars__iter.encode(value_exemplars__iter);
-      for (const byte of encoded_value_exemplars__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_exemplars__iter);
+      encoder_value_exemplars__iter.encodeContent(value_exemplars__iter);
+      this.endNested(encoder_value_exemplars__iter);
     }
     this.writeUint64(value.count, "big_endian");
     this.writeUint8(value.has_sum);
@@ -7437,54 +6775,48 @@ export class HistogramPointV2Encoder extends BitStreamEncoder {
     this.writeFloat64(value.min, "big_endian");
     this.writeUint8(value.has_max);
     this.writeFloat64(value.max, "big_endian");
-    this.writeUint32(value.explicit_bounds.length, "big_endian");
+    this.writeLength(value.explicit_bounds.length, "uint32", "big_endian");
     for (let value_explicit_bounds__iter_index = 0; value_explicit_bounds__iter_index < value.explicit_bounds.length; value_explicit_bounds__iter_index++) {
       const value_explicit_bounds__iter = value.explicit_bounds[value_explicit_bounds__iter_index];
       this.writeFloat64(value_explicit_bounds__iter, "big_endian");
     }
-    this.writeUint32(value.bucket_counts.length, "big_endian");
+    this.writeLength(value.bucket_counts.length, "uint32", "big_endian");
     for (let value_bucket_counts__iter_index = 0; value_bucket_counts__iter_index < value.bucket_counts.length; value_bucket_counts__iter_index++) {
       const value_bucket_counts__iter = value.bucket_counts[value_bucket_counts__iter_index];
       this.writeUint64(value_bucket_counts__iter, "big_endian");
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a HistogramPointV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: HistogramPointV2): number {
+  calculateSize(value: HistogramPointV2Input): number {
     let size = 0;
     size += 25; // tag (const) + descriptor_id + start_unix_nano + ts_unix_nano + flags
-    // attributes: array (kind: length_prefixed)
-    for (const item of value.attributes) {
-      const attributes_itemEncoder = new LabelPairEncoder();
-      size += attributes_itemEncoder.calculateSize(item);
+    {
+      const attributes_encoder = new LabelPairEncoder();
+      for (const attributes_item of value.attributes) {
+        size += attributes_encoder.calculateSize(attributes_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // exemplars: array (kind: length_prefixed)
-    for (const item of value.exemplars) {
-      const exemplars_itemEncoder = new MetricExemplarV2Encoder();
-      size += exemplars_itemEncoder.calculateSize(item);
+    size += 2; // attributes length prefix (uint16)
+    {
+      const exemplars_encoder = new MetricExemplarV2Encoder();
+      for (const exemplars_item of value.exemplars) {
+        size += exemplars_encoder.calculateSize(exemplars_item);
+      }
     }
-    size += 37; // length prefix (uint16) + count + has_sum + sum + has_min + min + has_max + max
-    // explicit_bounds: array (kind: length_prefixed)
-    for (const item of value.explicit_bounds) {
-      size += 8;
-    }
-    size += 4; // length prefix (uint32)
-    // bucket_counts: array (kind: length_prefixed)
-    for (const item of value.bucket_counts) {
-      size += 8;
-    }
-    size += 4; // length prefix (uint32)
+    size += 37; // exemplars length prefix (uint16) + count + has_sum + sum + has_min + min + has_max + max
+    size += value.explicit_bounds.length * 8;
+    size += 4; // explicit_bounds length prefix (uint32)
+    size += value.bucket_counts.length * 8;
+    size += 4; // bucket_counts length prefix (uint32)
     return size;
   }
 }
 
 export class HistogramPointV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -7493,72 +6825,55 @@ export class HistogramPointV2Decoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 2) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 2, got " + value.tag);
+    }
     value.descriptor_id = this.readUint32("big_endian");
     value.start_unix_nano = this.readUint64("big_endian");
     value.ts_unix_nano = this.readUint64("big_endian");
     value.flags = this.readUint32("big_endian");
     value.attributes = [];
     const attributes_length = this.readUint16("big_endian");
-    for (let i = 0; i < attributes_length; i++) {
+    const attributes_length_checked = this.checkItemCount(attributes_length, 24);
+    for (let i = 0; i < attributes_length_checked; i++) {
       let attributes__iter: any;
       attributes__iter = {};
       const attributes__iter_key_length = this.readUint8();
-      const attributes__iter_key_bytes = this.readBytesSlice(attributes__iter_key_length);
-      try {
-        attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.key = this.decodeText(this.readBytesSlice(attributes__iter_key_length), "utf8", "big_endian");
       const attributes__iter_value_length = this.readUint16("big_endian");
-      const attributes__iter_value_bytes = this.readBytesSlice(attributes__iter_value_length);
-      try {
-        attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.value = this.decodeText(this.readBytesSlice(attributes__iter_value_length), "utf8", "big_endian");
       value.attributes.push(attributes__iter);
     }
     value.exemplars = [];
     const exemplars_length = this.readUint16("big_endian");
-    for (let i = 0; i < exemplars_length; i++) {
+    const exemplars_length_checked = this.checkItemCount(exemplars_length, 344);
+    for (let i = 0; i < exemplars_length_checked; i++) {
       let exemplars__iter: any;
       exemplars__iter = {};
       exemplars__iter.ts_unix_nano = this.readUint64("big_endian");
       exemplars__iter.number = {};
-      const discriminator = this.peekUint8();
-      if (discriminator === 1) {
-        const decoder = new IntegerValueV2Decoder(this.bytes.slice(this.byteOffset), exemplars__iter.number);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        exemplars__iter.number.value = { type: 'IntegerValueV2', value: decodedValue };
-      }
-      else if (discriminator === 2) {
-        const decoder = new DoubleValueV2Decoder(this.bytes.slice(this.byteOffset), exemplars__iter.number);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        exemplars__iter.number.value = { type: 'DoubleValueV2', value: decodedValue };
-      } else {
-        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+      {
+        const discriminator = this.peekUint8();
+        if (discriminator === 1) {
+          const decodedValue = this.decodeWith(new IntegerValueV2Decoder(this.inputBytes, exemplars__iter.number));
+          exemplars__iter.number.value = { type: 'IntegerValueV2', value: decodedValue };
+        } else if (discriminator === 2) {
+          const decodedValue = this.decodeWith(new DoubleValueV2Decoder(this.inputBytes, exemplars__iter.number));
+          exemplars__iter.number.value = { type: 'DoubleValueV2', value: decodedValue };
+        } else {
+          throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+        }
       }
       exemplars__iter.filtered_attrs = [];
       const exemplars__iter_filtered_attrs_length = this.readUint16("big_endian");
-      for (let i = 0; i < exemplars__iter_filtered_attrs_length; i++) {
+      const exemplars__iter_filtered_attrs_length_checked = this.checkItemCount(exemplars__iter_filtered_attrs_length, 24);
+      for (let i = 0; i < exemplars__iter_filtered_attrs_length_checked; i++) {
         let exemplars__iter_filtered_attrs__iter: any;
         exemplars__iter_filtered_attrs__iter = {};
         const exemplars__iter_filtered_attrs__iter_key_length = this.readUint8();
-        const exemplars__iter_filtered_attrs__iter_key_bytes = this.readBytesSlice(exemplars__iter_filtered_attrs__iter_key_length);
-        try {
-          exemplars__iter_filtered_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(exemplars__iter_filtered_attrs__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        exemplars__iter_filtered_attrs__iter.key = this.decodeText(this.readBytesSlice(exemplars__iter_filtered_attrs__iter_key_length), "utf8", "big_endian");
         const exemplars__iter_filtered_attrs__iter_value_length = this.readUint16("big_endian");
-        const exemplars__iter_filtered_attrs__iter_value_bytes = this.readBytesSlice(exemplars__iter_filtered_attrs__iter_value_length);
-        try {
-          exemplars__iter_filtered_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(exemplars__iter_filtered_attrs__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        exemplars__iter_filtered_attrs__iter.value = this.decodeText(this.readBytesSlice(exemplars__iter_filtered_attrs__iter_value_length), "utf8", "big_endian");
         exemplars__iter.filtered_attrs.push(exemplars__iter_filtered_attrs__iter);
       }
       exemplars__iter.trace_id = [];
@@ -7584,14 +6899,16 @@ export class HistogramPointV2Decoder extends SeekableBitStreamDecoder {
     value.max = this.readFloat64("big_endian");
     value.explicit_bounds = [];
     const explicit_bounds_length = this.readUint32("big_endian");
-    for (let i = 0; i < explicit_bounds_length; i++) {
+    const explicit_bounds_length_checked = this.checkItemCount(explicit_bounds_length, 64);
+    for (let i = 0; i < explicit_bounds_length_checked; i++) {
       let explicit_bounds__iter: any;
       explicit_bounds__iter = this.readFloat64("big_endian");
       value.explicit_bounds.push(explicit_bounds__iter);
     }
     value.bucket_counts = [];
     const bucket_counts_length = this.readUint32("big_endian");
-    for (let i = 0; i < bucket_counts_length; i++) {
+    const bucket_counts_length_checked = this.checkItemCount(bucket_counts_length, 64);
+    for (let i = 0; i < bucket_counts_length_checked; i++) {
       let bucket_counts__iter: any;
       bucket_counts__iter = this.readUint64("big_endian");
       value.bucket_counts.push(bucket_counts__iter);
@@ -7842,44 +7159,42 @@ export interface ExponentialHistogramPointV2Output {
 export type ExponentialHistogramPointV2 = ExponentialHistogramPointV2Output;
 
 export class ExponentialHistogramPointV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: ExponentialHistogramPointV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: ExponentialHistogramPointV2Input): void {
     this.writeUint8(3);
     this.writeUint32(value.descriptor_id, "big_endian");
     this.writeUint64(value.start_unix_nano, "big_endian");
     this.writeUint64(value.ts_unix_nano, "big_endian");
     this.writeUint32(value.flags, "big_endian");
-    this.writeUint16(value.attributes.length, "big_endian");
+    this.writeLength(value.attributes.length, "uint16", "big_endian");
     for (let value_attributes__iter_index = 0; value_attributes__iter_index < value.attributes.length; value_attributes__iter_index++) {
       const value_attributes__iter = value.attributes[value_attributes__iter_index];
       const encoder_value_attributes__iter = new LabelPairEncoder();
-      const encoded_value_attributes__iter = encoder_value_attributes__iter.encode(value_attributes__iter);
-      for (const byte of encoded_value_attributes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_attributes__iter);
+      encoder_value_attributes__iter.encodeContent(value_attributes__iter);
+      this.endNested(encoder_value_attributes__iter);
     }
-    this.writeUint16(value.exemplars.length, "big_endian");
+    this.writeLength(value.exemplars.length, "uint16", "big_endian");
     for (let value_exemplars__iter_index = 0; value_exemplars__iter_index < value.exemplars.length; value_exemplars__iter_index++) {
       const value_exemplars__iter = value.exemplars[value_exemplars__iter_index];
       const encoder_value_exemplars__iter = new MetricExemplarV2Encoder();
-      const encoded_value_exemplars__iter = encoder_value_exemplars__iter.encode(value_exemplars__iter);
-      for (const byte of encoded_value_exemplars__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_exemplars__iter);
+      encoder_value_exemplars__iter.encodeContent(value_exemplars__iter);
+      this.endNested(encoder_value_exemplars__iter);
     }
     const encoder_count = new MetricCountV2Encoder();
-    const encoded_count = encoder_count.encode(value.count);
-    for (const byte of encoded_count) {
-      this.writeUint8(byte);
-    }
+    this.beginNested(encoder_count);
+    encoder_count.encodeContent(value.count);
+    this.endNested(encoder_count);
     this.writeUint8(value.has_sum);
     this.writeFloat64(value.sum, "big_endian");
     this.writeUint8(value.has_min);
@@ -7889,72 +7204,58 @@ export class ExponentialHistogramPointV2Encoder extends BitStreamEncoder {
     this.writeInt32(value.scale, "big_endian");
     this.writeFloat64(value.zero_threshold, "big_endian");
     const encoder_zero_count = new MetricCountV2Encoder();
-    const encoded_zero_count = encoder_zero_count.encode(value.zero_count);
-    for (const byte of encoded_zero_count) {
-      this.writeUint8(byte);
-    }
+    this.beginNested(encoder_zero_count);
+    encoder_zero_count.encodeContent(value.zero_count);
+    this.endNested(encoder_zero_count);
     const encoder_positive = new SparseBucketsV2Encoder();
-    const encoded_positive = encoder_positive.encode(value.positive);
-    for (const byte of encoded_positive) {
-      this.writeUint8(byte);
-    }
+    this.beginNested(encoder_positive);
+    encoder_positive.encodeContent(value.positive);
+    this.endNested(encoder_positive);
     const encoder_negative = new SparseBucketsV2Encoder();
-    const encoded_negative = encoder_negative.encode(value.negative);
-    for (const byte of encoded_negative) {
-      this.writeUint8(byte);
-    }
-    this.writeUint32(value.custom_bounds.length, "big_endian");
+    this.beginNested(encoder_negative);
+    encoder_negative.encodeContent(value.negative);
+    this.endNested(encoder_negative);
+    this.writeLength(value.custom_bounds.length, "uint32", "big_endian");
     for (let value_custom_bounds__iter_index = 0; value_custom_bounds__iter_index < value.custom_bounds.length; value_custom_bounds__iter_index++) {
       const value_custom_bounds__iter = value.custom_bounds[value_custom_bounds__iter_index];
       this.writeFloat64(value_custom_bounds__iter, "big_endian");
     }
     this.writeUint8(value.reset_hint);
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a ExponentialHistogramPointV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: ExponentialHistogramPointV2): number {
+  calculateSize(value: ExponentialHistogramPointV2Input): number {
     let size = 0;
     size += 25; // tag (const) + descriptor_id + start_unix_nano + ts_unix_nano + flags
-    // attributes: array (kind: length_prefixed)
-    for (const item of value.attributes) {
-      const attributes_itemEncoder = new LabelPairEncoder();
-      size += attributes_itemEncoder.calculateSize(item);
+    {
+      const attributes_encoder = new LabelPairEncoder();
+      for (const attributes_item of value.attributes) {
+        size += attributes_encoder.calculateSize(attributes_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // exemplars: array (kind: length_prefixed)
-    for (const item of value.exemplars) {
-      const exemplars_itemEncoder = new MetricExemplarV2Encoder();
-      size += exemplars_itemEncoder.calculateSize(item);
+    size += 2; // attributes length prefix (uint16)
+    {
+      const exemplars_encoder = new MetricExemplarV2Encoder();
+      for (const exemplars_item of value.exemplars) {
+        size += exemplars_encoder.calculateSize(exemplars_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // count: custom type (MetricCountV2)
-    const count_encoder = new MetricCountV2Encoder();
-    size += count_encoder.calculateSize(value.count);
+    size += 2; // exemplars length prefix (uint16)
+    size += new MetricCountV2Encoder().calculateSize(value.count); // count
     size += 39; // has_sum + sum + has_min + min + has_max + max + scale + zero_threshold
-    // zero_count: custom type (MetricCountV2)
-    const zero_count_encoder = new MetricCountV2Encoder();
-    size += zero_count_encoder.calculateSize(value.zero_count);
-    // positive: custom type (SparseBucketsV2)
-    const positive_encoder = new SparseBucketsV2Encoder();
-    size += positive_encoder.calculateSize(value.positive);
-    // negative: custom type (SparseBucketsV2)
-    const negative_encoder = new SparseBucketsV2Encoder();
-    size += negative_encoder.calculateSize(value.negative);
-    // custom_bounds: array (kind: length_prefixed)
-    for (const item of value.custom_bounds) {
-      size += 8;
-    }
-    size += 5; // length prefix (uint32) + reset_hint
+    size += new MetricCountV2Encoder().calculateSize(value.zero_count); // zero_count
+    size += new SparseBucketsV2Encoder().calculateSize(value.positive); // positive
+    size += new SparseBucketsV2Encoder().calculateSize(value.negative); // negative
+    size += value.custom_bounds.length * 8;
+    size += 5; // custom_bounds length prefix (uint32) + reset_hint
     return size;
   }
 }
 
 export class ExponentialHistogramPointV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -7963,72 +7264,55 @@ export class ExponentialHistogramPointV2Decoder extends SeekableBitStreamDecoder
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 3) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 3, got " + value.tag);
+    }
     value.descriptor_id = this.readUint32("big_endian");
     value.start_unix_nano = this.readUint64("big_endian");
     value.ts_unix_nano = this.readUint64("big_endian");
     value.flags = this.readUint32("big_endian");
     value.attributes = [];
     const attributes_length = this.readUint16("big_endian");
-    for (let i = 0; i < attributes_length; i++) {
+    const attributes_length_checked = this.checkItemCount(attributes_length, 24);
+    for (let i = 0; i < attributes_length_checked; i++) {
       let attributes__iter: any;
       attributes__iter = {};
       const attributes__iter_key_length = this.readUint8();
-      const attributes__iter_key_bytes = this.readBytesSlice(attributes__iter_key_length);
-      try {
-        attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.key = this.decodeText(this.readBytesSlice(attributes__iter_key_length), "utf8", "big_endian");
       const attributes__iter_value_length = this.readUint16("big_endian");
-      const attributes__iter_value_bytes = this.readBytesSlice(attributes__iter_value_length);
-      try {
-        attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.value = this.decodeText(this.readBytesSlice(attributes__iter_value_length), "utf8", "big_endian");
       value.attributes.push(attributes__iter);
     }
     value.exemplars = [];
     const exemplars_length = this.readUint16("big_endian");
-    for (let i = 0; i < exemplars_length; i++) {
+    const exemplars_length_checked = this.checkItemCount(exemplars_length, 344);
+    for (let i = 0; i < exemplars_length_checked; i++) {
       let exemplars__iter: any;
       exemplars__iter = {};
       exemplars__iter.ts_unix_nano = this.readUint64("big_endian");
       exemplars__iter.number = {};
-      const discriminator = this.peekUint8();
-      if (discriminator === 1) {
-        const decoder = new IntegerValueV2Decoder(this.bytes.slice(this.byteOffset), exemplars__iter.number);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        exemplars__iter.number.value = { type: 'IntegerValueV2', value: decodedValue };
-      }
-      else if (discriminator === 2) {
-        const decoder = new DoubleValueV2Decoder(this.bytes.slice(this.byteOffset), exemplars__iter.number);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        exemplars__iter.number.value = { type: 'DoubleValueV2', value: decodedValue };
-      } else {
-        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+      {
+        const discriminator = this.peekUint8();
+        if (discriminator === 1) {
+          const decodedValue = this.decodeWith(new IntegerValueV2Decoder(this.inputBytes, exemplars__iter.number));
+          exemplars__iter.number.value = { type: 'IntegerValueV2', value: decodedValue };
+        } else if (discriminator === 2) {
+          const decodedValue = this.decodeWith(new DoubleValueV2Decoder(this.inputBytes, exemplars__iter.number));
+          exemplars__iter.number.value = { type: 'DoubleValueV2', value: decodedValue };
+        } else {
+          throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+        }
       }
       exemplars__iter.filtered_attrs = [];
       const exemplars__iter_filtered_attrs_length = this.readUint16("big_endian");
-      for (let i = 0; i < exemplars__iter_filtered_attrs_length; i++) {
+      const exemplars__iter_filtered_attrs_length_checked = this.checkItemCount(exemplars__iter_filtered_attrs_length, 24);
+      for (let i = 0; i < exemplars__iter_filtered_attrs_length_checked; i++) {
         let exemplars__iter_filtered_attrs__iter: any;
         exemplars__iter_filtered_attrs__iter = {};
         const exemplars__iter_filtered_attrs__iter_key_length = this.readUint8();
-        const exemplars__iter_filtered_attrs__iter_key_bytes = this.readBytesSlice(exemplars__iter_filtered_attrs__iter_key_length);
-        try {
-          exemplars__iter_filtered_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(exemplars__iter_filtered_attrs__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        exemplars__iter_filtered_attrs__iter.key = this.decodeText(this.readBytesSlice(exemplars__iter_filtered_attrs__iter_key_length), "utf8", "big_endian");
         const exemplars__iter_filtered_attrs__iter_value_length = this.readUint16("big_endian");
-        const exemplars__iter_filtered_attrs__iter_value_bytes = this.readBytesSlice(exemplars__iter_filtered_attrs__iter_value_length);
-        try {
-          exemplars__iter_filtered_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(exemplars__iter_filtered_attrs__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        exemplars__iter_filtered_attrs__iter.value = this.decodeText(this.readBytesSlice(exemplars__iter_filtered_attrs__iter_value_length), "utf8", "big_endian");
         exemplars__iter.filtered_attrs.push(exemplars__iter_filtered_attrs__iter);
       }
       exemplars__iter.trace_id = [];
@@ -8046,20 +7330,17 @@ export class ExponentialHistogramPointV2Decoder extends SeekableBitStreamDecoder
       value.exemplars.push(exemplars__iter);
     }
     value.count = {};
-    const discriminator = this.peekUint8();
-    if (discriminator === 1) {
-      const decoder = new IntegerCountV2Decoder(this.bytes.slice(this.byteOffset), value.count);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.count.value = { type: 'IntegerCountV2', value: decodedValue };
-    }
-    else if (discriminator === 2) {
-      const decoder = new FloatCountV2Decoder(this.bytes.slice(this.byteOffset), value.count);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.count.value = { type: 'FloatCountV2', value: decodedValue };
-    } else {
-      throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+    {
+      const discriminator = this.peekUint8();
+      if (discriminator === 1) {
+        const decodedValue = this.decodeWith(new IntegerCountV2Decoder(this.inputBytes, value.count));
+        value.count.value = { type: 'IntegerCountV2', value: decodedValue };
+      } else if (discriminator === 2) {
+        const decodedValue = this.decodeWith(new FloatCountV2Decoder(this.inputBytes, value.count));
+        value.count.value = { type: 'FloatCountV2', value: decodedValue };
+      } else {
+        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+      }
     }
     value.has_sum = this.readUint8();
     value.sum = this.readFloat64("big_endian");
@@ -8070,49 +7351,45 @@ export class ExponentialHistogramPointV2Decoder extends SeekableBitStreamDecoder
     value.scale = this.readInt32("big_endian");
     value.zero_threshold = this.readFloat64("big_endian");
     value.zero_count = {};
-    const zeroCountDiscriminator = this.peekUint8();
-    if (zeroCountDiscriminator === 1) {
-      const decoder = new IntegerCountV2Decoder(this.bytes.slice(this.byteOffset), value.zero_count);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.zero_count.value = { type: 'IntegerCountV2', value: decodedValue };
-    }
-    else if (zeroCountDiscriminator === 2) {
-      const decoder = new FloatCountV2Decoder(this.bytes.slice(this.byteOffset), value.zero_count);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.zero_count.value = { type: 'FloatCountV2', value: decodedValue };
-    } else {
-      throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${zeroCountDiscriminator.toString(16)}`);
+    {
+      const discriminator = this.peekUint8();
+      if (discriminator === 1) {
+        const decodedValue = this.decodeWith(new IntegerCountV2Decoder(this.inputBytes, value.zero_count));
+        value.zero_count.value = { type: 'IntegerCountV2', value: decodedValue };
+      } else if (discriminator === 2) {
+        const decodedValue = this.decodeWith(new FloatCountV2Decoder(this.inputBytes, value.zero_count));
+        value.zero_count.value = { type: 'FloatCountV2', value: decodedValue };
+      } else {
+        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+      }
     }
     value.positive = {};
     value.positive.offset = this.readInt32("big_endian");
     value.positive.deltas = [];
     const positive_deltas_length = this.readUint32("big_endian");
-    for (let i = 0; i < positive_deltas_length; i++) {
+    const positive_deltas_length_checked = this.checkItemCount(positive_deltas_length, 32);
+    for (let i = 0; i < positive_deltas_length_checked; i++) {
       let positive_deltas__iter: any;
       positive_deltas__iter = this.readInt32("big_endian");
       value.positive.deltas.push(positive_deltas__iter);
     }
     value.positive.counts = [];
     const positive_counts_length = this.readUint32("big_endian");
-    for (let i = 0; i < positive_counts_length; i++) {
+    const positive_counts_length_checked = this.checkItemCount(positive_counts_length, 72);
+    for (let i = 0; i < positive_counts_length_checked; i++) {
       let positive_counts__iter: any;
       positive_counts__iter = {};
-      const discriminator = this.peekUint8();
-      if (discriminator === 1) {
-        const decoder = new IntegerCountV2Decoder(this.bytes.slice(this.byteOffset), positive_counts__iter);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        positive_counts__iter.value = { type: 'IntegerCountV2', value: decodedValue };
-      }
-      else if (discriminator === 2) {
-        const decoder = new FloatCountV2Decoder(this.bytes.slice(this.byteOffset), positive_counts__iter);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        positive_counts__iter.value = { type: 'FloatCountV2', value: decodedValue };
-      } else {
-        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+      {
+        const discriminator = this.peekUint8();
+        if (discriminator === 1) {
+          const decodedValue = this.decodeWith(new IntegerCountV2Decoder(this.inputBytes, positive_counts__iter));
+          positive_counts__iter.value = { type: 'IntegerCountV2', value: decodedValue };
+        } else if (discriminator === 2) {
+          const decodedValue = this.decodeWith(new FloatCountV2Decoder(this.inputBytes, positive_counts__iter));
+          positive_counts__iter.value = { type: 'FloatCountV2', value: decodedValue };
+        } else {
+          throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+        }
       }
       value.positive.counts.push(positive_counts__iter);
     }
@@ -8120,36 +7397,36 @@ export class ExponentialHistogramPointV2Decoder extends SeekableBitStreamDecoder
     value.negative.offset = this.readInt32("big_endian");
     value.negative.deltas = [];
     const negative_deltas_length = this.readUint32("big_endian");
-    for (let i = 0; i < negative_deltas_length; i++) {
+    const negative_deltas_length_checked = this.checkItemCount(negative_deltas_length, 32);
+    for (let i = 0; i < negative_deltas_length_checked; i++) {
       let negative_deltas__iter: any;
       negative_deltas__iter = this.readInt32("big_endian");
       value.negative.deltas.push(negative_deltas__iter);
     }
     value.negative.counts = [];
     const negative_counts_length = this.readUint32("big_endian");
-    for (let i = 0; i < negative_counts_length; i++) {
+    const negative_counts_length_checked = this.checkItemCount(negative_counts_length, 72);
+    for (let i = 0; i < negative_counts_length_checked; i++) {
       let negative_counts__iter: any;
       negative_counts__iter = {};
-      const discriminator = this.peekUint8();
-      if (discriminator === 1) {
-        const decoder = new IntegerCountV2Decoder(this.bytes.slice(this.byteOffset), negative_counts__iter);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        negative_counts__iter.value = { type: 'IntegerCountV2', value: decodedValue };
-      }
-      else if (discriminator === 2) {
-        const decoder = new FloatCountV2Decoder(this.bytes.slice(this.byteOffset), negative_counts__iter);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        negative_counts__iter.value = { type: 'FloatCountV2', value: decodedValue };
-      } else {
-        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+      {
+        const discriminator = this.peekUint8();
+        if (discriminator === 1) {
+          const decodedValue = this.decodeWith(new IntegerCountV2Decoder(this.inputBytes, negative_counts__iter));
+          negative_counts__iter.value = { type: 'IntegerCountV2', value: decodedValue };
+        } else if (discriminator === 2) {
+          const decodedValue = this.decodeWith(new FloatCountV2Decoder(this.inputBytes, negative_counts__iter));
+          negative_counts__iter.value = { type: 'FloatCountV2', value: decodedValue };
+        } else {
+          throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+        }
       }
       value.negative.counts.push(negative_counts__iter);
     }
     value.custom_bounds = [];
     const custom_bounds_length = this.readUint32("big_endian");
-    for (let i = 0; i < custom_bounds_length; i++) {
+    const custom_bounds_length_checked = this.checkItemCount(custom_bounds_length, 64);
+    for (let i = 0; i < custom_bounds_length_checked; i++) {
       let custom_bounds__iter: any;
       custom_bounds__iter = this.readFloat64("big_endian");
       value.custom_bounds.push(custom_bounds__iter);
@@ -8299,84 +7576,83 @@ export interface SummaryPointV2Output {
 export type SummaryPointV2 = SummaryPointV2Output;
 
 export class SummaryPointV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: SummaryPointV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: SummaryPointV2Input): void {
     this.writeUint8(4);
     this.writeUint32(value.descriptor_id, "big_endian");
     this.writeUint64(value.start_unix_nano, "big_endian");
     this.writeUint64(value.ts_unix_nano, "big_endian");
     this.writeUint32(value.flags, "big_endian");
-    this.writeUint16(value.attributes.length, "big_endian");
+    this.writeLength(value.attributes.length, "uint16", "big_endian");
     for (let value_attributes__iter_index = 0; value_attributes__iter_index < value.attributes.length; value_attributes__iter_index++) {
       const value_attributes__iter = value.attributes[value_attributes__iter_index];
       const encoder_value_attributes__iter = new LabelPairEncoder();
-      const encoded_value_attributes__iter = encoder_value_attributes__iter.encode(value_attributes__iter);
-      for (const byte of encoded_value_attributes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_attributes__iter);
+      encoder_value_attributes__iter.encodeContent(value_attributes__iter);
+      this.endNested(encoder_value_attributes__iter);
     }
-    this.writeUint16(value.exemplars.length, "big_endian");
+    this.writeLength(value.exemplars.length, "uint16", "big_endian");
     for (let value_exemplars__iter_index = 0; value_exemplars__iter_index < value.exemplars.length; value_exemplars__iter_index++) {
       const value_exemplars__iter = value.exemplars[value_exemplars__iter_index];
       const encoder_value_exemplars__iter = new MetricExemplarV2Encoder();
-      const encoded_value_exemplars__iter = encoder_value_exemplars__iter.encode(value_exemplars__iter);
-      for (const byte of encoded_value_exemplars__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_exemplars__iter);
+      encoder_value_exemplars__iter.encodeContent(value_exemplars__iter);
+      this.endNested(encoder_value_exemplars__iter);
     }
     this.writeUint64(value.count, "big_endian");
     this.writeFloat64(value.sum, "big_endian");
-    this.writeUint16(value.quantiles.length, "big_endian");
+    this.writeLength(value.quantiles.length, "uint16", "big_endian");
     for (let value_quantiles__iter_index = 0; value_quantiles__iter_index < value.quantiles.length; value_quantiles__iter_index++) {
       const value_quantiles__iter = value.quantiles[value_quantiles__iter_index];
       const encoder_value_quantiles__iter = new QuantileValueV2Encoder();
-      const encoded_value_quantiles__iter = encoder_value_quantiles__iter.encode(value_quantiles__iter);
-      for (const byte of encoded_value_quantiles__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_quantiles__iter);
+      encoder_value_quantiles__iter.encodeContent(value_quantiles__iter);
+      this.endNested(encoder_value_quantiles__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a SummaryPointV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: SummaryPointV2): number {
+  calculateSize(value: SummaryPointV2Input): number {
     let size = 0;
     size += 25; // tag (const) + descriptor_id + start_unix_nano + ts_unix_nano + flags
-    // attributes: array (kind: length_prefixed)
-    for (const item of value.attributes) {
-      const attributes_itemEncoder = new LabelPairEncoder();
-      size += attributes_itemEncoder.calculateSize(item);
+    {
+      const attributes_encoder = new LabelPairEncoder();
+      for (const attributes_item of value.attributes) {
+        size += attributes_encoder.calculateSize(attributes_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // exemplars: array (kind: length_prefixed)
-    for (const item of value.exemplars) {
-      const exemplars_itemEncoder = new MetricExemplarV2Encoder();
-      size += exemplars_itemEncoder.calculateSize(item);
+    size += 2; // attributes length prefix (uint16)
+    {
+      const exemplars_encoder = new MetricExemplarV2Encoder();
+      for (const exemplars_item of value.exemplars) {
+        size += exemplars_encoder.calculateSize(exemplars_item);
+      }
     }
-    size += 18; // length prefix (uint16) + count + sum
-    // quantiles: array (kind: length_prefixed)
-    for (const item of value.quantiles) {
-      const quantiles_itemEncoder = new QuantileValueV2Encoder();
-      size += quantiles_itemEncoder.calculateSize(item);
+    size += 18; // exemplars length prefix (uint16) + count + sum
+    {
+      const quantiles_encoder = new QuantileValueV2Encoder();
+      for (const quantiles_item of value.quantiles) {
+        size += quantiles_encoder.calculateSize(quantiles_item);
+      }
     }
-    size += 2; // length prefix (uint16)
+    size += 2; // quantiles length prefix (uint16)
     return size;
   }
 }
 
 export class SummaryPointV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -8385,72 +7661,55 @@ export class SummaryPointV2Decoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 4) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 4, got " + value.tag);
+    }
     value.descriptor_id = this.readUint32("big_endian");
     value.start_unix_nano = this.readUint64("big_endian");
     value.ts_unix_nano = this.readUint64("big_endian");
     value.flags = this.readUint32("big_endian");
     value.attributes = [];
     const attributes_length = this.readUint16("big_endian");
-    for (let i = 0; i < attributes_length; i++) {
+    const attributes_length_checked = this.checkItemCount(attributes_length, 24);
+    for (let i = 0; i < attributes_length_checked; i++) {
       let attributes__iter: any;
       attributes__iter = {};
       const attributes__iter_key_length = this.readUint8();
-      const attributes__iter_key_bytes = this.readBytesSlice(attributes__iter_key_length);
-      try {
-        attributes__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.key = this.decodeText(this.readBytesSlice(attributes__iter_key_length), "utf8", "big_endian");
       const attributes__iter_value_length = this.readUint16("big_endian");
-      const attributes__iter_value_bytes = this.readBytesSlice(attributes__iter_value_length);
-      try {
-        attributes__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(attributes__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      attributes__iter.value = this.decodeText(this.readBytesSlice(attributes__iter_value_length), "utf8", "big_endian");
       value.attributes.push(attributes__iter);
     }
     value.exemplars = [];
     const exemplars_length = this.readUint16("big_endian");
-    for (let i = 0; i < exemplars_length; i++) {
+    const exemplars_length_checked = this.checkItemCount(exemplars_length, 344);
+    for (let i = 0; i < exemplars_length_checked; i++) {
       let exemplars__iter: any;
       exemplars__iter = {};
       exemplars__iter.ts_unix_nano = this.readUint64("big_endian");
       exemplars__iter.number = {};
-      const discriminator = this.peekUint8();
-      if (discriminator === 1) {
-        const decoder = new IntegerValueV2Decoder(this.bytes.slice(this.byteOffset), exemplars__iter.number);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        exemplars__iter.number.value = { type: 'IntegerValueV2', value: decodedValue };
-      }
-      else if (discriminator === 2) {
-        const decoder = new DoubleValueV2Decoder(this.bytes.slice(this.byteOffset), exemplars__iter.number);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        exemplars__iter.number.value = { type: 'DoubleValueV2', value: decodedValue };
-      } else {
-        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+      {
+        const discriminator = this.peekUint8();
+        if (discriminator === 1) {
+          const decodedValue = this.decodeWith(new IntegerValueV2Decoder(this.inputBytes, exemplars__iter.number));
+          exemplars__iter.number.value = { type: 'IntegerValueV2', value: decodedValue };
+        } else if (discriminator === 2) {
+          const decodedValue = this.decodeWith(new DoubleValueV2Decoder(this.inputBytes, exemplars__iter.number));
+          exemplars__iter.number.value = { type: 'DoubleValueV2', value: decodedValue };
+        } else {
+          throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+        }
       }
       exemplars__iter.filtered_attrs = [];
       const exemplars__iter_filtered_attrs_length = this.readUint16("big_endian");
-      for (let i = 0; i < exemplars__iter_filtered_attrs_length; i++) {
+      const exemplars__iter_filtered_attrs_length_checked = this.checkItemCount(exemplars__iter_filtered_attrs_length, 24);
+      for (let i = 0; i < exemplars__iter_filtered_attrs_length_checked; i++) {
         let exemplars__iter_filtered_attrs__iter: any;
         exemplars__iter_filtered_attrs__iter = {};
         const exemplars__iter_filtered_attrs__iter_key_length = this.readUint8();
-        const exemplars__iter_filtered_attrs__iter_key_bytes = this.readBytesSlice(exemplars__iter_filtered_attrs__iter_key_length);
-        try {
-          exemplars__iter_filtered_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(exemplars__iter_filtered_attrs__iter_key_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        exemplars__iter_filtered_attrs__iter.key = this.decodeText(this.readBytesSlice(exemplars__iter_filtered_attrs__iter_key_length), "utf8", "big_endian");
         const exemplars__iter_filtered_attrs__iter_value_length = this.readUint16("big_endian");
-        const exemplars__iter_filtered_attrs__iter_value_bytes = this.readBytesSlice(exemplars__iter_filtered_attrs__iter_value_length);
-        try {
-          exemplars__iter_filtered_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(exemplars__iter_filtered_attrs__iter_value_bytes);
-        } catch (e) {
-          throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-        }
+        exemplars__iter_filtered_attrs__iter.value = this.decodeText(this.readBytesSlice(exemplars__iter_filtered_attrs__iter_value_length), "utf8", "big_endian");
         exemplars__iter.filtered_attrs.push(exemplars__iter_filtered_attrs__iter);
       }
       exemplars__iter.trace_id = [];
@@ -8471,7 +7730,8 @@ export class SummaryPointV2Decoder extends SeekableBitStreamDecoder {
     value.sum = this.readFloat64("big_endian");
     value.quantiles = [];
     const quantiles_length = this.readUint16("big_endian");
-    for (let i = 0; i < quantiles_length; i++) {
+    const quantiles_length_checked = this.checkItemCount(quantiles_length, 128);
+    for (let i = 0; i < quantiles_length_checked; i++) {
       let quantiles__iter: any;
       quantiles__iter = {};
       quantiles__iter.quantile = this.readFloat64("big_endian");
@@ -8529,50 +7789,43 @@ export const enum MetricNumberV2ValueVariant {
 }
 
 export class MetricNumberV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: MetricNumberV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: MetricNumberV2Input): void {
     if (value.value.type === 'IntegerValueV2') {
       const encoder_value = new IntegerValueV2Encoder();
-      const encoded_value = encoder_value.encode(value.value.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.value.value);
+      this.endNested(encoder_value);
     }
     else if (value.value.type === 'DoubleValueV2') {
       const encoder_value = new DoubleValueV2Encoder();
-      const encoded_value = encoder_value.encode(value.value.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.value.value);
+      this.endNested(encoder_value);
     } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type: ${(value.value as any).type}`);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a MetricNumberV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: MetricNumberV2): number {
+  calculateSize(value: MetricNumberV2Input): number {
     let size = 0;
     if (value.value.type === 'IntegerValueV2') {
-      const _enc = new IntegerValueV2Encoder();
-      size += _enc.calculateSize(value.value.value);
-    }
-    else if (value.value.type === 'DoubleValueV2') {
-      const _enc = new DoubleValueV2Encoder();
-      size += _enc.calculateSize(value.value.value);
-    }
-    else {
+      size += new IntegerValueV2Encoder().calculateSize(value.value.value);
+    } else if (value.value.type === 'DoubleValueV2') {
+      size += new DoubleValueV2Encoder().calculateSize(value.value.value);
+    } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type for value: ${(value.value as any).type}`);
     }
     return size;
@@ -8580,7 +7833,7 @@ export class MetricNumberV2Encoder extends BitStreamEncoder {
 }
 
 export class MetricNumberV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -8588,20 +7841,17 @@ export class MetricNumberV2Decoder extends SeekableBitStreamDecoder {
   decode(): MetricNumberV2Output {
     const value: any = {};
 
-    const discriminator = this.peekUint8();
-    if (discriminator === 1) {
-      const decoder = new IntegerValueV2Decoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.value = { type: 'IntegerValueV2', value: decodedValue };
-    }
-    else if (discriminator === 2) {
-      const decoder = new DoubleValueV2Decoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.value = { type: 'DoubleValueV2', value: decodedValue };
-    } else {
-      throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+    {
+      const discriminator = this.peekUint8();
+      if (discriminator === 1) {
+        const decodedValue = this.decodeWith(new IntegerValueV2Decoder(this.inputBytes, value));
+        value.value = { type: 'IntegerValueV2', value: decodedValue };
+      } else if (discriminator === 2) {
+        const decodedValue = this.decodeWith(new DoubleValueV2Decoder(this.inputBytes, value));
+        value.value = { type: 'DoubleValueV2', value: decodedValue };
+      } else {
+        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+      }
     }
     return value;
   }
@@ -8654,50 +7904,43 @@ export const enum MetricCountV2ValueVariant {
 }
 
 export class MetricCountV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: MetricCountV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: MetricCountV2Input): void {
     if (value.value.type === 'IntegerCountV2') {
       const encoder_value = new IntegerCountV2Encoder();
-      const encoded_value = encoder_value.encode(value.value.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.value.value);
+      this.endNested(encoder_value);
     }
     else if (value.value.type === 'FloatCountV2') {
       const encoder_value = new FloatCountV2Encoder();
-      const encoded_value = encoder_value.encode(value.value.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.value.value);
+      this.endNested(encoder_value);
     } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type: ${(value.value as any).type}`);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a MetricCountV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: MetricCountV2): number {
+  calculateSize(value: MetricCountV2Input): number {
     let size = 0;
     if (value.value.type === 'IntegerCountV2') {
-      const _enc = new IntegerCountV2Encoder();
-      size += _enc.calculateSize(value.value.value);
-    }
-    else if (value.value.type === 'FloatCountV2') {
-      const _enc = new FloatCountV2Encoder();
-      size += _enc.calculateSize(value.value.value);
-    }
-    else {
+      size += new IntegerCountV2Encoder().calculateSize(value.value.value);
+    } else if (value.value.type === 'FloatCountV2') {
+      size += new FloatCountV2Encoder().calculateSize(value.value.value);
+    } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type for value: ${(value.value as any).type}`);
     }
     return size;
@@ -8705,7 +7948,7 @@ export class MetricCountV2Encoder extends BitStreamEncoder {
 }
 
 export class MetricCountV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -8713,20 +7956,17 @@ export class MetricCountV2Decoder extends SeekableBitStreamDecoder {
   decode(): MetricCountV2Output {
     const value: any = {};
 
-    const discriminator = this.peekUint8();
-    if (discriminator === 1) {
-      const decoder = new IntegerCountV2Decoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.value = { type: 'IntegerCountV2', value: decodedValue };
-    }
-    else if (discriminator === 2) {
-      const decoder = new FloatCountV2Decoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.value = { type: 'FloatCountV2', value: decodedValue };
-    } else {
-      throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+    {
+      const discriminator = this.peekUint8();
+      if (discriminator === 1) {
+        const decodedValue = this.decodeWith(new IntegerCountV2Decoder(this.inputBytes, value));
+        value.value = { type: 'IntegerCountV2', value: decodedValue };
+      } else if (discriminator === 2) {
+        const decodedValue = this.decodeWith(new FloatCountV2Decoder(this.inputBytes, value));
+        value.value = { type: 'FloatCountV2', value: decodedValue };
+      } else {
+        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+      }
     }
     return value;
   }
@@ -8762,32 +8002,31 @@ export interface IntegerValueV2Output {
 export type IntegerValueV2 = IntegerValueV2Output;
 
 export class IntegerValueV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: IntegerValueV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: IntegerValueV2Input): void {
     this.writeUint8(1);
     this.writeInt64(value.value, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a IntegerValueV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: IntegerValueV2): number {
+  calculateSize(_value: IntegerValueV2Input): number {
     return 9; // tag (const) + value
   }
 }
 
 export class IntegerValueV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -8796,6 +8035,9 @@ export class IntegerValueV2Decoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 1) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 1, got " + value.tag);
+    }
     value.value = this.readInt64("big_endian");
     return value;
   }
@@ -8831,32 +8073,31 @@ export interface DoubleValueV2Output {
 export type DoubleValueV2 = DoubleValueV2Output;
 
 export class DoubleValueV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: DoubleValueV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: DoubleValueV2Input): void {
     this.writeUint8(2);
     this.writeFloat64(value.value, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a DoubleValueV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: DoubleValueV2): number {
+  calculateSize(_value: DoubleValueV2Input): number {
     return 9; // tag (const) + value
   }
 }
 
 export class DoubleValueV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -8865,6 +8106,9 @@ export class DoubleValueV2Decoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 2) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 2, got " + value.tag);
+    }
     value.value = this.readFloat64("big_endian");
     return value;
   }
@@ -8900,32 +8144,31 @@ export interface IntegerCountV2Output {
 export type IntegerCountV2 = IntegerCountV2Output;
 
 export class IntegerCountV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: IntegerCountV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: IntegerCountV2Input): void {
     this.writeUint8(1);
     this.writeUint64(value.value, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a IntegerCountV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: IntegerCountV2): number {
+  calculateSize(_value: IntegerCountV2Input): number {
     return 9; // tag (const) + value
   }
 }
 
 export class IntegerCountV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -8934,6 +8177,9 @@ export class IntegerCountV2Decoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 1) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 1, got " + value.tag);
+    }
     value.value = this.readUint64("big_endian");
     return value;
   }
@@ -8969,32 +8215,31 @@ export interface FloatCountV2Output {
 export type FloatCountV2 = FloatCountV2Output;
 
 export class FloatCountV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: FloatCountV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: FloatCountV2Input): void {
     this.writeUint8(2);
     this.writeFloat64(value.value, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a FloatCountV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: FloatCountV2): number {
+  calculateSize(_value: FloatCountV2Input): number {
     return 9; // tag (const) + value
   }
 }
 
 export class FloatCountV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -9003,6 +8248,9 @@ export class FloatCountV2Decoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 2) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 2, got " + value.tag);
+    }
     value.value = this.readFloat64("big_endian");
     return value;
   }
@@ -9073,58 +8321,54 @@ export interface SparseBucketsV2Output {
 export type SparseBucketsV2 = SparseBucketsV2Output;
 
 export class SparseBucketsV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: SparseBucketsV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: SparseBucketsV2Input): void {
     this.writeInt32(value.offset, "big_endian");
-    this.writeUint32(value.deltas.length, "big_endian");
+    this.writeLength(value.deltas.length, "uint32", "big_endian");
     for (let value_deltas__iter_index = 0; value_deltas__iter_index < value.deltas.length; value_deltas__iter_index++) {
       const value_deltas__iter = value.deltas[value_deltas__iter_index];
       this.writeInt32(value_deltas__iter, "big_endian");
     }
-    this.writeUint32(value.counts.length, "big_endian");
+    this.writeLength(value.counts.length, "uint32", "big_endian");
     for (let value_counts__iter_index = 0; value_counts__iter_index < value.counts.length; value_counts__iter_index++) {
       const value_counts__iter = value.counts[value_counts__iter_index];
       const encoder_value_counts__iter = new MetricCountV2Encoder();
-      const encoded_value_counts__iter = encoder_value_counts__iter.encode(value_counts__iter);
-      for (const byte of encoded_value_counts__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_counts__iter);
+      encoder_value_counts__iter.encodeContent(value_counts__iter);
+      this.endNested(encoder_value_counts__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a SparseBucketsV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: SparseBucketsV2): number {
+  calculateSize(value: SparseBucketsV2Input): number {
     let size = 0;
     size += 4; // offset
-    // deltas: array (kind: length_prefixed)
-    for (const item of value.deltas) {
-      size += 4;
+    size += value.deltas.length * 4;
+    size += 4; // deltas length prefix (uint32)
+    {
+      const counts_encoder = new MetricCountV2Encoder();
+      for (const counts_item of value.counts) {
+        size += counts_encoder.calculateSize(counts_item);
+      }
     }
-    size += 4; // length prefix (uint32)
-    // counts: array (kind: length_prefixed)
-    for (const item of value.counts) {
-      const counts_itemEncoder = new MetricCountV2Encoder();
-      size += counts_itemEncoder.calculateSize(item);
-    }
-    size += 4; // length prefix (uint32)
+    size += 4; // counts length prefix (uint32)
     return size;
   }
 }
 
 export class SparseBucketsV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -9135,30 +8379,29 @@ export class SparseBucketsV2Decoder extends SeekableBitStreamDecoder {
     value.offset = this.readInt32("big_endian");
     value.deltas = [];
     const deltas_length = this.readUint32("big_endian");
-    for (let i = 0; i < deltas_length; i++) {
+    const deltas_length_checked = this.checkItemCount(deltas_length, 32);
+    for (let i = 0; i < deltas_length_checked; i++) {
       let deltas__iter: any;
       deltas__iter = this.readInt32("big_endian");
       value.deltas.push(deltas__iter);
     }
     value.counts = [];
     const counts_length = this.readUint32("big_endian");
-    for (let i = 0; i < counts_length; i++) {
+    const counts_length_checked = this.checkItemCount(counts_length, 72);
+    for (let i = 0; i < counts_length_checked; i++) {
       let counts__iter: any;
       counts__iter = {};
-      const discriminator = this.peekUint8();
-      if (discriminator === 1) {
-        const decoder = new IntegerCountV2Decoder(this.bytes.slice(this.byteOffset), counts__iter);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        counts__iter.value = { type: 'IntegerCountV2', value: decodedValue };
-      }
-      else if (discriminator === 2) {
-        const decoder = new FloatCountV2Decoder(this.bytes.slice(this.byteOffset), counts__iter);
-        const decodedValue = decoder.decode();
-        this.byteOffset += decoder.byteOffset;
-        counts__iter.value = { type: 'FloatCountV2', value: decodedValue };
-      } else {
-        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+      {
+        const discriminator = this.peekUint8();
+        if (discriminator === 1) {
+          const decodedValue = this.decodeWith(new IntegerCountV2Decoder(this.inputBytes, counts__iter));
+          counts__iter.value = { type: 'IntegerCountV2', value: decodedValue };
+        } else if (discriminator === 2) {
+          const decodedValue = this.decodeWith(new FloatCountV2Decoder(this.inputBytes, counts__iter));
+          counts__iter.value = { type: 'FloatCountV2', value: decodedValue };
+        } else {
+          throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+        }
       }
       value.counts.push(counts__iter);
     }
@@ -9201,32 +8444,31 @@ export interface QuantileValueV2Output {
 export type QuantileValueV2 = QuantileValueV2Output;
 
 export class QuantileValueV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: QuantileValueV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: QuantileValueV2Input): void {
     this.writeFloat64(value.quantile, "big_endian");
     this.writeFloat64(value.value, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a QuantileValueV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: QuantileValueV2): number {
+  calculateSize(_value: QuantileValueV2Input): number {
     return 16; // quantile + value
   }
 }
 
 export class QuantileValueV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -9313,30 +8555,29 @@ export interface MetricExemplarV2Output {
 export type MetricExemplarV2 = MetricExemplarV2Output;
 
 export class MetricExemplarV2Encoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: MetricExemplarV2Input): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: MetricExemplarV2Input): void {
     this.writeUint64(value.ts_unix_nano, "big_endian");
     const encoder_number = new MetricNumberV2Encoder();
-    const encoded_number = encoder_number.encode(value.number);
-    for (const byte of encoded_number) {
-      this.writeUint8(byte);
-    }
-    this.writeUint16(value.filtered_attrs.length, "big_endian");
+    this.beginNested(encoder_number);
+    encoder_number.encodeContent(value.number);
+    this.endNested(encoder_number);
+    this.writeLength(value.filtered_attrs.length, "uint16", "big_endian");
     for (let value_filtered_attrs__iter_index = 0; value_filtered_attrs__iter_index < value.filtered_attrs.length; value_filtered_attrs__iter_index++) {
       const value_filtered_attrs__iter = value.filtered_attrs[value_filtered_attrs__iter_index];
       const encoder_value_filtered_attrs__iter = new LabelPairEncoder();
-      const encoded_value_filtered_attrs__iter = encoder_value_filtered_attrs__iter.encode(value_filtered_attrs__iter);
-      for (const byte of encoded_value_filtered_attrs__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_filtered_attrs__iter);
+      encoder_value_filtered_attrs__iter.encodeContent(value_filtered_attrs__iter);
+      this.endNested(encoder_value_filtered_attrs__iter);
     }
     // Validate fixed-length array
     if (value.trace_id.length !== 16) {
@@ -9354,35 +8595,30 @@ export class MetricExemplarV2Encoder extends BitStreamEncoder {
       const value_span_id__iter = value.span_id[value_span_id__iter_index];
       this.writeUint8(value_span_id__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a MetricExemplarV2 value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: MetricExemplarV2): number {
+  calculateSize(value: MetricExemplarV2Input): number {
     let size = 0;
     size += 8; // ts_unix_nano
-    // number: custom type (MetricNumberV2)
-    const number_encoder = new MetricNumberV2Encoder();
-    size += number_encoder.calculateSize(value.number);
-    // filtered_attrs: array (kind: length_prefixed)
-    for (const item of value.filtered_attrs) {
-      const filtered_attrs_itemEncoder = new LabelPairEncoder();
-      size += filtered_attrs_itemEncoder.calculateSize(item);
+    size += new MetricNumberV2Encoder().calculateSize(value.number); // number
+    {
+      const filtered_attrs_encoder = new LabelPairEncoder();
+      for (const filtered_attrs_item of value.filtered_attrs) {
+        size += filtered_attrs_encoder.calculateSize(filtered_attrs_item);
+      }
     }
-    size += 2; // length prefix (uint16)
-    // trace_id: bytes (kind: fixed)
+    size += 2; // filtered_attrs length prefix (uint16)
     size += value.trace_id.length;
-    // span_id: bytes (kind: fixed)
     size += value.span_id.length;
     return size;
   }
 }
 
 export class MetricExemplarV2Decoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -9392,40 +8628,28 @@ export class MetricExemplarV2Decoder extends SeekableBitStreamDecoder {
 
     value.ts_unix_nano = this.readUint64("big_endian");
     value.number = {};
-    const discriminator = this.peekUint8();
-    if (discriminator === 1) {
-      const decoder = new IntegerValueV2Decoder(this.bytes.slice(this.byteOffset), value.number);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.number.value = { type: 'IntegerValueV2', value: decodedValue };
-    }
-    else if (discriminator === 2) {
-      const decoder = new DoubleValueV2Decoder(this.bytes.slice(this.byteOffset), value.number);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.number.value = { type: 'DoubleValueV2', value: decodedValue };
-    } else {
-      throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+    {
+      const discriminator = this.peekUint8();
+      if (discriminator === 1) {
+        const decodedValue = this.decodeWith(new IntegerValueV2Decoder(this.inputBytes, value.number));
+        value.number.value = { type: 'IntegerValueV2', value: decodedValue };
+      } else if (discriminator === 2) {
+        const decodedValue = this.decodeWith(new DoubleValueV2Decoder(this.inputBytes, value.number));
+        value.number.value = { type: 'DoubleValueV2', value: decodedValue };
+      } else {
+        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+      }
     }
     value.filtered_attrs = [];
     const filtered_attrs_length = this.readUint16("big_endian");
-    for (let i = 0; i < filtered_attrs_length; i++) {
+    const filtered_attrs_length_checked = this.checkItemCount(filtered_attrs_length, 24);
+    for (let i = 0; i < filtered_attrs_length_checked; i++) {
       let filtered_attrs__iter: any;
       filtered_attrs__iter = {};
       const filtered_attrs__iter_key_length = this.readUint8();
-      const filtered_attrs__iter_key_bytes = this.readBytesSlice(filtered_attrs__iter_key_length);
-      try {
-        filtered_attrs__iter.key = new TextDecoder("utf-8", { fatal: true }).decode(filtered_attrs__iter_key_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      filtered_attrs__iter.key = this.decodeText(this.readBytesSlice(filtered_attrs__iter_key_length), "utf8", "big_endian");
       const filtered_attrs__iter_value_length = this.readUint16("big_endian");
-      const filtered_attrs__iter_value_bytes = this.readBytesSlice(filtered_attrs__iter_value_length);
-      try {
-        filtered_attrs__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(filtered_attrs__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      filtered_attrs__iter.value = this.decodeText(this.readBytesSlice(filtered_attrs__iter_value_length), "utf8", "big_endian");
       value.filtered_attrs.push(filtered_attrs__iter);
     }
     value.trace_id = [];

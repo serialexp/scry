@@ -11,9 +11,12 @@
 pub mod bitstream;
 pub mod codecs;
 pub mod context;
+pub mod expr;
 
-pub use bitstream::{BitOrder, BitStreamDecoder, BitStreamEncoder, Endianness};
-pub use codecs::{register_codec, resolve_codec, Codec};
+pub use bitstream::{
+    set_max_nesting_depth, BitOrder, BitStreamDecoder, BitStreamEncoder, Endianness,
+};
+pub use codecs::{register_codec, resolve_codec, set_max_decompressed_size, Codec};
 pub use context::{EncodeContext, FieldValue};
 
 /// Canonical error codes shared with the TypeScript, Go, and Python runtimes.
@@ -123,6 +126,40 @@ impl std::fmt::Display for BinSchemaError {
 impl std::error::Error for BinSchemaError {}
 
 pub type Result<T> = std::result::Result<T, BinSchemaError>;
+
+/// Add a computed length's schema `offset`. Fails when the result is negative.
+#[inline]
+pub fn offset_length(length: usize, offset: isize) -> Result<usize> {
+    length.checked_add_signed(offset).ok_or_else(|| {
+        BinSchemaError::InvalidValue(format!(
+            "length {} with offset {} is out of range",
+            length, offset
+        ))
+    })
+}
+
+/// What a `field_id_delta` field writes: how far `id` is past the `last` one
+/// written. Fails when that is backwards.
+#[inline]
+pub fn field_id_delta(id: u64, last: u64) -> Result<u64> {
+    id.checked_sub(last).ok_or_else(|| {
+        BinSchemaError::InvalidValue(format!("field id {} comes after {}", id, last))
+    })
+}
+
+/// The id of a `field_id_delta` field, `delta` past the `last` one. Fails if an
+/// unsigned number of `num_bits` bits cannot hold it.
+#[inline]
+pub fn add_field_id_delta(last: u64, delta: u64, num_bits: u32) -> Result<u64> {
+    last.checked_add(delta)
+        .filter(|id| num_bits >= 64 || id >> num_bits == 0)
+        .ok_or_else(|| {
+            BinSchemaError::InvalidValue(format!(
+                "field id {} + {} does not fit in {} bits",
+                last, delta, num_bits
+            ))
+        })
+}
 
 /// CRC32 implementation (IEEE polynomial)
 /// Used for computed crc32_of fields

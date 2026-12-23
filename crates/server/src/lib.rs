@@ -33,6 +33,7 @@
 //! ```
 
 pub mod catalog_gauge;
+pub mod dashboards;
 pub mod decode;
 pub mod distributed_scheduler;
 pub mod live_merge;

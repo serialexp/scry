@@ -63,11 +63,14 @@ use scry_proto::{
         QUERY_SUPERSEDED_REASON_SUPERSEDED_BLOCK_DISAPPEARED,
     },
     framing::{read_frame, write_frame, Framed, MAX_FRAME_BYTES},
-    BatchMsgInput, EndOfStreamInput, FleetStatusResponseInput, IssueListRequestOutput,
-    IssueListResponseInput, IssueOccurrencesRequestOutput, IssueOccurrencesResponseInput,
-    LabelNamesRequestOutput, LabelNamesResponseInput, LabelValuesRequestOutput,
-    LabelValuesResponseInput, LiveNodeTiming, QueryFrame, QueryFrameMsg, QueryStatsInput,
-    ResponseSupersededInput, SchemaMsgInput, StreamErrorInput,
+    BatchMsgInput, DashboardDeleteRequestOutput, DashboardDeleteResponseInput,
+    DashboardGetRequestOutput, DashboardGetResponseInput, DashboardListRequestOutput,
+    DashboardListResponseInput, DashboardPutRequestOutput, DashboardPutResponseInput,
+    EndOfStreamInput, FleetStatusResponseInput, IssueListRequestOutput, IssueListResponseInput,
+    IssueOccurrencesRequestOutput, IssueOccurrencesResponseInput, LabelNamesRequestOutput,
+    LabelNamesResponseInput, LabelValuesRequestOutput, LabelValuesResponseInput, LiveNodeTiming,
+    QueryFrame, QueryFrameMsg, QueryStatsInput, ResponseSupersededInput, SchemaMsgInput,
+    StreamErrorInput,
 };
 use scry_query::{
     collect_label_names, collect_label_values, hash128, list_metrics_candidates,
@@ -352,6 +355,7 @@ pub struct QueryService {
     targeted_repair_limits: TargetedRepairLimits,
     targeted_repair_get_permits: Arc<Semaphore>,
     targeted_repair_slots: Arc<Mutex<HashMap<RepairPartition, Arc<RepairSlot>>>>,
+    last_dashboard_sync: Mutex<Option<Instant>>,
 }
 
 impl QueryService {
@@ -394,6 +398,7 @@ impl QueryService {
                 TargetedRepairLimits::default().get_concurrency,
             )),
             targeted_repair_slots: Arc::new(Mutex::new(HashMap::new())),
+            last_dashboard_sync: Mutex::new(None),
             node_id: String::new(),
         }
     }
@@ -754,6 +759,18 @@ impl QueryService {
             QueryFrameMsg::IssueOccurrencesRequest(req) => {
                 return self.handle_issue_occurrences(req, &mut wr, peer).await;
             }
+            QueryFrameMsg::DashboardListRequest(req) => {
+                return self.handle_dashboard_list(req, &mut wr, peer).await;
+            }
+            QueryFrameMsg::DashboardGetRequest(req) => {
+                return self.handle_dashboard_get(req, &mut wr, peer).await;
+            }
+            QueryFrameMsg::DashboardPutRequest(req) => {
+                return self.handle_dashboard_put(req, &mut wr, peer).await;
+            }
+            QueryFrameMsg::DashboardDeleteRequest(req) => {
+                return self.handle_dashboard_delete(req, &mut wr, peer).await;
+            }
             QueryFrameMsg::QueryRequest(q) => q,
             other => {
                 let name = match other {
@@ -767,13 +784,21 @@ impl QueryService {
                     QueryFrameMsg::FleetStatusResponse(_) => "FleetStatusResponse",
                     QueryFrameMsg::IssueListResponse(_) => "IssueListResponse",
                     QueryFrameMsg::IssueOccurrencesResponse(_) => "IssueOccurrencesResponse",
+                    QueryFrameMsg::DashboardListResponse(_) => "DashboardListResponse",
+                    QueryFrameMsg::DashboardGetResponse(_) => "DashboardGetResponse",
+                    QueryFrameMsg::DashboardPutResponse(_) => "DashboardPutResponse",
+                    QueryFrameMsg::DashboardDeleteResponse(_) => "DashboardDeleteResponse",
                     QueryFrameMsg::StreamError(_) => "StreamError",
                     QueryFrameMsg::QueryRequest(_)
                     | QueryFrameMsg::LabelNamesRequest(_)
                     | QueryFrameMsg::LabelValuesRequest(_)
                     | QueryFrameMsg::FleetStatusRequest(_)
                     | QueryFrameMsg::IssueListRequest(_)
-                    | QueryFrameMsg::IssueOccurrencesRequest(_) => unreachable!(),
+                    | QueryFrameMsg::IssueOccurrencesRequest(_)
+                    | QueryFrameMsg::DashboardListRequest(_)
+                    | QueryFrameMsg::DashboardGetRequest(_)
+                    | QueryFrameMsg::DashboardPutRequest(_)
+                    | QueryFrameMsg::DashboardDeleteRequest(_) => unreachable!(),
                 };
                 let _ = emit_stream_error(
                     &mut wr,
@@ -2004,6 +2029,170 @@ impl QueryService {
         };
         if let Err(e) = write_frame(wr, &frame).await {
             warn!(%peer, error = %e, "writing IssueOccurrencesResponse");
+        }
+        let _ = wr.flush().await;
+        Ok(())
+    }
+
+    /// `DashboardListRequest` → one `DashboardListResponse` with dashboard
+    /// summaries from the SQLite index (reconciled against `_scry/dashboards/v1/`
+    /// when stale or `force_refresh != 0`).
+    async fn handle_dashboard_list<W>(
+        &self,
+        req: DashboardListRequestOutput,
+        wr: &mut BufWriter<W>,
+        peer: SocketAddr,
+    ) -> Result<()>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let summaries = match crate::dashboards::list_dashboards(
+            &self.store,
+            &self.catalog,
+            &self.last_dashboard_sync,
+            req.force_refresh != 0,
+        )
+        .await
+        {
+            Ok(list) => list,
+            Err(e) => return finish_issue_error(wr, e.code, e.message).await,
+        };
+        let mut dashboards_json = Vec::with_capacity(summaries.len());
+        for summary in &summaries {
+            match serde_json::to_string(summary) {
+                Ok(s) => dashboards_json.push(s),
+                Err(e) => {
+                    return finish_issue_error(
+                        wr,
+                        QUERY_ERR_INTERNAL,
+                        format!("serializing dashboard summary: {e}"),
+                    )
+                    .await;
+                }
+            }
+        }
+        let payload = issue_payload_bytes(0, &dashboards_json);
+        if payload > MAX_FRAME_BYTES {
+            return finish_issue_error(wr, QUERY_ERR_RESOURCES, oversize_message(payload)).await;
+        }
+        let frame = QueryFrame {
+            msg: QueryFrameMsg::DashboardListResponse(
+                DashboardListResponseInput { dashboards_json }.into(),
+            ),
+        };
+        if let Err(e) = write_frame(wr, &frame).await {
+            warn!(%peer, error = %e, "writing DashboardListResponse");
+        }
+        let _ = wr.flush().await;
+        Ok(())
+    }
+
+    /// `DashboardGetRequest` → one `DashboardGetResponse` fetched directly from
+    /// object storage (`_scry/dashboards/v1/<id>.json`).
+    async fn handle_dashboard_get<W>(
+        &self,
+        req: DashboardGetRequestOutput,
+        wr: &mut BufWriter<W>,
+        peer: SocketAddr,
+    ) -> Result<()>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let result =
+            match crate::dashboards::get_dashboard(&self.store, &self.catalog, &req.id).await {
+                Ok(res) => res,
+                Err(e) => return finish_issue_error(wr, e.code, e.message).await,
+            };
+        let (found, etag, dashboard_json) = match result {
+            Some((etag, json)) => (1u8, etag, json),
+            None => (0u8, String::new(), String::new()),
+        };
+        let frame = QueryFrame {
+            msg: QueryFrameMsg::DashboardGetResponse(
+                DashboardGetResponseInput {
+                    found,
+                    etag,
+                    dashboard_json,
+                }
+                .into(),
+            ),
+        };
+        if let Err(e) = write_frame(wr, &frame).await {
+            warn!(%peer, error = %e, "writing DashboardGetResponse");
+        }
+        let _ = wr.flush().await;
+        Ok(())
+    }
+
+    /// `DashboardPutRequest` → validate, write `_scry/dashboards/v1/<id>.json`
+    /// with optional conditional ETag check, update SQLite index, and reply with
+    /// one `DashboardPutResponse`.
+    async fn handle_dashboard_put<W>(
+        &self,
+        req: DashboardPutRequestOutput,
+        wr: &mut BufWriter<W>,
+        peer: SocketAddr,
+    ) -> Result<()>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let (etag, dashboard_json) = match crate::dashboards::put_dashboard(
+            &self.store,
+            &self.catalog,
+            &req.id,
+            &req.expected_etag,
+            &req.dashboard_json,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => return finish_issue_error(wr, e.code, e.message).await,
+        };
+        let frame = QueryFrame {
+            msg: QueryFrameMsg::DashboardPutResponse(
+                DashboardPutResponseInput {
+                    etag,
+                    dashboard_json,
+                }
+                .into(),
+            ),
+        };
+        if let Err(e) = write_frame(wr, &frame).await {
+            warn!(%peer, error = %e, "writing DashboardPutResponse");
+        }
+        let _ = wr.flush().await;
+        Ok(())
+    }
+
+    /// `DashboardDeleteRequest` → delete `_scry/dashboards/v1/<id>.json`
+    /// (optionally checking `expected_etag`) and remove the SQLite index row.
+    async fn handle_dashboard_delete<W>(
+        &self,
+        req: DashboardDeleteRequestOutput,
+        wr: &mut BufWriter<W>,
+        peer: SocketAddr,
+    ) -> Result<()>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let deleted = match crate::dashboards::delete_dashboard(
+            &self.store,
+            &self.catalog,
+            &req.id,
+            &req.expected_etag,
+        )
+        .await
+        {
+            Ok(deleted) => u8::from(deleted),
+            Err(e) => return finish_issue_error(wr, e.code, e.message).await,
+        };
+        let frame = QueryFrame {
+            msg: QueryFrameMsg::DashboardDeleteResponse(
+                DashboardDeleteResponseInput { deleted }.into(),
+            ),
+        };
+        if let Err(e) = write_frame(wr, &frame).await {
+            warn!(%peer, error = %e, "writing DashboardDeleteResponse");
         }
         let _ = wr.flush().await;
         Ok(())

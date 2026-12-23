@@ -24,6 +24,66 @@ import { BinSchemaError, ErrorCode } from "./errors.js";
 export type Endianness = "big_endian" | "little_endian";
 export type BitOrder = "msb_first" | "lsb_first";
 
+/** Fixed-width integer types that can carry a length, count, size or position. */
+export type LengthType = "uint8" | "uint16" | "uint32" | "uint64";
+
+export type TextEncoding = "utf8" | "ascii" | "latin1" | "utf16";
+
+const MAX_LENGTH: Record<LengthType, number | bigint> = {
+  uint8: 0xff,
+  uint16: 0xffff,
+  uint32: 0xffffffff,
+  uint64: 0xffffffffffffffffn,
+};
+
+const MAX_UINT64 = 0xffffffffffffffffn;
+const MIN_INT64 = -(1n << 63n);
+const MAX_INT64 = (1n << 63n) - 1n;
+
+/**
+ * Check a value before any of its bytes are written. A number beyond
+ * Number.MAX_SAFE_INTEGER may already have been rounded, so those must be bigint.
+ */
+function checkedInteger(value: number | bigint, min: bigint, max: bigint, encoding: string): bigint {
+  if (typeof value !== "bigint" && !Number.isSafeInteger(value)) {
+    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `${encoding} encoding requires an integer (a bigint above 2^53 - 1), got ${value}`);
+  }
+  const integer = BigInt(value);
+  if (integer < 0n && min === 0n) {
+    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `${encoding} encoding requires non-negative value, got ${value}`);
+  }
+  if (integer < min || integer > max) {
+    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `${encoding} value ${value} is out of range (${min} to ${max})`);
+  }
+  return integer;
+}
+
+/** Decoded varlengths are numbers where a number can hold them exactly, and bigints beyond. */
+function numberIfSafe(value: bigint): number | bigint {
+  return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
+}
+
+/** The bytes of a float on their way in or out; nothing holds on to them. */
+const floatScratch = new DataView(new ArrayBuffer(8));
+
+// A byte order mark at the start is part of the text: it is what was encoded.
+const utf8Decoder = new globalThis.TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** How many code units one call converts: each is an argument, and those go on the stack. */
+const CODE_UNITS_PER_CALL = 8192;
+
+/** The string with these UTF-16 code units, however many there are. */
+function stringFromCodeUnits(units: Uint8Array | Uint16Array): string {
+  if (units.length <= CODE_UNITS_PER_CALL) {
+    return String.fromCharCode(...units);
+  }
+  let text = "";
+  for (let start = 0; start < units.length; start += CODE_UNITS_PER_CALL) {
+    text += String.fromCharCode(...units.subarray(start, start + CODE_UNITS_PER_CALL));
+  }
+  return text;
+}
+
 /**
  * BitStreamEncoder - Write bits to a byte stream
  */
@@ -31,7 +91,7 @@ export class BitStreamEncoder {
   private bytes: number[] = [];
   private currentByte: number = 0;
   private bitOffset: number = 0; // Bits used in currentByte (0-7)
-  private totalBitsWritten: number = 0; // Track total bits for finishBits()
+  private paddingBits: number = 0; // Bits that finish() added to fill the last byte
   private bitOrder: BitOrder;
 
   constructor(bitOrder: BitOrder = "msb_first") {
@@ -117,7 +177,6 @@ export class BitStreamEncoder {
     }
 
     this.bitOffset++;
-    this.totalBitsWritten++;
 
     // Byte is full, flush it
     if (this.bitOffset === 8) {
@@ -235,12 +294,10 @@ export class BitStreamEncoder {
    * Write float32 (IEEE 754)
    */
   writeFloat32(value: number, endianness: Endianness): void {
-    const buffer = new ArrayBuffer(4);
-    const view = new DataView(buffer);
-    view.setFloat32(0, value, endianness === "little_endian");
+    floatScratch.setFloat32(0, value, endianness === "little_endian");
 
     for (let i = 0; i < 4; i++) {
-      this.writeUint8(view.getUint8(i));
+      this.writeUint8(floatScratch.getUint8(i));
     }
   }
 
@@ -248,12 +305,10 @@ export class BitStreamEncoder {
    * Write float64 (IEEE 754)
    */
   writeFloat64(value: number, endianness: Endianness): void {
-    const buffer = new ArrayBuffer(8);
-    const view = new DataView(buffer);
-    view.setFloat64(0, value, endianness === "little_endian");
+    floatScratch.setFloat64(0, value, endianness === "little_endian");
 
     for (let i = 0; i < 8; i++) {
-      this.writeUint8(view.getUint8(i));
+      this.writeUint8(floatScratch.getUint8(i));
     }
   }
 
@@ -263,22 +318,18 @@ export class BitStreamEncoder {
    * - Long form: 0x80+N followed by N bytes big-endian (values 128+)
    */
   writeVarlengthDER(value: number | bigint): void {
-    const val = typeof value === 'bigint' ? Number(value) : value;
+    const val = checkedInteger(value, 0n, MAX_UINT64, "DER length");
 
-    if (val < 0) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `DER length encoding requires non-negative value, got ${val}`);
-    }
-
-    if (val < 128) {
+    if (val < 128n) {
       // Short form: single byte
-      this.writeUint8(val);
+      this.writeUint8(Number(val));
     } else {
-      // Long form: determine number of bytes needed
+      // Long form: determine number of bytes needed (BigInt avoids 32-bit shift truncation)
       let numBytes = 0;
       let temp = val;
-      while (temp > 0) {
+      while (temp > 0n) {
         numBytes++;
-        temp = Math.floor(temp / 256);
+        temp >>= 8n;
       }
 
       // Write length-of-length byte
@@ -286,7 +337,7 @@ export class BitStreamEncoder {
 
       // Write length bytes in big-endian order
       for (let i = numBytes - 1; i >= 0; i--) {
-        this.writeUint8((val >> (i * 8)) & 0xFF);
+        this.writeUint8(Number((val >> BigInt(i * 8)) & 0xFFn));
       }
     }
   }
@@ -297,11 +348,7 @@ export class BitStreamEncoder {
    * - Used in Protocol Buffers, WebAssembly, DWARF
    */
   writeVarlengthLEB128(value: number | bigint): void {
-    let val = typeof value === 'bigint' ? value : BigInt(value);
-
-    if (val < 0n) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `LEB128 encoding requires non-negative value, got ${val}`);
-    }
+    let val = checkedInteger(value, 0n, MAX_UINT64, "LEB128");
 
     do {
       let byte = Number(val & 0x7Fn); // Get lower 7 bits
@@ -321,7 +368,7 @@ export class BitStreamEncoder {
    * zigzag(n) = (n << 1) ^ (n >> 63)  [arithmetic shift], computed in 64-bit.
    */
   writeVarlengthZigZag(value: number | bigint): void {
-    const val = typeof value === 'bigint' ? value : BigInt(value);
+    const val = checkedInteger(value, MIN_INT64, MAX_INT64, "ZigZag");
     // 64-bit zigzag: map signed -> unsigned. asUintN keeps it in the u64 domain.
     const zz = BigInt.asUintN(64, (val << 1n) ^ (val >> 63n));
     this.writeVarlengthLEB128(zz);
@@ -332,7 +379,7 @@ export class BitStreamEncoder {
    * Sign-extension based; a distinct wire format from zigzag.
    */
   writeVarlengthSLEB128(value: number | bigint): void {
-    let val = typeof value === 'bigint' ? value : BigInt(value);
+    let val = checkedInteger(value, MIN_INT64, MAX_INT64, "SLEB128");
     let more = true;
     while (more) {
       let byte = Number(val & 0x7Fn);
@@ -354,42 +401,25 @@ export class BitStreamEncoder {
    * - Used in Matroska/WebM
    */
   writeVarlengthEBML(value: number | bigint): void {
-    const val = typeof value === 'bigint' ? Number(value) : value;
+    // The all-ones value of each width is reserved.
+    const val = checkedInteger(value, 0n, (1n << 56n) - 2n, "EBML VINT");
 
-    if (val < 0) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `EBML VINT encoding requires non-negative value, got ${val}`);
-    }
-
-    // Determine width needed (including marker bit)
-    // 1 byte: 0-126 (7 bits data)
-    // 2 bytes: 127-16382 (14 bits data)
-    // 3 bytes: 16383-2097151 (21 bits data)
-    // etc.
-
+    // Determine width needed (including marker bit) using BigInt so widths 5..8
+    // don't wrap JS's 32-bit shift count.
     let width = 1;
-    let maxVal = (1 << 7) - 2; // -2 because marker bit takes one value
+    let maxVal = (1n << 7n) - 2n; // -2 because all-ones is reserved
 
     while (val > maxVal && width < 8) {
       width++;
-      maxVal = (1 << (width * 7)) - 2;
+      maxVal = (1n << BigInt(width * 7)) - 2n;
     }
 
-    if (val > maxVal) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `EBML VINT value ${val} too large for 8-byte encoding`);
-    }
-
-    // Set marker bit: leading zeros followed by 1
-    // Width 1: 1xxxxxxx (0x80 | value) -> bit 7
-    // Width 2: 01xxxxxx xxxxxxxx (0x4000 | value) -> bit 14
-    // Width 3: 001xxxxx xxxxxxxx xxxxxxxx (0x200000 | value) -> bit 21
-    // Pattern: bit position = width * 7
-
-    const markerBit = 1 << (width * 7);
+    const markerBit = 1n << BigInt(width * 7);
     const encoded = markerBit | val;
 
     // Write bytes in big-endian order
     for (let i = width - 1; i >= 0; i--) {
-      this.writeUint8((encoded >> (i * 8)) & 0xFF);
+      this.writeUint8(Number((encoded >> BigInt(i * 8)) & 0xFFn));
     }
   }
 
@@ -400,15 +430,7 @@ export class BitStreamEncoder {
    * - Max 4 bytes (28 bits), max value 0x0FFFFFFF
    */
   writeVarlengthVLQ(value: number | bigint): void {
-    const val = typeof value === 'bigint' ? Number(value) : value;
-
-    if (val < 0) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `VLQ encoding requires non-negative value, got ${val}`);
-    }
-
-    if (val > 0x0FFFFFFF) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `VLQ value ${val} exceeds maximum (0x0FFFFFFF)`);
-    }
+    const val = Number(checkedInteger(value, 0n, 0x0FFFFFFFn, "VLQ"));
 
     // Collect bytes in reverse order (LSB first)
     const bytes: number[] = [];
@@ -449,11 +471,77 @@ export class BitStreamEncoder {
   }
 
   /**
+   * Bytes written so far, for use as a byte-length prefix. Throws when the last
+   * byte is only partly written: no byte count describes that length.
+   */
+  wholeByteLength(): number {
+    if (this.bitOffset > 0) {
+      throw new BinSchemaError(
+        ErrorCode.ALIGNMENT_REQUIRED,
+        `Content of a byte-length-prefixed field must be a whole number of bytes, but it ends ${this.bitOffset} bits into byte ${this.bytes.length}`
+      );
+    }
+    return this.bytes.length;
+  }
+
+  /**
+   * Write a length, count, size or position. Throws when `type` cannot hold it:
+   * a wrapped length would decode, without any error, to different data.
+   */
+  writeLength(value: number | bigint, type: LengthType, endianness: Endianness): void {
+    // Written so that NaN fails too.
+    if (!(value >= 0 && value <= MAX_LENGTH[type])) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Length ${value} does not fit in ${type}`);
+    }
+    switch (type) {
+      case "uint8": return this.writeUint8(Number(value));
+      case "uint16": return this.writeUint16(Number(value), endianness);
+      case "uint32": return this.writeUint32(Number(value), endianness);
+      case "uint64": return this.writeUint64(BigInt(value), endianness);
+    }
+  }
+
+  /**
+   * Write a computed number in `size` bits. Fails if it does not fit, where
+   * `writeBits` would drop the high bits.
+   */
+  writeLengthBits(value: number, size: number): void {
+    // Written so that NaN fails too.
+    if (!(value >= 0 && value < 2 ** size)) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Length ${value} does not fit in ${size} bits`);
+    }
+    this.writeBits(value, size);
+  }
+
+  /**
    * Get current byte position (alias for byteOffset)
    * Used by alignment padding to calculate padding bytes needed
    */
   getBytePosition(): number {
     return this.bytes.length;
+  }
+
+  /**
+   * Prepare `nested` to write a value that comes next in this stream. It goes on
+   * from the bit this encoder is at, since that is where the value will be read
+   * from. Offsets in `nested` count from the byte this encoder is in.
+   */
+  beginNested(nested: BitStreamEncoder): void {
+    nested.bytes = [];
+    nested.currentByte = this.currentByte;
+    nested.bitOffset = this.bitOffset;
+    nested.paddingBits = 0;
+  }
+
+  /**
+   * Take over what `nested` wrote since `beginNested`, up to the bit it ended at.
+   */
+  endNested(nested: BitStreamEncoder): void {
+    for (const byte of nested.bytes) {
+      this.bytes.push(byte);
+    }
+    this.currentByte = nested.currentByte;
+    this.bitOffset = nested.bitOffset;
   }
 
   /**
@@ -463,6 +551,7 @@ export class BitStreamEncoder {
   finish(): Uint8Array {
     // Flush partial byte if any
     if (this.bitOffset > 0) {
+      this.paddingBits = 8 - this.bitOffset;
       this.bytes.push(this.currentByte);
       this.currentByte = 0;
       this.bitOffset = 0;
@@ -501,13 +590,14 @@ export class BitStreamEncoder {
    */
   finishBits(): number[] {
     const bytes = this.finish();
+    const bitCount = bytes.length * 8 - this.paddingBits;
     const bits: number[] = [];
 
     // Extract only the bits that were actually written
     const bitOrder = this.bitOrder;
     for (let byteIndex = 0; byteIndex < bytes.length; byteIndex++) {
       const byte = bytes[byteIndex];
-      const bitsInThisByte = Math.min(8, this.totalBitsWritten - byteIndex * 8);
+      const bitsInThisByte = Math.min(8, bitCount - byteIndex * 8);
 
       if (bitOrder === "msb_first") {
         // MSB first: bits are filled left to right
@@ -527,10 +617,43 @@ export class BitStreamEncoder {
 }
 
 /**
+ * A run of input whose byte length was declared up front, being decoded item by
+ * item. Made by `enterFrame`, passed back to `nextInFrame` and `leaveFrame`.
+ */
+export interface DecodeFrame {
+  /** What was visible before the frame was entered. */
+  readonly outerBytes: Uint8Array;
+  /** Byte offset of the frame's end; the bit offset there equals `endBit`. */
+  readonly endByte: number;
+  readonly endBit: number;
+  /** Cursor before the current item, -1 before the first one. */
+  lastByte: number;
+  lastBit: number;
+}
+
+let maxNestingDepth = 128;
+
+/**
+ * Set how deep values of types that contain themselves may be nested. Applies to
+ * every decode from now on. The default is 128; a value nested deeper fails with
+ * INVALID_VALUE. Each level takes some of the call stack, so a limit far above
+ * the default needs a stack to match.
+ */
+export function setMaxNestingDepth(levels: number): void {
+  if (!(levels >= 0)) {
+    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Invalid nesting limit: ${levels}`);
+  }
+  maxNestingDepth = levels;
+}
+
+/**
  * BitStreamDecoder - Read bits from a byte stream
  */
 export class BitStreamDecoder {
+  // The bytes reads may touch: the whole input, or, inside a frame, the input
+  // up to the frame's end. Offsets are the same either way.
   protected _bytes: Uint8Array;
+  private readonly _input: Uint8Array;
   private _dataView: DataView;
   // Public so generated sub-decoders can read/advance it across the class
   // hierarchy and across sibling decoder instances (e.g.
@@ -539,20 +662,230 @@ export class BitStreamDecoder {
   public byteOffset: number = 0;
   private bitOffset: number = 0; // Bits read from current byte (0-7)
   private bitOrder: BitOrder;
-  private savedPositions: number[] = []; // Stack for push/popPosition
+  /** Stack for push/popPosition: a byte offset and a bit offset for each saved position. */
+  private savedPositions: number[] = [];
+  /** Offsets of the back references being followed, to detect cycles. */
+  protected visitedOffsets?: Set<number>;
 
   // Position stack depth limit (prevents DoS via deeply nested pointers)
   private static readonly MAX_POSITION_STACK_DEPTH = 128;
 
+  /**
+   * How many array items that take no input one decode accepts. Their count is
+   * not limited by the input's size, so without a limit a few bytes could ask
+   * for billions of them.
+   */
+  static readonly MAX_ZERO_WIDTH_ITEMS = 65536;
+  private zeroWidthItems = 0;
+  /** Bytes that `compressed` regions declared they expand to. */
+  private decompressedBytes = 0;
+  /** How many values of types that contain themselves are being decoded, one inside the other. */
+  private nestingDepth = 0;
+
   constructor(bytes: Uint8Array | number[], bitOrder: BitOrder = "msb_first") {
     this._bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    this._input = this._bytes;
     this._dataView = new DataView(this._bytes.buffer, this._bytes.byteOffset, this._bytes.byteLength);
     this.bitOrder = bitOrder;
   }
 
-  /** Access to underlying bytes (can be overridden by subclasses) */
+  /** The bytes reads may touch: inside a frame, the input up to the frame's end. */
   get bytes(): Uint8Array {
     return this._bytes;
+  }
+
+  /** The whole input, whatever frame is being decoded. Absolute positions address this. */
+  get inputBytes(): Uint8Array {
+    return this._input;
+  }
+
+  /** The error for a read that needs the input to be at least `needed` bytes long. */
+  private incomplete(needed: number, message = "Unexpected end of stream"): BinSchemaError {
+    return new BinSchemaError(ErrorCode.INCOMPLETE_DATA, message, { position: this.byteOffset, needed });
+  }
+
+  /**
+   * Start decoding a run of `byteLength` bytes. Until `leaveFrame`, reads stop
+   * at the end of the run as they would at the end of the input.
+   */
+  enterFrame(byteLength: number): DecodeFrame {
+    const available = this._bytes.length - this.byteOffset - (this.bitOffset > 0 ? 1 : 0);
+    if (byteLength > available) {
+      throw this.incomplete(
+        this._bytes.length + byteLength - available,
+        `Unexpected end of stream: ${byteLength} bytes declared, ${available} left`
+      );
+    }
+    const endByte = this.byteOffset + byteLength;
+    const frame: DecodeFrame = {
+      outerBytes: this._bytes,
+      endByte,
+      endBit: this.bitOffset,
+      lastByte: -1,
+      lastBit: 0,
+    };
+    this._bytes = this._bytes.subarray(0, this.bitOffset > 0 ? endByte + 1 : endByte);
+    return frame;
+  }
+
+  /**
+   * Whether another item follows in the frame. Throws if the previous item took
+   * no input: nothing would ever fill the frame.
+   */
+  nextInFrame(frame: DecodeFrame): boolean {
+    if (this.byteOffset > frame.endByte || (this.byteOffset === frame.endByte && this.bitOffset >= frame.endBit)) {
+      return false;
+    }
+    if (this.byteOffset === frame.lastByte && this.bitOffset === frame.lastBit) {
+      throw new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        "Item in a byte-length-prefixed array takes no input, so it can never fill the declared length",
+        { position: this.byteOffset }
+      );
+    }
+    frame.lastByte = this.byteOffset;
+    frame.lastBit = this.bitOffset;
+    return true;
+  }
+
+  /** End the frame. Throws unless its items filled it exactly. */
+  leaveFrame(frame: DecodeFrame): void {
+    if (this.byteOffset !== frame.endByte || this.bitOffset !== frame.endBit) {
+      throw new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        `Items do not fill the declared byte length: ended at byte ${this.byteOffset} bit ${this.bitOffset}, frame ends at byte ${frame.endByte} bit ${frame.endBit}`,
+        { position: this.byteOffset }
+      );
+    }
+    this._bytes = frame.outerBytes;
+  }
+
+  /**
+   * The error to report when decoding an item of a frame failed. The whole frame
+   * was available when it was entered, so running out of bytes inside it means
+   * the data is malformed; reported as INCOMPLETE_DATA, a streaming caller would
+   * keep waiting for input that cannot help.
+   */
+  frameError(error: unknown): unknown {
+    if (error instanceof BinSchemaError && error.code === ErrorCode.INCOMPLETE_DATA) {
+      return new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        `Item runs past the declared byte length: ${error.message}`,
+        { position: this.byteOffset }
+      );
+    }
+    return error;
+  }
+
+  /**
+   * Validate an item count read from the input before decoding any items.
+   * `minItemBits` is the least input one item can take: more items than the rest
+   * of the input can hold is an error. With 0 there is no such bound, and the
+   * loop calls `nextItem` per item instead.
+   */
+  checkItemCount(count: number | bigint, minItemBits: number): number {
+    const items = Number(count);
+    if (!(items >= 0)) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Invalid item count: ${count}`, { position: this.byteOffset });
+    }
+    const available = this._bytes.length - this.byteOffset;
+    if (items * minItemBits > available * 8) {
+      throw this.incomplete(
+        this.byteOffset + Math.ceil((items * minItemBits) / 8),
+        `Unexpected end of stream: ${count} items declared, ${available} bytes left`
+      );
+    }
+    return items;
+  }
+
+  /**
+   * Called before each item of an array whose items may take no input, with the
+   * result of the previous call (-1 before the first item). Throws once the
+   * decode has seen more than `MAX_ZERO_WIDTH_ITEMS` items that took none.
+   */
+  nextItem(cursor: number): number {
+    const position = this.byteOffset * 8 + this.bitOffset;
+    if (position === cursor && ++this.zeroWidthItems > BitStreamDecoder.MAX_ZERO_WIDTH_ITEMS) {
+      throw new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        "Too many array items that take no input",
+        { position: this.byteOffset }
+      );
+    }
+    return position;
+  }
+
+  /**
+   * Count a region that expands to `size` bytes towards the `limit` for the
+   * whole decode. Called before decompressing it.
+   */
+  chargeDecompressed(size: number, limit: number): void {
+    if (size > limit - this.decompressedBytes) {
+      throw new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        `Compressed regions expand to more than ${limit} bytes (see setMaxDecompressedSize)`,
+        { position: this.byteOffset }
+      );
+    }
+    this.decompressedBytes += size;
+  }
+
+  /**
+   * Continue from what `other` has used of the limits that hold for a whole
+   * decode. Part of a value may be decoded by a decoder of its own: it takes
+   * over its parent's usage before it starts, and the parent takes over the
+   * result, so that splitting up the input never gets it a fresh allowance.
+   */
+  adoptUsage(other: BitStreamDecoder): void {
+    this.zeroWidthItems = other.zeroWidthItems;
+    this.decompressedBytes = other.decompressedBytes;
+    this.nestingDepth = other.nestingDepth;
+  }
+
+  /**
+   * Decode part of the value with a decoder of its own, which must have been
+   * made for this decoder's `inputBytes`. It reads from where this decoder is
+   * and sees no more of the input; afterwards this decoder continues where it
+   * stopped.
+   */
+  decodeWith<T>(decoder: BitStreamDecoder & { decode(): T }): T {
+    decoder._bytes = this._bytes;
+    decoder.byteOffset = this.byteOffset;
+    decoder.bitOffset = this.bitOffset;
+    decoder.adoptUsage(this);
+    const value = decoder.decode();
+    decoder._bytes = decoder._input;
+    this.byteOffset = decoder.byteOffset;
+    this.bitOffset = decoder.bitOffset;
+    this.adoptUsage(decoder);
+    return value;
+  }
+
+  /** Start decoding a value of a type that contains itself. Throws beyond the nesting limit. */
+  enterNested(): void {
+    if (this.nestingDepth >= maxNestingDepth) {
+      throw new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        `Value is nested more than ${maxNestingDepth} levels deep (see setMaxNestingDepth)`,
+        { position: this.byteOffset }
+      );
+    }
+    this.nestingDepth++;
+  }
+
+  leaveNested(): void {
+    this.nestingDepth--;
+  }
+
+  /** Make the whole input readable, for a read at an absolute position. Returns what `restoreView` needs. */
+  viewInput(): Uint8Array {
+    const view = this._bytes;
+    this._bytes = this._input;
+    return view;
+  }
+
+  restoreView(view: Uint8Array): void {
+    this._bytes = view;
   }
 
   /**
@@ -566,7 +899,7 @@ export class BitStreamDecoder {
     // Fast path: MSB-first reads of <=8 bits
     if (this.bitOrder === "msb_first" && size <= 8) {
       if (this.byteOffset >= this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 1);
       }
       const bitsAvailable = 8 - this.bitOffset;
       if (size <= bitsAvailable) {
@@ -583,7 +916,7 @@ export class BitStreamDecoder {
       }
       // Cross byte boundary — two bytes
       if (this.byteOffset + 1 >= this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 2);
       }
       const bitsFromFirst = bitsAvailable;
       const bitsFromSecond = size - bitsFromFirst;
@@ -664,7 +997,7 @@ export class BitStreamDecoder {
    */
   readBit(): number {
     if (this.byteOffset >= this.bytes.length) {
-      throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+      throw this.incomplete(this.byteOffset + 1);
     }
 
     const currentByte = this.bytes[this.byteOffset];
@@ -695,7 +1028,7 @@ export class BitStreamDecoder {
     if (this.bitOffset === 0) {
       // Byte-aligned: read directly
       if (this.byteOffset >= this.bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 1);
       }
       return this.bytes[this.byteOffset++];
     } else {
@@ -710,6 +1043,22 @@ export class BitStreamDecoder {
   }
 
   /**
+   * The id of a `field_id_delta` field: `delta` past the last one. Fails if an
+   * unsigned number of `bits` bits cannot hold it.
+   */
+  addFieldIdDelta(last: number | bigint, delta: number | bigint, bits: number): number | bigint {
+    if (typeof last === "number" && typeof delta === "number") {
+      const id = last + delta;
+      if (id <= Number.MAX_SAFE_INTEGER && id < 2 ** bits) return id;
+    }
+    const id = BigInt(last) + BigInt(delta);
+    if (id >> BigInt(bits) !== 0n) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Field id ${id} does not fit in ${bits} bits`, { position: this.byteOffset });
+    }
+    return id <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(id) : id;
+  }
+
+  /**
    * Read N bytes as a Uint8Array subarray (zero-copy when byte-aligned).
    * The returned slice references the decoder's input buffer.
    */
@@ -717,8 +1066,11 @@ export class BitStreamDecoder {
     if (this.bitOffset !== 0) {
       throw new BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, "readBytesSlice requires byte alignment", { position: this.byteOffset });
     }
-    if (this.byteOffset + n > this._bytes.length) {
-      throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+    if (n < 0 || !Number.isInteger(n)) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Invalid slice length: ${n}`, { position: this.byteOffset });
+    }
+    if (n > this._bytes.length - this.byteOffset) {
+      throw this.incomplete(this.byteOffset + n);
     }
     const slice = this._bytes.subarray(this.byteOffset, this.byteOffset + n);
     this.byteOffset += n;
@@ -731,7 +1083,7 @@ export class BitStreamDecoder {
   readUint16(endianness: Endianness): number {
     if (this.bitOffset === 0) {
       if (this.byteOffset + 2 > this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 2);
       }
       const v = this._dataView.getUint16(this.byteOffset, endianness === "little_endian");
       this.byteOffset += 2;
@@ -755,7 +1107,7 @@ export class BitStreamDecoder {
   readUint32(endianness: Endianness): number {
     if (this.bitOffset === 0) {
       if (this.byteOffset + 4 > this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 4);
       }
       const v = this._dataView.getUint32(this.byteOffset, endianness === "little_endian");
       this.byteOffset += 4;
@@ -835,19 +1187,17 @@ export class BitStreamDecoder {
   readFloat32(endianness: Endianness): number {
     if (this.bitOffset === 0) {
       if (this.byteOffset + 4 > this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 4);
       }
       const v = this._dataView.getFloat32(this.byteOffset, endianness === "little_endian");
       this.byteOffset += 4;
       return v;
     }
     // Not byte-aligned: fallback
-    const buffer = new ArrayBuffer(4);
-    const view = new DataView(buffer);
     for (let i = 0; i < 4; i++) {
-      view.setUint8(i, this.readUint8());
+      floatScratch.setUint8(i, this.readUint8());
     }
-    return view.getFloat32(0, endianness === "little_endian");
+    return floatScratch.getFloat32(0, endianness === "little_endian");
   }
 
   /**
@@ -856,19 +1206,71 @@ export class BitStreamDecoder {
   readFloat64(endianness: Endianness): number {
     if (this.bitOffset === 0) {
       if (this.byteOffset + 8 > this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 8);
       }
       const v = this._dataView.getFloat64(this.byteOffset, endianness === "little_endian");
       this.byteOffset += 8;
       return v;
     }
     // Not byte-aligned: fallback
-    const buffer = new ArrayBuffer(8);
-    const view = new DataView(buffer);
     for (let i = 0; i < 8; i++) {
-      view.setUint8(i, this.readUint8());
+      floatScratch.setUint8(i, this.readUint8());
     }
-    return view.getFloat64(0, endianness === "little_endian");
+    return floatScratch.getFloat64(0, endianness === "little_endian");
+  }
+
+  /** The text in `bytes`. The endianness matters for UTF-16 only. */
+  protected decodeText(bytes: Uint8Array, encoding: TextEncoding, endianness: Endianness): string {
+    if (encoding === "utf8") {
+      try {
+        return utf8Decoder.decode(bytes);
+      } catch (cause) {
+        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: cause as Error });
+      }
+    }
+    if (encoding !== "utf16") {
+      return stringFromCodeUnits(bytes);
+    }
+    const units = new Uint16Array(bytes.length >> 1);
+    const high = endianness === "big_endian" ? 0 : 1;
+    for (let i = 0; i < units.length; i++) {
+      units[i] = (bytes[2 * i + high] << 8) | bytes[2 * i + 1 - high];
+    }
+    return stringFromCodeUnits(units);
+  }
+
+  /** Read up to the first code unit that is zero, and skip that. */
+  protected readTerminatedText(encoding: TextEncoding, endianness: Endianness): string {
+    const bytes: number[] = [];
+    while (true) {
+      const first = this.readUint8();
+      if (encoding !== "utf16") {
+        if (first === 0) break;
+        bytes.push(first);
+        continue;
+      }
+      const second = this.readUint8();
+      if (first === 0 && second === 0) break;
+      bytes.push(first, second);
+    }
+    return this.decodeText(new Uint8Array(bytes), encoding, endianness);
+  }
+
+  /** Read text that takes `byteLength` bytes and ends at the first code unit that is zero, if any. */
+  protected readPaddedText(byteLength: number, encoding: TextEncoding, endianness: Endianness): string {
+    const bytes = this.readBytesSlice(byteLength);
+    let end = 0;
+    if (encoding === "utf16") {
+      while (end + 1 < bytes.length && (bytes[end] !== 0 || bytes[end + 1] !== 0)) end += 2;
+    } else {
+      while (end < bytes.length && bytes[end] !== 0) end++;
+    }
+    return this.decodeText(bytes.subarray(0, end), encoding, endianness);
+  }
+
+  /** The logical value of a 64-bit running sum: a number where that is exact. */
+  protected numberIfSafe(value: bigint): number | bigint {
+    return numberIfSafe(value);
   }
 
   /**
@@ -876,7 +1278,7 @@ export class BitStreamDecoder {
    * - Short form: 0x00-0x7F (values 0-127)
    * - Long form: 0x80+N followed by N bytes big-endian (values 128+)
    */
-  readVarlengthDER(): number {
+  readVarlengthDER(): number | bigint {
     const firstByte = this.readUint8();
 
     if (firstByte < 0x80) {
@@ -891,17 +1293,22 @@ export class BitStreamDecoder {
       throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "DER indefinite length (0x80) not supported", { position: this.byteOffset });
     }
 
-    if (numBytes > 4) {
-      throw new BinSchemaError(ErrorCode.INVALID_ENCODING, `DER length too large: ${numBytes} bytes (max 4 supported)`, { position: this.byteOffset });
+    if (numBytes > 8) {
+      throw new BinSchemaError(ErrorCode.INVALID_ENCODING, `DER length too large: ${numBytes} bytes (max 8 supported)`, { position: this.byteOffset });
     }
 
-    // Read length bytes in big-endian order
-    let value = 0;
+    // Read length bytes in big-endian order using BigInt so 4-byte high-bit
+    // and 5..8-byte values don't overflow 32-bit signed shifts.
+    let value = 0n;
     for (let i = 0; i < numBytes; i++) {
-      value = (value << 8) | this.readUint8();
+      value = (value << 8n) | BigInt(this.readUint8());
     }
 
-    return value;
+    if (value < 128n || value >> BigInt(8 * (numBytes - 1)) === 0n) {
+      throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "DER length encoding is not minimal", { position: this.byteOffset });
+    }
+
+    return numberIfSafe(value);
   }
 
   /**
@@ -909,71 +1316,91 @@ export class BitStreamDecoder {
    * - MSB continuation bit, little-endian, 7 bits per byte
    * - Used in Protocol Buffers, WebAssembly, DWARF
    */
-  readVarlengthLEB128(): number {
+  readVarlengthLEB128(): number | bigint {
+    return this.readLEB128(false);
+  }
+
+  /**
+   * Read a canonical LEB128 integer: the bytes of minimal LEB128, and nothing
+   * else. Rejects over-long forms (a multi-byte encoding whose last byte is
+   * 0x00) and values above 64 bits, so each value has exactly one encoding.
+   */
+  readVarlengthLEB128Canonical(): number | bigint {
+    return this.readLEB128(true);
+  }
+
+  /**
+   * Unsigned LEB128 limited to 64 bits. Bytes past the tenth may only pad
+   * (plain LEB128) and are an error in canonical form. Values above
+   * Number.MAX_SAFE_INTEGER come back as a bigint rather than losing precision.
+   */
+  private readLEB128(canonical: boolean): number | bigint {
     let result = 0n;
-    let shift = 0;
+    let index = 0;
 
     while (true) {
       const byte = this.readUint8();
-      const value = BigInt(byte & 0x7F); // Get lower 7 bits
-
-      result |= value << BigInt(shift);
-      shift += 7;
-
-      if ((byte & 0x80) === 0) {
-        // No continuation bit, we're done
-        break;
-      }
-
-      if (shift > 64) {
+      const payload = byte & 0x7F;
+      // The tenth byte carries bit 63 only; later bytes carry nothing.
+      const allowed = index < 9 ? 0x7F : index === 9 ? 0x01 : 0x00;
+      if ((payload & ~allowed) !== 0 || (canonical && index === 9 && (byte & 0x80) !== 0)) {
         throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "LEB128 value too large (exceeds 64 bits)", { position: this.byteOffset });
       }
+      if (index < 10) {
+        result |= BigInt(payload) << BigInt(7 * index);
+      }
+
+      if ((byte & 0x80) === 0) {
+        if (canonical && byte === 0 && index > 0) {
+          throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "LEB128 encoding is not minimal (over-long form)", { position: this.byteOffset });
+        }
+        break;
+      }
+      index++;
     }
 
-    return Number(result);
+    return numberIfSafe(result);
   }
 
   /**
    * Read zigzag-encoded signed varint (unsigned LEB128 then zigzag-decode).
    */
-  readVarlengthZigZag(): number {
-    // Read the unsigned LEB128 payload as a bigint (no precision loss).
-    let u = 0n;
-    let shift = 0;
-    while (true) {
-      const byte = this.readUint8();
-      u |= BigInt(byte & 0x7F) << BigInt(shift);
-      shift += 7;
-      if ((byte & 0x80) === 0) break;
-      if (shift > 64) {
-        throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "zigzag value too large (exceeds 64 bits)", { position: this.byteOffset });
-      }
-    }
+  readVarlengthZigZag(): number | bigint {
+    // Reuse the 64-bit LEB128 reader so bit-64 overflow is caught uniformly.
+    const u = BigInt(this.readLEB128(false));
     // zigzag decode: (u >> 1) ^ -(u & 1)
-    const signed = (u >> 1n) ^ -(u & 1n);
-    return Number(signed);
+    return numberIfSafe((u >> 1n) ^ -(u & 1n));
   }
 
   /**
-   * Read signed LEB128 (SLEB128) with sign extension.
+   * Read signed LEB128 (SLEB128) limited to 64-bit signed range with sign extension.
    */
-  readVarlengthSLEB128(): number {
+  readVarlengthSLEB128(): number | bigint {
     let result = 0n;
-    let shift = 0n;
-    let byte = 0;
-    do {
-      byte = this.readUint8();
-      result |= BigInt(byte & 0x7F) << shift;
-      shift += 7n;
-      if (shift > 70n) {
-        throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "SLEB128 value too large (exceeds 64 bits)", { position: this.byteOffset });
+    let index = 0;
+    while (true) {
+      const byte = this.readUint8();
+      const payload = byte & 0x7F;
+      if (index === 9) {
+        // Tenth byte carries only bit 63 (sign bit) + 6 sign-extension bits.
+        if ((byte & 0x80) !== 0 || (payload !== 0x00 && payload !== 0x7F)) {
+          throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "SLEB128 value too large (exceeds 64 bits)", { position: this.byteOffset });
+        }
+        if (payload === 0x7F) {
+          result |= (~0n) << 63n;
+        }
+        break;
       }
-    } while ((byte & 0x80) !== 0);
-    // Sign-extend if the sign bit (0x40) of the final byte is set.
-    if (shift < 64n && (byte & 0x40) !== 0) {
-      result |= (~0n) << shift;
+      result |= BigInt(payload) << BigInt(7 * index);
+      if ((byte & 0x80) === 0) {
+        if ((byte & 0x40) !== 0) {
+          result |= (~0n) << BigInt(7 * (index + 1));
+        }
+        break;
+      }
+      index++;
     }
-    return Number(result);
+    return numberIfSafe(result);
   }
 
   /**
@@ -981,7 +1408,7 @@ export class BitStreamDecoder {
    * - Leading zeros indicate width, self-synchronizing
    * - Used in Matroska/WebM
    */
-  readVarlengthEBML(): number {
+  readVarlengthEBML(): number | bigint {
     const firstByte = this.readUint8();
 
     // Find width by counting leading zeros
@@ -997,15 +1424,15 @@ export class BitStreamDecoder {
       throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "EBML VINT: no marker bit found in first byte", { position: this.byteOffset });
     }
 
-    // Start with first byte, removing marker bit
-    let value = firstByte & (mask - 1);
+    // Start with first byte, removing marker bit (BigInt avoids 32-bit shift truncation)
+    let value = BigInt(firstByte & (mask - 1));
 
     // Read remaining bytes
     for (let i = 1; i < width; i++) {
-      value = (value << 8) | this.readUint8();
+      value = (value << 8n) | BigInt(this.readUint8());
     }
 
-    return value;
+    return numberIfSafe(value);
   }
 
   /**
@@ -1062,7 +1489,7 @@ export class BitStreamDecoder {
    * Resets bit offset to 0 (byte-aligned)
    */
   seek(offset: number): void {
-    if (offset < 0 || offset > this.bytes.length) {
+    if (!Number.isInteger(offset) || offset < 0 || offset > this.bytes.length) {
       throw new BinSchemaError(
         ErrorCode.OUT_OF_BOUNDS,
         `Seek offset ${offset} out of bounds (valid range: 0-${this.bytes.length})`,
@@ -1082,7 +1509,7 @@ export class BitStreamDecoder {
    * `byteOffset+1, 0`.
    */
   seekBits(byteOffset: number, bitOffset: number): void {
-    if (bitOffset < 0 || bitOffset > 7) {
+    if (!Number.isInteger(bitOffset) || bitOffset < 0 || bitOffset > 7) {
       throw new BinSchemaError(
         ErrorCode.INVALID_VALUE,
         `seekBits bitOffset ${bitOffset} out of range (must be 0-7)`
@@ -1091,7 +1518,7 @@ export class BitStreamDecoder {
     // A bitOffset > 0 implies we must be able to read further bits from
     // byte[byteOffset], so byteOffset must point at a valid byte.
     const upper = bitOffset === 0 ? this.bytes.length : this.bytes.length - 1;
-    if (byteOffset < 0 || byteOffset > upper) {
+    if (!Number.isInteger(byteOffset) || byteOffset < 0 || byteOffset > upper) {
       throw new BinSchemaError(
         ErrorCode.OUT_OF_BOUNDS,
         `seekBits byteOffset ${byteOffset} out of bounds for bit offset ${bitOffset} (buffer size: ${this.bytes.length})`,
@@ -1106,26 +1533,24 @@ export class BitStreamDecoder {
    * Save current position to stack (for pointer following)
    */
   pushPosition(): void {
-    if (this.savedPositions.length >= BitStreamDecoder.MAX_POSITION_STACK_DEPTH) {
+    if (this.savedPositions.length >= 2 * BitStreamDecoder.MAX_POSITION_STACK_DEPTH) {
       throw new BinSchemaError(
         ErrorCode.STACK_OVERFLOW,
         `Position stack overflow: maximum depth of ${BitStreamDecoder.MAX_POSITION_STACK_DEPTH} exceeded`
       );
     }
-    this.savedPositions.push(this.byteOffset);
+    this.savedPositions.push(this.byteOffset, this.bitOffset);
   }
 
   /**
-   * Restore position from stack
-   * Resets bit offset to 0 (byte-aligned)
+   * Go back to the last saved position, up to the bit
    */
   popPosition(): void {
     if (this.savedPositions.length === 0) {
       throw new BinSchemaError(ErrorCode.STACK_OVERFLOW, "Position stack underflow: attempted to pop from empty stack");
     }
-    const saved = this.savedPositions.pop()!;
-    this.byteOffset = saved;
-    this.bitOffset = 0;
+    this.bitOffset = this.savedPositions.pop()!;
+    this.byteOffset = this.savedPositions.pop()!;
   }
 
   /**
@@ -1142,10 +1567,9 @@ export class BitStreamDecoder {
     }
 
     if (this.byteOffset >= this.bytes.length) {
-      throw new BinSchemaError(
-        ErrorCode.INCOMPLETE_DATA,
-        `Peek out of bounds: attempted to peek 1 byte at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`,
-        { position: this.byteOffset }
+      throw this.incomplete(
+        this.byteOffset + 1,
+        `Peek out of bounds: attempted to peek 1 byte at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`
       );
     }
 
@@ -1166,10 +1590,9 @@ export class BitStreamDecoder {
     }
 
     if (this.byteOffset + 2 > this.bytes.length) {
-      throw new BinSchemaError(
-        ErrorCode.INCOMPLETE_DATA,
-        `Peek out of bounds: attempted to peek 2 bytes at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`,
-        { position: this.byteOffset }
+      throw this.incomplete(
+        this.byteOffset + 2,
+        `Peek out of bounds: attempted to peek 2 bytes at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`
       );
     }
 
@@ -1194,10 +1617,9 @@ export class BitStreamDecoder {
     }
 
     if (this.byteOffset + 4 > this.bytes.length) {
-      throw new BinSchemaError(
-        ErrorCode.INCOMPLETE_DATA,
-        `Peek out of bounds: attempted to peek 4 bytes at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`,
-        { position: this.byteOffset }
+      throw this.incomplete(
+        this.byteOffset + 4,
+        `Peek out of bounds: attempted to peek 4 bytes at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`
       );
     }
 

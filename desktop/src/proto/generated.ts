@@ -9,7 +9,6 @@ import { BitStreamEncoder, Endianness } from "./bit-stream.js";
 import { SeekableBitStreamDecoder } from "./seekable-bit-stream.js";
 import { createReader } from "./binary-reader.js";
 import { crc32 } from "./crc32.js";
-import { evaluateExpression } from "./expression-evaluator.js";
 import { BinSchemaError, ErrorCode } from "./errors.js";
 
 /**
@@ -23,13 +22,17 @@ export interface QueryFrameInput {
    * @remarks
    *
    * Discriminator: peek uint8
-   * Variants: 17
+   * Variants: 25
    * - QueryRequest (when value === 0x01)
    * - LabelNamesRequest (when value === 0x02)
    * - LabelValuesRequest (when value === 0x03)
    * - FleetStatusRequest (when value === 0x04)
    * - IssueListRequest (when value === 0x05)
    * - IssueOccurrencesRequest (when value === 0x06)
+   * - DashboardListRequest (when value === 0x07)
+   * - DashboardGetRequest (when value === 0x08)
+   * - DashboardPutRequest (when value === 0x09)
+   * - DashboardDeleteRequest (when value === 0x0A)
    * - SchemaMsg (when value === 0x10)
    * - BatchMsg (when value === 0x11)
    * - ResponseSuperseded (when value === 0x12)
@@ -40,9 +43,13 @@ export interface QueryFrameInput {
    * - FleetStatusResponse (when value === 0x22)
    * - IssueListResponse (when value === 0x23)
    * - IssueOccurrencesResponse (when value === 0x24)
+   * - DashboardListResponse (when value === 0x25)
+   * - DashboardGetResponse (when value === 0x26)
+   * - DashboardPutResponse (when value === 0x27)
+   * - DashboardDeleteResponse (when value === 0x28)
    * - StreamError (when value === 0xF0)
    */
-  msg: { type: 'QueryRequest'; value: QueryRequestInput } | { type: 'LabelNamesRequest'; value: LabelNamesRequestInput } | { type: 'LabelValuesRequest'; value: LabelValuesRequestInput } | { type: 'FleetStatusRequest'; value: FleetStatusRequestInput } | { type: 'IssueListRequest'; value: IssueListRequestInput } | { type: 'IssueOccurrencesRequest'; value: IssueOccurrencesRequestInput } | { type: 'SchemaMsg'; value: SchemaMsgInput } | { type: 'BatchMsg'; value: BatchMsgInput } | { type: 'ResponseSuperseded'; value: ResponseSupersededInput } | { type: 'QueryStats'; value: QueryStatsInput } | { type: 'EndOfStream'; value: EndOfStreamInput } | { type: 'LabelNamesResponse'; value: LabelNamesResponseInput } | { type: 'LabelValuesResponse'; value: LabelValuesResponseInput } | { type: 'FleetStatusResponse'; value: FleetStatusResponseInput } | { type: 'IssueListResponse'; value: IssueListResponseInput } | { type: 'IssueOccurrencesResponse'; value: IssueOccurrencesResponseInput } | { type: 'StreamError'; value: StreamErrorInput };
+  msg: { type: 'QueryRequest'; value: QueryRequestInput } | { type: 'LabelNamesRequest'; value: LabelNamesRequestInput } | { type: 'LabelValuesRequest'; value: LabelValuesRequestInput } | { type: 'FleetStatusRequest'; value: FleetStatusRequestInput } | { type: 'IssueListRequest'; value: IssueListRequestInput } | { type: 'IssueOccurrencesRequest'; value: IssueOccurrencesRequestInput } | { type: 'DashboardListRequest'; value: DashboardListRequestInput } | { type: 'DashboardGetRequest'; value: DashboardGetRequestInput } | { type: 'DashboardPutRequest'; value: DashboardPutRequestInput } | { type: 'DashboardDeleteRequest'; value: DashboardDeleteRequestInput } | { type: 'SchemaMsg'; value: SchemaMsgInput } | { type: 'BatchMsg'; value: BatchMsgInput } | { type: 'ResponseSuperseded'; value: ResponseSupersededInput } | { type: 'QueryStats'; value: QueryStatsInput } | { type: 'EndOfStream'; value: EndOfStreamInput } | { type: 'LabelNamesResponse'; value: LabelNamesResponseInput } | { type: 'LabelValuesResponse'; value: LabelValuesResponseInput } | { type: 'FleetStatusResponse'; value: FleetStatusResponseInput } | { type: 'IssueListResponse'; value: IssueListResponseInput } | { type: 'IssueOccurrencesResponse'; value: IssueOccurrencesResponseInput } | { type: 'DashboardListResponse'; value: DashboardListResponseInput } | { type: 'DashboardGetResponse'; value: DashboardGetResponseInput } | { type: 'DashboardPutResponse'; value: DashboardPutResponseInput } | { type: 'DashboardDeleteResponse'; value: DashboardDeleteResponseInput } | { type: 'StreamError'; value: StreamErrorInput };
 }
 
 /**
@@ -56,13 +63,17 @@ export interface QueryFrameOutput {
    * @remarks
    *
    * Discriminator: peek uint8
-   * Variants: 17
+   * Variants: 25
    * - QueryRequest (when value === 0x01)
    * - LabelNamesRequest (when value === 0x02)
    * - LabelValuesRequest (when value === 0x03)
    * - FleetStatusRequest (when value === 0x04)
    * - IssueListRequest (when value === 0x05)
    * - IssueOccurrencesRequest (when value === 0x06)
+   * - DashboardListRequest (when value === 0x07)
+   * - DashboardGetRequest (when value === 0x08)
+   * - DashboardPutRequest (when value === 0x09)
+   * - DashboardDeleteRequest (when value === 0x0A)
    * - SchemaMsg (when value === 0x10)
    * - BatchMsg (when value === 0x11)
    * - ResponseSuperseded (when value === 0x12)
@@ -73,9 +84,13 @@ export interface QueryFrameOutput {
    * - FleetStatusResponse (when value === 0x22)
    * - IssueListResponse (when value === 0x23)
    * - IssueOccurrencesResponse (when value === 0x24)
+   * - DashboardListResponse (when value === 0x25)
+   * - DashboardGetResponse (when value === 0x26)
+   * - DashboardPutResponse (when value === 0x27)
+   * - DashboardDeleteResponse (when value === 0x28)
    * - StreamError (when value === 0xF0)
    */
-  msg: { type: 'QueryRequest'; value: QueryRequestOutput } | { type: 'LabelNamesRequest'; value: LabelNamesRequestOutput } | { type: 'LabelValuesRequest'; value: LabelValuesRequestOutput } | { type: 'FleetStatusRequest'; value: FleetStatusRequestOutput } | { type: 'IssueListRequest'; value: IssueListRequestOutput } | { type: 'IssueOccurrencesRequest'; value: IssueOccurrencesRequestOutput } | { type: 'SchemaMsg'; value: SchemaMsgOutput } | { type: 'BatchMsg'; value: BatchMsgOutput } | { type: 'ResponseSuperseded'; value: ResponseSupersededOutput } | { type: 'QueryStats'; value: QueryStatsOutput } | { type: 'EndOfStream'; value: EndOfStreamOutput } | { type: 'LabelNamesResponse'; value: LabelNamesResponseOutput } | { type: 'LabelValuesResponse'; value: LabelValuesResponseOutput } | { type: 'FleetStatusResponse'; value: FleetStatusResponseOutput } | { type: 'IssueListResponse'; value: IssueListResponseOutput } | { type: 'IssueOccurrencesResponse'; value: IssueOccurrencesResponseOutput } | { type: 'StreamError'; value: StreamErrorOutput };
+  msg: { type: 'QueryRequest'; value: QueryRequestOutput } | { type: 'LabelNamesRequest'; value: LabelNamesRequestOutput } | { type: 'LabelValuesRequest'; value: LabelValuesRequestOutput } | { type: 'FleetStatusRequest'; value: FleetStatusRequestOutput } | { type: 'IssueListRequest'; value: IssueListRequestOutput } | { type: 'IssueOccurrencesRequest'; value: IssueOccurrencesRequestOutput } | { type: 'DashboardListRequest'; value: DashboardListRequestOutput } | { type: 'DashboardGetRequest'; value: DashboardGetRequestOutput } | { type: 'DashboardPutRequest'; value: DashboardPutRequestOutput } | { type: 'DashboardDeleteRequest'; value: DashboardDeleteRequestOutput } | { type: 'SchemaMsg'; value: SchemaMsgOutput } | { type: 'BatchMsg'; value: BatchMsgOutput } | { type: 'ResponseSuperseded'; value: ResponseSupersededOutput } | { type: 'QueryStats'; value: QueryStatsOutput } | { type: 'EndOfStream'; value: EndOfStreamOutput } | { type: 'LabelNamesResponse'; value: LabelNamesResponseOutput } | { type: 'LabelValuesResponse'; value: LabelValuesResponseOutput } | { type: 'FleetStatusResponse'; value: FleetStatusResponseOutput } | { type: 'IssueListResponse'; value: IssueListResponseOutput } | { type: 'IssueOccurrencesResponse'; value: IssueOccurrencesResponseOutput } | { type: 'DashboardListResponse'; value: DashboardListResponseOutput } | { type: 'DashboardGetResponse'; value: DashboardGetResponseOutput } | { type: 'DashboardPutResponse'; value: DashboardPutResponseOutput } | { type: 'DashboardDeleteResponse'; value: DashboardDeleteResponseOutput } | { type: 'StreamError'; value: StreamErrorOutput };
 }
 
 export type QueryFrame = QueryFrameOutput;
@@ -90,6 +105,10 @@ export const enum QueryFrameMsgVariant {
   FleetStatusRequest = 'FleetStatusRequest',
   IssueListRequest = 'IssueListRequest',
   IssueOccurrencesRequest = 'IssueOccurrencesRequest',
+  DashboardListRequest = 'DashboardListRequest',
+  DashboardGetRequest = 'DashboardGetRequest',
+  DashboardPutRequest = 'DashboardPutRequest',
+  DashboardDeleteRequest = 'DashboardDeleteRequest',
   SchemaMsg = 'SchemaMsg',
   BatchMsg = 'BatchMsg',
   ResponseSuperseded = 'ResponseSuperseded',
@@ -100,219 +119,235 @@ export const enum QueryFrameMsgVariant {
   FleetStatusResponse = 'FleetStatusResponse',
   IssueListResponse = 'IssueListResponse',
   IssueOccurrencesResponse = 'IssueOccurrencesResponse',
+  DashboardListResponse = 'DashboardListResponse',
+  DashboardGetResponse = 'DashboardGetResponse',
+  DashboardPutResponse = 'DashboardPutResponse',
+  DashboardDeleteResponse = 'DashboardDeleteResponse',
   StreamError = 'StreamError',
 }
 
 export class QueryFrameEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: QueryFrameInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: QueryFrameInput): void {
     if (value.msg.type === 'QueryRequest') {
       const encoder_value = new QueryRequestEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'LabelNamesRequest') {
       const encoder_value = new LabelNamesRequestEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'LabelValuesRequest') {
       const encoder_value = new LabelValuesRequestEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'FleetStatusRequest') {
       const encoder_value = new FleetStatusRequestEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'IssueListRequest') {
       const encoder_value = new IssueListRequestEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'IssueOccurrencesRequest') {
       const encoder_value = new IssueOccurrencesRequestEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
+    }
+    else if (value.msg.type === 'DashboardListRequest') {
+      const encoder_value = new DashboardListRequestEncoder();
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
+    }
+    else if (value.msg.type === 'DashboardGetRequest') {
+      const encoder_value = new DashboardGetRequestEncoder();
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
+    }
+    else if (value.msg.type === 'DashboardPutRequest') {
+      const encoder_value = new DashboardPutRequestEncoder();
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
+    }
+    else if (value.msg.type === 'DashboardDeleteRequest') {
+      const encoder_value = new DashboardDeleteRequestEncoder();
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'SchemaMsg') {
       const encoder_value = new SchemaMsgEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'BatchMsg') {
       const encoder_value = new BatchMsgEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'ResponseSuperseded') {
       const encoder_value = new ResponseSupersededEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'QueryStats') {
       const encoder_value = new QueryStatsEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'EndOfStream') {
       const encoder_value = new EndOfStreamEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'LabelNamesResponse') {
       const encoder_value = new LabelNamesResponseEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'LabelValuesResponse') {
       const encoder_value = new LabelValuesResponseEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'FleetStatusResponse') {
       const encoder_value = new FleetStatusResponseEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'IssueListResponse') {
       const encoder_value = new IssueListResponseEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'IssueOccurrencesResponse') {
       const encoder_value = new IssueOccurrencesResponseEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
+    }
+    else if (value.msg.type === 'DashboardListResponse') {
+      const encoder_value = new DashboardListResponseEncoder();
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
+    }
+    else if (value.msg.type === 'DashboardGetResponse') {
+      const encoder_value = new DashboardGetResponseEncoder();
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
+    }
+    else if (value.msg.type === 'DashboardPutResponse') {
+      const encoder_value = new DashboardPutResponseEncoder();
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
+    }
+    else if (value.msg.type === 'DashboardDeleteResponse') {
+      const encoder_value = new DashboardDeleteResponseEncoder();
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     }
     else if (value.msg.type === 'StreamError') {
       const encoder_value = new StreamErrorEncoder();
-      const encoded_value = encoder_value.encode(value.msg.value);
-      for (const byte of encoded_value) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value);
+      encoder_value.encodeContent(value.msg.value);
+      this.endNested(encoder_value);
     } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type: ${(value.msg as any).type}`);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a QueryFrame value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: QueryFrame): number {
+  calculateSize(value: QueryFrameInput): number {
     let size = 0;
     if (value.msg.type === 'QueryRequest') {
-      const _enc = new QueryRequestEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'LabelNamesRequest') {
-      const _enc = new LabelNamesRequestEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'LabelValuesRequest') {
-      const _enc = new LabelValuesRequestEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'FleetStatusRequest') {
-      const _enc = new FleetStatusRequestEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'IssueListRequest') {
-      const _enc = new IssueListRequestEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'IssueOccurrencesRequest') {
-      const _enc = new IssueOccurrencesRequestEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'SchemaMsg') {
-      const _enc = new SchemaMsgEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'BatchMsg') {
-      const _enc = new BatchMsgEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'ResponseSuperseded') {
-      const _enc = new ResponseSupersededEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'QueryStats') {
-      const _enc = new QueryStatsEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'EndOfStream') {
-      const _enc = new EndOfStreamEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'LabelNamesResponse') {
-      const _enc = new LabelNamesResponseEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'LabelValuesResponse') {
-      const _enc = new LabelValuesResponseEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'FleetStatusResponse') {
-      const _enc = new FleetStatusResponseEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'IssueListResponse') {
-      const _enc = new IssueListResponseEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'IssueOccurrencesResponse') {
-      const _enc = new IssueOccurrencesResponseEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else if (value.msg.type === 'StreamError') {
-      const _enc = new StreamErrorEncoder();
-      size += _enc.calculateSize(value.msg.value);
-    }
-    else {
+      size += new QueryRequestEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'LabelNamesRequest') {
+      size += new LabelNamesRequestEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'LabelValuesRequest') {
+      size += new LabelValuesRequestEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'FleetStatusRequest') {
+      size += new FleetStatusRequestEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'IssueListRequest') {
+      size += new IssueListRequestEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'IssueOccurrencesRequest') {
+      size += new IssueOccurrencesRequestEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'DashboardListRequest') {
+      size += new DashboardListRequestEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'DashboardGetRequest') {
+      size += new DashboardGetRequestEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'DashboardPutRequest') {
+      size += new DashboardPutRequestEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'DashboardDeleteRequest') {
+      size += new DashboardDeleteRequestEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'SchemaMsg') {
+      size += new SchemaMsgEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'BatchMsg') {
+      size += new BatchMsgEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'ResponseSuperseded') {
+      size += new ResponseSupersededEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'QueryStats') {
+      size += new QueryStatsEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'EndOfStream') {
+      size += new EndOfStreamEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'LabelNamesResponse') {
+      size += new LabelNamesResponseEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'LabelValuesResponse') {
+      size += new LabelValuesResponseEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'FleetStatusResponse') {
+      size += new FleetStatusResponseEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'IssueListResponse') {
+      size += new IssueListResponseEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'IssueOccurrencesResponse') {
+      size += new IssueOccurrencesResponseEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'DashboardListResponse') {
+      size += new DashboardListResponseEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'DashboardGetResponse') {
+      size += new DashboardGetResponseEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'DashboardPutResponse') {
+      size += new DashboardPutResponseEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'DashboardDeleteResponse') {
+      size += new DashboardDeleteResponseEncoder().calculateSize(value.msg.value);
+    } else if (value.msg.type === 'StreamError') {
+      size += new StreamErrorEncoder().calculateSize(value.msg.value);
+    } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type for msg: ${(value.msg as any).type}`);
     }
     return size;
@@ -320,7 +355,7 @@ export class QueryFrameEncoder extends BitStreamEncoder {
 }
 
 export class QueryFrameDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -328,110 +363,86 @@ export class QueryFrameDecoder extends SeekableBitStreamDecoder {
   decode(): QueryFrameOutput {
     const value: any = {};
 
-    const discriminator = this.peekUint8();
-    if (discriminator === 0x01) {
-      const decoder = new QueryRequestDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'QueryRequest', value: decodedValue };
-    }
-    else if (discriminator === 0x02) {
-      const decoder = new LabelNamesRequestDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'LabelNamesRequest', value: decodedValue };
-    }
-    else if (discriminator === 0x03) {
-      const decoder = new LabelValuesRequestDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'LabelValuesRequest', value: decodedValue };
-    }
-    else if (discriminator === 0x04) {
-      const decoder = new FleetStatusRequestDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'FleetStatusRequest', value: decodedValue };
-    }
-    else if (discriminator === 0x05) {
-      const decoder = new IssueListRequestDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'IssueListRequest', value: decodedValue };
-    }
-    else if (discriminator === 0x06) {
-      const decoder = new IssueOccurrencesRequestDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'IssueOccurrencesRequest', value: decodedValue };
-    }
-    else if (discriminator === 0x10) {
-      const decoder = new SchemaMsgDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'SchemaMsg', value: decodedValue };
-    }
-    else if (discriminator === 0x11) {
-      const decoder = new BatchMsgDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'BatchMsg', value: decodedValue };
-    }
-    else if (discriminator === 0x12) {
-      const decoder = new ResponseSupersededDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'ResponseSuperseded', value: decodedValue };
-    }
-    else if (discriminator === 0x1E) {
-      const decoder = new QueryStatsDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'QueryStats', value: decodedValue };
-    }
-    else if (discriminator === 0x1F) {
-      const decoder = new EndOfStreamDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'EndOfStream', value: decodedValue };
-    }
-    else if (discriminator === 0x20) {
-      const decoder = new LabelNamesResponseDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'LabelNamesResponse', value: decodedValue };
-    }
-    else if (discriminator === 0x21) {
-      const decoder = new LabelValuesResponseDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'LabelValuesResponse', value: decodedValue };
-    }
-    else if (discriminator === 0x22) {
-      const decoder = new FleetStatusResponseDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'FleetStatusResponse', value: decodedValue };
-    }
-    else if (discriminator === 0x23) {
-      const decoder = new IssueListResponseDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'IssueListResponse', value: decodedValue };
-    }
-    else if (discriminator === 0x24) {
-      const decoder = new IssueOccurrencesResponseDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'IssueOccurrencesResponse', value: decodedValue };
-    }
-    else if (discriminator === 0xF0) {
-      const decoder = new StreamErrorDecoder(this.bytes.slice(this.byteOffset), value);
-      const decodedValue = decoder.decode();
-      this.byteOffset += decoder.byteOffset;
-      value.msg = { type: 'StreamError', value: decodedValue };
-    } else {
-      throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator: 0x${discriminator.toString(16)}`);
+    {
+      const discriminator = this.peekUint8();
+      if (discriminator === 1) {
+        const decodedValue = this.decodeWith(new QueryRequestDecoder(this.inputBytes, value));
+        value.msg = { type: 'QueryRequest', value: decodedValue };
+      } else if (discriminator === 2) {
+        const decodedValue = this.decodeWith(new LabelNamesRequestDecoder(this.inputBytes, value));
+        value.msg = { type: 'LabelNamesRequest', value: decodedValue };
+      } else if (discriminator === 3) {
+        const decodedValue = this.decodeWith(new LabelValuesRequestDecoder(this.inputBytes, value));
+        value.msg = { type: 'LabelValuesRequest', value: decodedValue };
+      } else if (discriminator === 4) {
+        const decodedValue = this.decodeWith(new FleetStatusRequestDecoder(this.inputBytes, value));
+        value.msg = { type: 'FleetStatusRequest', value: decodedValue };
+      } else if (discriminator === 5) {
+        const decodedValue = this.decodeWith(new IssueListRequestDecoder(this.inputBytes, value));
+        value.msg = { type: 'IssueListRequest', value: decodedValue };
+      } else if (discriminator === 6) {
+        const decodedValue = this.decodeWith(new IssueOccurrencesRequestDecoder(this.inputBytes, value));
+        value.msg = { type: 'IssueOccurrencesRequest', value: decodedValue };
+      } else if (discriminator === 7) {
+        const decodedValue = this.decodeWith(new DashboardListRequestDecoder(this.inputBytes, value));
+        value.msg = { type: 'DashboardListRequest', value: decodedValue };
+      } else if (discriminator === 8) {
+        const decodedValue = this.decodeWith(new DashboardGetRequestDecoder(this.inputBytes, value));
+        value.msg = { type: 'DashboardGetRequest', value: decodedValue };
+      } else if (discriminator === 9) {
+        const decodedValue = this.decodeWith(new DashboardPutRequestDecoder(this.inputBytes, value));
+        value.msg = { type: 'DashboardPutRequest', value: decodedValue };
+      } else if (discriminator === 10) {
+        const decodedValue = this.decodeWith(new DashboardDeleteRequestDecoder(this.inputBytes, value));
+        value.msg = { type: 'DashboardDeleteRequest', value: decodedValue };
+      } else if (discriminator === 16) {
+        const decodedValue = this.decodeWith(new SchemaMsgDecoder(this.inputBytes, value));
+        value.msg = { type: 'SchemaMsg', value: decodedValue };
+      } else if (discriminator === 17) {
+        const decodedValue = this.decodeWith(new BatchMsgDecoder(this.inputBytes, value));
+        value.msg = { type: 'BatchMsg', value: decodedValue };
+      } else if (discriminator === 18) {
+        const decodedValue = this.decodeWith(new ResponseSupersededDecoder(this.inputBytes, value));
+        value.msg = { type: 'ResponseSuperseded', value: decodedValue };
+      } else if (discriminator === 30) {
+        const decodedValue = this.decodeWith(new QueryStatsDecoder(this.inputBytes, value));
+        value.msg = { type: 'QueryStats', value: decodedValue };
+      } else if (discriminator === 31) {
+        const decodedValue = this.decodeWith(new EndOfStreamDecoder(this.inputBytes, value));
+        value.msg = { type: 'EndOfStream', value: decodedValue };
+      } else if (discriminator === 32) {
+        const decodedValue = this.decodeWith(new LabelNamesResponseDecoder(this.inputBytes, value));
+        value.msg = { type: 'LabelNamesResponse', value: decodedValue };
+      } else if (discriminator === 33) {
+        const decodedValue = this.decodeWith(new LabelValuesResponseDecoder(this.inputBytes, value));
+        value.msg = { type: 'LabelValuesResponse', value: decodedValue };
+      } else if (discriminator === 34) {
+        const decodedValue = this.decodeWith(new FleetStatusResponseDecoder(this.inputBytes, value));
+        value.msg = { type: 'FleetStatusResponse', value: decodedValue };
+      } else if (discriminator === 35) {
+        const decodedValue = this.decodeWith(new IssueListResponseDecoder(this.inputBytes, value));
+        value.msg = { type: 'IssueListResponse', value: decodedValue };
+      } else if (discriminator === 36) {
+        const decodedValue = this.decodeWith(new IssueOccurrencesResponseDecoder(this.inputBytes, value));
+        value.msg = { type: 'IssueOccurrencesResponse', value: decodedValue };
+      } else if (discriminator === 37) {
+        const decodedValue = this.decodeWith(new DashboardListResponseDecoder(this.inputBytes, value));
+        value.msg = { type: 'DashboardListResponse', value: decodedValue };
+      } else if (discriminator === 38) {
+        const decodedValue = this.decodeWith(new DashboardGetResponseDecoder(this.inputBytes, value));
+        value.msg = { type: 'DashboardGetResponse', value: decodedValue };
+      } else if (discriminator === 39) {
+        const decodedValue = this.decodeWith(new DashboardPutResponseDecoder(this.inputBytes, value));
+        value.msg = { type: 'DashboardPutResponse', value: decodedValue };
+      } else if (discriminator === 40) {
+        const decodedValue = this.decodeWith(new DashboardDeleteResponseDecoder(this.inputBytes, value));
+        value.msg = { type: 'DashboardDeleteResponse', value: decodedValue };
+      } else if (discriminator === 240) {
+        const decodedValue = this.decodeWith(new StreamErrorDecoder(this.inputBytes, value));
+        value.msg = { type: 'StreamError', value: decodedValue };
+      } else {
+        throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${discriminator}`);
+      }
     }
     return value;
   }
@@ -613,88 +624,84 @@ export interface QueryRequestOutput {
 export type QueryRequest = QueryRequestOutput;
 
 export class QueryRequestEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: QueryRequestInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: QueryRequestInput): void {
     this.writeUint8(1);
     this.writeUint8(value.signal);
-    this.writeUint16(value.matchers.length, "big_endian");
+    this.writeLength(value.matchers.length, "uint16", "big_endian");
     for (let value_matchers__iter_index = 0; value_matchers__iter_index < value.matchers.length; value_matchers__iter_index++) {
       const value_matchers__iter = value.matchers[value_matchers__iter_index];
       const encoder_value_matchers__iter = new MatcherEncoder();
-      const encoded_value_matchers__iter = encoder_value_matchers__iter.encode(value_matchers__iter);
-      for (const byte of encoded_value_matchers__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_matchers__iter);
+      encoder_value_matchers__iter.encodeContent(value_matchers__iter);
+      this.endNested(encoder_value_matchers__iter);
     }
     this.writeUint8(value.ts_min_present);
     this.writeUint64(value.ts_min, "big_endian");
     this.writeUint8(value.ts_max_present);
     this.writeUint64(value.ts_max, "big_endian");
-    const value_sql_bytes = new TextEncoder().encode(value.sql);
-    this.writeUint32(value_sql_bytes.length, "big_endian");
+    const value_sql_bytes = new globalThis.TextEncoder().encode(value.sql);
+    this.writeLength(value_sql_bytes.length, "uint32", "big_endian");
     for (const byte of value_sql_bytes) {
       this.writeUint8(byte);
     }
     this.writeUint64(value.limit, "big_endian");
     const value_request_id_bytes = Array.from(value.request_id, c => c.charCodeAt(0));
-    this.writeUint16(value_request_id_bytes.length, "big_endian");
+    this.writeLength(value_request_id_bytes.length, "uint16", "big_endian");
     for (const byte of value_request_id_bytes) {
       this.writeUint8(byte);
     }
-    this.writeUint16(value.trace_id.length, "big_endian");
+    this.writeLength(value.trace_id.length, "uint16", "big_endian");
     for (let value_trace_id__iter_index = 0; value_trace_id__iter_index < value.trace_id.length; value_trace_id__iter_index++) {
       const value_trace_id__iter = value.trace_id[value_trace_id__iter_index];
       this.writeUint8(value_trace_id__iter);
     }
-    const value_body_contains_bytes = new TextEncoder().encode(value.body_contains);
-    this.writeUint32(value_body_contains_bytes.length, "big_endian");
+    const value_body_contains_bytes = new globalThis.TextEncoder().encode(value.body_contains);
+    this.writeLength(value_body_contains_bytes.length, "uint32", "big_endian");
     for (const byte of value_body_contains_bytes) {
       this.writeUint8(byte);
     }
     this.writeUint8(value.live);
     this.writeUint8(value.with_labels);
     this.writeUint32(value.capabilities, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a QueryRequest value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: QueryRequest): number {
+  calculateSize(value: QueryRequestInput): number {
     let size = 0;
     size += 2; // tag (const) + signal
-    // matchers: array (kind: length_prefixed)
-    for (const item of value.matchers) {
-      const matchers_itemEncoder = new MatcherEncoder();
-      size += matchers_itemEncoder.calculateSize(item);
+    {
+      const matchers_encoder = new MatcherEncoder();
+      for (const matchers_item of value.matchers) {
+        size += matchers_encoder.calculateSize(matchers_item);
+      }
     }
-    size += 20; // length prefix (uint16) + ts_min_present + ts_min + ts_max_present + ts_max
-    // sql: string (utf8)
-    size += new TextEncoder().encode(value.sql).length;
-    size += 8; // limit
-    // request_id: string (ascii)
+    size += 20; // matchers length prefix (uint16) + ts_min_present + ts_min + ts_max_present + ts_max
+    size += new globalThis.TextEncoder().encode(value.sql).length;
+    size += 12; // sql length prefix (uint32) + limit
     size += value.request_id.length;
-    // trace_id: bytes (kind: length_prefixed)
+    size += 2; // request_id length prefix (uint16)
     size += value.trace_id.length;
-    size += 2; // length prefix (uint16)
-    // body_contains: string (utf8)
-    size += new TextEncoder().encode(value.body_contains).length;
-    size += 6; // live + with_labels + capabilities
+    size += 2; // trace_id length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.body_contains).length;
+    size += 10; // body_contains length prefix (uint32) + live + with_labels + capabilities
     return size;
   }
 }
 
 export class QueryRequestDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -703,26 +710,20 @@ export class QueryRequestDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 1) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 1, got " + value.tag);
+    }
     value.signal = this.readUint8();
     value.matchers = [];
     const matchers_length = this.readUint16("big_endian");
-    for (let i = 0; i < matchers_length; i++) {
+    const matchers_length_checked = this.checkItemCount(matchers_length, 32);
+    for (let i = 0; i < matchers_length_checked; i++) {
       let matchers__iter: any;
       matchers__iter = {};
       const matchers__iter_name_length = this.readUint16("big_endian");
-      const matchers__iter_name_bytes = this.readBytesSlice(matchers__iter_name_length);
-      try {
-        matchers__iter.name = new TextDecoder("utf-8", { fatal: true }).decode(matchers__iter_name_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      matchers__iter.name = this.decodeText(this.readBytesSlice(matchers__iter_name_length), "utf8", "big_endian");
       const matchers__iter_value_length = this.readUint16("big_endian");
-      const matchers__iter_value_bytes = this.readBytesSlice(matchers__iter_value_length);
-      try {
-        matchers__iter.value = new TextDecoder("utf-8", { fatal: true }).decode(matchers__iter_value_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      matchers__iter.value = this.decodeText(this.readBytesSlice(matchers__iter_value_length), "utf8", "big_endian");
       value.matchers.push(matchers__iter);
     }
     value.ts_min_present = this.readUint8();
@@ -730,30 +731,20 @@ export class QueryRequestDecoder extends SeekableBitStreamDecoder {
     value.ts_max_present = this.readUint8();
     value.ts_max = this.readUint64("big_endian");
     const sql_length = this.readUint32("big_endian");
-    const sql_bytes = this.readBytesSlice(sql_length);
-    try {
-      value.sql = new TextDecoder("utf-8", { fatal: true }).decode(sql_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.sql = this.decodeText(this.readBytesSlice(sql_length), "utf8", "big_endian");
     value.limit = this.readUint64("big_endian");
     const request_id_length = this.readUint16("big_endian");
-    const request_id_bytes = this.readBytesSlice(request_id_length);
-    value.request_id = String.fromCharCode(...request_id_bytes);
+    value.request_id = this.decodeText(this.readBytesSlice(request_id_length), "ascii", "big_endian");
     value.trace_id = [];
     const trace_id_length = this.readUint16("big_endian");
-    for (let i = 0; i < trace_id_length; i++) {
+    const trace_id_length_checked = this.checkItemCount(trace_id_length, 8);
+    for (let i = 0; i < trace_id_length_checked; i++) {
       let trace_id__iter: any;
       trace_id__iter = this.readUint8();
       value.trace_id.push(trace_id__iter);
     }
     const body_contains_length = this.readUint32("big_endian");
-    const body_contains_bytes = this.readBytesSlice(body_contains_length);
-    try {
-      value.body_contains = new TextDecoder("utf-8", { fatal: true }).decode(body_contains_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.body_contains = this.decodeText(this.readBytesSlice(body_contains_length), "utf8", "big_endian");
     value.live = this.readUint8();
     value.with_labels = this.readUint8();
     value.capabilities = this.readUint32("big_endian");
@@ -800,45 +791,44 @@ export interface MatcherOutput {
 export type Matcher = MatcherOutput;
 
 export class MatcherEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: MatcherInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
-    const value_name_bytes = new TextEncoder().encode(value.name);
-    this.writeUint16(value_name_bytes.length, "big_endian");
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: MatcherInput): void {
+    const value_name_bytes = new globalThis.TextEncoder().encode(value.name);
+    this.writeLength(value_name_bytes.length, "uint16", "big_endian");
     for (const byte of value_name_bytes) {
       this.writeUint8(byte);
     }
-    const value_value_bytes = new TextEncoder().encode(value.value);
-    this.writeUint16(value_value_bytes.length, "big_endian");
+    const value_value_bytes = new globalThis.TextEncoder().encode(value.value);
+    this.writeLength(value_value_bytes.length, "uint16", "big_endian");
     for (const byte of value_value_bytes) {
       this.writeUint8(byte);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a Matcher value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: Matcher): number {
+  calculateSize(value: MatcherInput): number {
     let size = 0;
-    // name: string (utf8)
-    size += new TextEncoder().encode(value.name).length;
-    // value: string (utf8)
-    size += new TextEncoder().encode(value.value).length;
+    size += new globalThis.TextEncoder().encode(value.name).length;
+    size += 2; // name length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.value).length;
+    size += 2; // value length prefix (uint16)
     return size;
   }
 }
 
 export class MatcherDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -847,19 +837,9 @@ export class MatcherDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     const name_length = this.readUint16("big_endian");
-    const name_bytes = this.readBytesSlice(name_length);
-    try {
-      value.name = new TextDecoder("utf-8", { fatal: true }).decode(name_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.name = this.decodeText(this.readBytesSlice(name_length), "utf8", "big_endian");
     const value_length = this.readUint16("big_endian");
-    const value_bytes = this.readBytesSlice(value_length);
-    try {
-      value.value = new TextDecoder("utf-8", { fatal: true }).decode(value_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.value = this.decodeText(this.readBytesSlice(value_length), "utf8", "big_endian");
     return value;
   }
 }
@@ -944,16 +924,17 @@ export interface LabelNamesRequestOutput {
 export type LabelNamesRequest = LabelNamesRequestOutput;
 
 export class LabelNamesRequestEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LabelNamesRequestInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LabelNamesRequestInput): void {
     this.writeUint8(2);
     this.writeUint8(value.signal);
     this.writeUint8(value.ts_min_present);
@@ -961,20 +942,18 @@ export class LabelNamesRequestEncoder extends BitStreamEncoder {
     this.writeUint8(value.ts_max_present);
     this.writeUint64(value.ts_max, "big_endian");
     this.writeUint32(value.capabilities, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LabelNamesRequest value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LabelNamesRequest): number {
+  calculateSize(_value: LabelNamesRequestInput): number {
     return 24; // tag (const) + signal + ts_min_present + ts_min + ts_max_present + ts_max + capabilities
   }
 }
 
 export class LabelNamesRequestDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -983,6 +962,9 @@ export class LabelNamesRequestDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 2) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 2, got " + value.tag);
+    }
     value.signal = this.readUint8();
     value.ts_min_present = this.readUint8();
     value.ts_min = this.readUint64("big_endian");
@@ -1085,20 +1067,21 @@ export interface LabelValuesRequestOutput {
 export type LabelValuesRequest = LabelValuesRequestOutput;
 
 export class LabelValuesRequestEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LabelValuesRequestInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LabelValuesRequestInput): void {
     this.writeUint8(3);
     this.writeUint8(value.signal);
-    const value_label_name_bytes = new TextEncoder().encode(value.label_name);
-    this.writeUint16(value_label_name_bytes.length, "big_endian");
+    const value_label_name_bytes = new globalThis.TextEncoder().encode(value.label_name);
+    this.writeLength(value_label_name_bytes.length, "uint16", "big_endian");
     for (const byte of value_label_name_bytes) {
       this.writeUint8(byte);
     }
@@ -1107,25 +1090,22 @@ export class LabelValuesRequestEncoder extends BitStreamEncoder {
     this.writeUint8(value.ts_max_present);
     this.writeUint64(value.ts_max, "big_endian");
     this.writeUint32(value.capabilities, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LabelValuesRequest value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LabelValuesRequest): number {
+  calculateSize(value: LabelValuesRequestInput): number {
     let size = 0;
     size += 2; // tag (const) + signal
-    // label_name: string (utf8)
-    size += new TextEncoder().encode(value.label_name).length;
-    size += 22; // ts_min_present + ts_min + ts_max_present + ts_max + capabilities
+    size += new globalThis.TextEncoder().encode(value.label_name).length;
+    size += 24; // label_name length prefix (uint16) + ts_min_present + ts_min + ts_max_present + ts_max + capabilities
     return size;
   }
 }
 
 export class LabelValuesRequestDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1134,14 +1114,12 @@ export class LabelValuesRequestDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 3) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 3, got " + value.tag);
+    }
     value.signal = this.readUint8();
     const label_name_length = this.readUint16("big_endian");
-    const label_name_bytes = this.readBytesSlice(label_name_length);
-    try {
-      value.label_name = new TextDecoder("utf-8", { fatal: true }).decode(label_name_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.label_name = this.decodeText(this.readBytesSlice(label_name_length), "utf8", "big_endian");
     value.ts_min_present = this.readUint8();
     value.ts_min = this.readUint64("big_endian");
     value.ts_max_present = this.readUint8();
@@ -1191,47 +1169,48 @@ export interface LabelNamesResponseOutput {
 export type LabelNamesResponse = LabelNamesResponseOutput;
 
 export class LabelNamesResponseEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LabelNamesResponseInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LabelNamesResponseInput): void {
     this.writeUint8(32);
-    this.writeUint32(value.names.length, "big_endian");
+    this.writeLength(value.names.length, "uint32", "big_endian");
     for (let value_names__iter_index = 0; value_names__iter_index < value.names.length; value_names__iter_index++) {
       const value_names__iter = value.names[value_names__iter_index];
-      const value_names__iter_bytes = new TextEncoder().encode(value_names__iter);
-      this.writeUint16(value_names__iter_bytes.length, "big_endian");
+      const value_names__iter_bytes = new globalThis.TextEncoder().encode(value_names__iter);
+      this.writeLength(value_names__iter_bytes.length, "uint16", "big_endian");
       for (const byte of value_names__iter_bytes) {
         this.writeUint8(byte);
       }
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LabelNamesResponse value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LabelNamesResponse): number {
+  calculateSize(value: LabelNamesResponseInput): number {
     let size = 0;
     size += 1; // tag (const)
-    // names: array (kind: length_prefixed)
-    for (const item of value.names) {
-      size += 0;
+    {
+      for (const names_item of value.names) {
+        size += new globalThis.TextEncoder().encode(names_item).length;
+        size += 2; // names_item length prefix (uint16)
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // names length prefix (uint32)
     return size;
   }
 }
 
 export class LabelNamesResponseDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1240,17 +1219,16 @@ export class LabelNamesResponseDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 32) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 32, got " + value.tag);
+    }
     value.names = [];
     const names_length = this.readUint32("big_endian");
-    for (let i = 0; i < names_length; i++) {
+    const names_length_checked = this.checkItemCount(names_length, 16);
+    for (let i = 0; i < names_length_checked; i++) {
       let names__iter: any;
       const names__iter_length = this.readUint16("big_endian");
-      const names__iter_bytes = this.readBytesSlice(names__iter_length);
-      try {
-        names__iter = new TextDecoder("utf-8", { fatal: true }).decode(names__iter_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      names__iter = this.decodeText(this.readBytesSlice(names__iter_length), "utf8", "big_endian");
       value.names.push(names__iter);
     }
     return value;
@@ -1297,47 +1275,48 @@ export interface LabelValuesResponseOutput {
 export type LabelValuesResponse = LabelValuesResponseOutput;
 
 export class LabelValuesResponseEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LabelValuesResponseInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LabelValuesResponseInput): void {
     this.writeUint8(33);
-    this.writeUint32(value.values.length, "big_endian");
+    this.writeLength(value.values.length, "uint32", "big_endian");
     for (let value_values__iter_index = 0; value_values__iter_index < value.values.length; value_values__iter_index++) {
       const value_values__iter = value.values[value_values__iter_index];
-      const value_values__iter_bytes = new TextEncoder().encode(value_values__iter);
-      this.writeUint16(value_values__iter_bytes.length, "big_endian");
+      const value_values__iter_bytes = new globalThis.TextEncoder().encode(value_values__iter);
+      this.writeLength(value_values__iter_bytes.length, "uint16", "big_endian");
       for (const byte of value_values__iter_bytes) {
         this.writeUint8(byte);
       }
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LabelValuesResponse value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LabelValuesResponse): number {
+  calculateSize(value: LabelValuesResponseInput): number {
     let size = 0;
     size += 1; // tag (const)
-    // values: array (kind: length_prefixed)
-    for (const item of value.values) {
-      size += 0;
+    {
+      for (const values_item of value.values) {
+        size += new globalThis.TextEncoder().encode(values_item).length;
+        size += 2; // values_item length prefix (uint16)
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // values length prefix (uint32)
     return size;
   }
 }
 
 export class LabelValuesResponseDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1346,17 +1325,16 @@ export class LabelValuesResponseDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 33) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 33, got " + value.tag);
+    }
     value.values = [];
     const values_length = this.readUint32("big_endian");
-    for (let i = 0; i < values_length; i++) {
+    const values_length_checked = this.checkItemCount(values_length, 16);
+    for (let i = 0; i < values_length_checked; i++) {
       let values__iter: any;
       const values__iter_length = this.readUint16("big_endian");
-      const values__iter_bytes = this.readBytesSlice(values__iter_length);
-      try {
-        values__iter = new TextDecoder("utf-8", { fatal: true }).decode(values__iter_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      values__iter = this.decodeText(this.readBytesSlice(values__iter_length), "utf8", "big_endian");
       value.values.push(values__iter);
     }
     return value;
@@ -1383,31 +1361,30 @@ export interface FleetStatusRequestOutput {
 export type FleetStatusRequest = FleetStatusRequestOutput;
 
 export class FleetStatusRequestEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: FleetStatusRequestInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
-
-    this.writeUint8(4);
+    this.encodeContent(value);
     return this.finish();
+  }
+
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: FleetStatusRequestInput): void {
+    this.writeUint8(4);
   }
 
   /**
    * Calculate the encoded size of a FleetStatusRequest value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: FleetStatusRequest): number {
+  calculateSize(_value: FleetStatusRequestInput): number {
     return 1; // tag (const)
   }
 }
 
 export class FleetStatusRequestDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1416,6 +1393,9 @@ export class FleetStatusRequestDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 4) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 4, got " + value.tag);
+    }
     return value;
   }
 }
@@ -1460,47 +1440,48 @@ export interface FleetStatusResponseOutput {
 export type FleetStatusResponse = FleetStatusResponseOutput;
 
 export class FleetStatusResponseEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: FleetStatusResponseInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: FleetStatusResponseInput): void {
     this.writeUint8(34);
-    this.writeUint32(value.instances_json.length, "big_endian");
+    this.writeLength(value.instances_json.length, "uint32", "big_endian");
     for (let value_instances_json__iter_index = 0; value_instances_json__iter_index < value.instances_json.length; value_instances_json__iter_index++) {
       const value_instances_json__iter = value.instances_json[value_instances_json__iter_index];
-      const value_instances_json__iter_bytes = new TextEncoder().encode(value_instances_json__iter);
-      this.writeUint32(value_instances_json__iter_bytes.length, "big_endian");
+      const value_instances_json__iter_bytes = new globalThis.TextEncoder().encode(value_instances_json__iter);
+      this.writeLength(value_instances_json__iter_bytes.length, "uint32", "big_endian");
       for (const byte of value_instances_json__iter_bytes) {
         this.writeUint8(byte);
       }
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a FleetStatusResponse value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: FleetStatusResponse): number {
+  calculateSize(value: FleetStatusResponseInput): number {
     let size = 0;
     size += 1; // tag (const)
-    // instances_json: array (kind: length_prefixed)
-    for (const item of value.instances_json) {
-      size += 0;
+    {
+      for (const instances_json_item of value.instances_json) {
+        size += new globalThis.TextEncoder().encode(instances_json_item).length;
+        size += 4; // instances_json_item length prefix (uint32)
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // instances_json length prefix (uint32)
     return size;
   }
 }
 
 export class FleetStatusResponseDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1509,17 +1490,16 @@ export class FleetStatusResponseDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 34) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 34, got " + value.tag);
+    }
     value.instances_json = [];
     const instances_json_length = this.readUint32("big_endian");
-    for (let i = 0; i < instances_json_length; i++) {
+    const instances_json_length_checked = this.checkItemCount(instances_json_length, 32);
+    for (let i = 0; i < instances_json_length_checked; i++) {
       let instances_json__iter: any;
       const instances_json__iter_length = this.readUint32("big_endian");
-      const instances_json__iter_bytes = this.readBytesSlice(instances_json__iter_length);
-      try {
-        instances_json__iter = new TextDecoder("utf-8", { fatal: true }).decode(instances_json__iter_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      instances_json__iter = this.decodeText(this.readBytesSlice(instances_json__iter_length), "utf8", "big_endian");
       value.instances_json.push(instances_json__iter);
     }
     return value;
@@ -1556,32 +1536,31 @@ export interface IssueListRequestOutput {
 export type IssueListRequest = IssueListRequestOutput;
 
 export class IssueListRequestEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: IssueListRequestInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: IssueListRequestInput): void {
     this.writeUint8(5);
     this.writeUint32(value.limit, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a IssueListRequest value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: IssueListRequest): number {
+  calculateSize(_value: IssueListRequestInput): number {
     return 5; // tag (const) + limit
   }
 }
 
 export class IssueListRequestDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1590,6 +1569,9 @@ export class IssueListRequestDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 5) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 5, got " + value.tag);
+    }
     value.limit = this.readUint32("big_endian");
     return value;
   }
@@ -1635,47 +1617,48 @@ export interface IssueListResponseOutput {
 export type IssueListResponse = IssueListResponseOutput;
 
 export class IssueListResponseEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: IssueListResponseInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: IssueListResponseInput): void {
     this.writeUint8(35);
-    this.writeUint32(value.issues_json.length, "big_endian");
+    this.writeLength(value.issues_json.length, "uint32", "big_endian");
     for (let value_issues_json__iter_index = 0; value_issues_json__iter_index < value.issues_json.length; value_issues_json__iter_index++) {
       const value_issues_json__iter = value.issues_json[value_issues_json__iter_index];
-      const value_issues_json__iter_bytes = new TextEncoder().encode(value_issues_json__iter);
-      this.writeUint32(value_issues_json__iter_bytes.length, "big_endian");
+      const value_issues_json__iter_bytes = new globalThis.TextEncoder().encode(value_issues_json__iter);
+      this.writeLength(value_issues_json__iter_bytes.length, "uint32", "big_endian");
       for (const byte of value_issues_json__iter_bytes) {
         this.writeUint8(byte);
       }
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a IssueListResponse value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: IssueListResponse): number {
+  calculateSize(value: IssueListResponseInput): number {
     let size = 0;
     size += 1; // tag (const)
-    // issues_json: array (kind: length_prefixed)
-    for (const item of value.issues_json) {
-      size += 0;
+    {
+      for (const issues_json_item of value.issues_json) {
+        size += new globalThis.TextEncoder().encode(issues_json_item).length;
+        size += 4; // issues_json_item length prefix (uint32)
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // issues_json length prefix (uint32)
     return size;
   }
 }
 
 export class IssueListResponseDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1684,17 +1667,16 @@ export class IssueListResponseDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 35) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 35, got " + value.tag);
+    }
     value.issues_json = [];
     const issues_json_length = this.readUint32("big_endian");
-    for (let i = 0; i < issues_json_length; i++) {
+    const issues_json_length_checked = this.checkItemCount(issues_json_length, 32);
+    for (let i = 0; i < issues_json_length_checked; i++) {
       let issues_json__iter: any;
       const issues_json__iter_length = this.readUint32("big_endian");
-      const issues_json__iter_bytes = this.readBytesSlice(issues_json__iter_length);
-      try {
-        issues_json__iter = new TextDecoder("utf-8", { fatal: true }).decode(issues_json__iter_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      issues_json__iter = this.decodeText(this.readBytesSlice(issues_json__iter_length), "utf8", "big_endian");
       value.issues_json.push(issues_json__iter);
     }
     return value;
@@ -1741,42 +1723,40 @@ export interface IssueOccurrencesRequestOutput {
 export type IssueOccurrencesRequest = IssueOccurrencesRequestOutput;
 
 export class IssueOccurrencesRequestEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: IssueOccurrencesRequestInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: IssueOccurrencesRequestInput): void {
     this.writeUint8(6);
-    this.writeUint16(value.issue_id.length, "big_endian");
+    this.writeLength(value.issue_id.length, "uint16", "big_endian");
     for (let value_issue_id__iter_index = 0; value_issue_id__iter_index < value.issue_id.length; value_issue_id__iter_index++) {
       const value_issue_id__iter = value.issue_id[value_issue_id__iter_index];
       this.writeUint8(value_issue_id__iter);
     }
     this.writeUint32(value.limit, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a IssueOccurrencesRequest value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: IssueOccurrencesRequest): number {
+  calculateSize(value: IssueOccurrencesRequestInput): number {
     let size = 0;
     size += 1; // tag (const)
-    // issue_id: bytes (kind: length_prefixed)
     size += value.issue_id.length;
-    size += 6; // length prefix (uint16) + limit
+    size += 6; // issue_id length prefix (uint16) + limit
     return size;
   }
 }
 
 export class IssueOccurrencesRequestDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1785,9 +1765,13 @@ export class IssueOccurrencesRequestDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 6) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 6, got " + value.tag);
+    }
     value.issue_id = [];
     const issue_id_length = this.readUint16("big_endian");
-    for (let i = 0; i < issue_id_length; i++) {
+    const issue_id_length_checked = this.checkItemCount(issue_id_length, 8);
+    for (let i = 0; i < issue_id_length_checked; i++) {
       let issue_id__iter: any;
       issue_id__iter = this.readUint8();
       value.issue_id.push(issue_id__iter);
@@ -1849,54 +1833,55 @@ export interface IssueOccurrencesResponseOutput {
 export type IssueOccurrencesResponse = IssueOccurrencesResponseOutput;
 
 export class IssueOccurrencesResponseEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: IssueOccurrencesResponseInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: IssueOccurrencesResponseInput): void {
     this.writeUint8(36);
-    const value_issue_json_bytes = new TextEncoder().encode(value.issue_json);
-    this.writeUint32(value_issue_json_bytes.length, "big_endian");
+    const value_issue_json_bytes = new globalThis.TextEncoder().encode(value.issue_json);
+    this.writeLength(value_issue_json_bytes.length, "uint32", "big_endian");
     for (const byte of value_issue_json_bytes) {
       this.writeUint8(byte);
     }
-    this.writeUint32(value.occurrences_json.length, "big_endian");
+    this.writeLength(value.occurrences_json.length, "uint32", "big_endian");
     for (let value_occurrences_json__iter_index = 0; value_occurrences_json__iter_index < value.occurrences_json.length; value_occurrences_json__iter_index++) {
       const value_occurrences_json__iter = value.occurrences_json[value_occurrences_json__iter_index];
-      const value_occurrences_json__iter_bytes = new TextEncoder().encode(value_occurrences_json__iter);
-      this.writeUint32(value_occurrences_json__iter_bytes.length, "big_endian");
+      const value_occurrences_json__iter_bytes = new globalThis.TextEncoder().encode(value_occurrences_json__iter);
+      this.writeLength(value_occurrences_json__iter_bytes.length, "uint32", "big_endian");
       for (const byte of value_occurrences_json__iter_bytes) {
         this.writeUint8(byte);
       }
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a IssueOccurrencesResponse value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: IssueOccurrencesResponse): number {
+  calculateSize(value: IssueOccurrencesResponseInput): number {
     let size = 0;
     size += 1; // tag (const)
-    // issue_json: string (utf8)
-    size += new TextEncoder().encode(value.issue_json).length;
-    // occurrences_json: array (kind: length_prefixed)
-    for (const item of value.occurrences_json) {
-      size += 0;
+    size += new globalThis.TextEncoder().encode(value.issue_json).length;
+    size += 4; // issue_json length prefix (uint32)
+    {
+      for (const occurrences_json_item of value.occurrences_json) {
+        size += new globalThis.TextEncoder().encode(occurrences_json_item).length;
+        size += 4; // occurrences_json_item length prefix (uint32)
+      }
     }
-    size += 4; // length prefix (uint32)
+    size += 4; // occurrences_json length prefix (uint32)
     return size;
   }
 }
 
 export class IssueOccurrencesResponseDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -1905,26 +1890,795 @@ export class IssueOccurrencesResponseDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
-    const issue_json_length = this.readUint32("big_endian");
-    const issue_json_bytes = this.readBytesSlice(issue_json_length);
-    try {
-      value.issue_json = new TextDecoder("utf-8", { fatal: true }).decode(issue_json_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
+    if (value.tag !== 36) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 36, got " + value.tag);
     }
+    const issue_json_length = this.readUint32("big_endian");
+    value.issue_json = this.decodeText(this.readBytesSlice(issue_json_length), "utf8", "big_endian");
     value.occurrences_json = [];
     const occurrences_json_length = this.readUint32("big_endian");
-    for (let i = 0; i < occurrences_json_length; i++) {
+    const occurrences_json_length_checked = this.checkItemCount(occurrences_json_length, 32);
+    for (let i = 0; i < occurrences_json_length_checked; i++) {
       let occurrences_json__iter: any;
       const occurrences_json__iter_length = this.readUint32("big_endian");
-      const occurrences_json__iter_bytes = this.readBytesSlice(occurrences_json__iter_length);
-      try {
-        occurrences_json__iter = new TextDecoder("utf-8", { fatal: true }).decode(occurrences_json__iter_bytes);
-      } catch (e) {
-        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-      }
+      occurrences_json__iter = this.decodeText(this.readBytesSlice(occurrences_json__iter_length), "utf8", "big_endian");
       value.occurrences_json.push(occurrences_json__iter);
     }
+    return value;
+  }
+}
+
+/**
+ * Client → server. Requests the index of saved dashboards persisted in object storage under _scry/dashboards/v1/. Set force_refresh = 1 to bypass the short sync TTL and reconcile against the bucket immediately.
+ */
+export interface DashboardListRequestInput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  force_refresh: number;
+}
+
+/**
+ * Client → server. Requests the index of saved dashboards persisted in object storage under _scry/dashboards/v1/. Set force_refresh = 1 to bypass the short sync TTL and reconcile against the bucket immediately.
+ */
+export interface DashboardListRequestOutput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  tag: number;
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  force_refresh: number;
+}
+
+export type DashboardListRequest = DashboardListRequestOutput;
+
+export class DashboardListRequestEncoder extends BitStreamEncoder {
+  constructor() {
+    super("msb_first");
+  }
+
+  encode(value: DashboardListRequestInput): Uint8Array {
+    this.encodeContent(value);
+    return this.finish();
+  }
+
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: DashboardListRequestInput): void {
+    this.writeUint8(7);
+    this.writeUint8(value.force_refresh);
+  }
+
+  /**
+   * Calculate the encoded size of a DashboardListRequest value.
+   */
+  calculateSize(_value: DashboardListRequestInput): number {
+    return 2; // tag (const) + force_refresh
+  }
+}
+
+export class DashboardListRequestDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
+    const reader = createReader(input);
+    super(reader, "msb_first");
+  }
+
+  decode(): DashboardListRequestOutput {
+    const value: any = {};
+
+    value.tag = this.readUint8();
+    if (value.tag !== 7) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 7, got " + value.tag);
+    }
+    value.force_refresh = this.readUint8();
+    return value;
+  }
+}
+
+/**
+ * Server → client. One terminal response containing DashboardSummary JSON strings ordered by folder, name, id.
+ */
+export interface DashboardListResponseInput {
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  dashboards_json: string[];
+}
+
+/**
+ * Server → client. One terminal response containing DashboardSummary JSON strings ordered by folder, name, id.
+ */
+export interface DashboardListResponseOutput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  tag: number;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  dashboards_json: string[];
+}
+
+export type DashboardListResponse = DashboardListResponseOutput;
+
+export class DashboardListResponseEncoder extends BitStreamEncoder {
+  constructor() {
+    super("msb_first");
+  }
+
+  encode(value: DashboardListResponseInput): Uint8Array {
+    this.encodeContent(value);
+    return this.finish();
+  }
+
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: DashboardListResponseInput): void {
+    this.writeUint8(37);
+    this.writeLength(value.dashboards_json.length, "uint32", "big_endian");
+    for (let value_dashboards_json__iter_index = 0; value_dashboards_json__iter_index < value.dashboards_json.length; value_dashboards_json__iter_index++) {
+      const value_dashboards_json__iter = value.dashboards_json[value_dashboards_json__iter_index];
+      const value_dashboards_json__iter_bytes = new globalThis.TextEncoder().encode(value_dashboards_json__iter);
+      this.writeLength(value_dashboards_json__iter_bytes.length, "uint32", "big_endian");
+      for (const byte of value_dashboards_json__iter_bytes) {
+        this.writeUint8(byte);
+      }
+    }
+  }
+
+  /**
+   * Calculate the encoded size of a DashboardListResponse value.
+   */
+  calculateSize(value: DashboardListResponseInput): number {
+    let size = 0;
+    size += 1; // tag (const)
+    {
+      for (const dashboards_json_item of value.dashboards_json) {
+        size += new globalThis.TextEncoder().encode(dashboards_json_item).length;
+        size += 4; // dashboards_json_item length prefix (uint32)
+      }
+    }
+    size += 4; // dashboards_json length prefix (uint32)
+    return size;
+  }
+}
+
+export class DashboardListResponseDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
+    const reader = createReader(input);
+    super(reader, "msb_first");
+  }
+
+  decode(): DashboardListResponseOutput {
+    const value: any = {};
+
+    value.tag = this.readUint8();
+    if (value.tag !== 37) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 37, got " + value.tag);
+    }
+    value.dashboards_json = [];
+    const dashboards_json_length = this.readUint32("big_endian");
+    const dashboards_json_length_checked = this.checkItemCount(dashboards_json_length, 32);
+    for (let i = 0; i < dashboards_json_length_checked; i++) {
+      let dashboards_json__iter: any;
+      const dashboards_json__iter_length = this.readUint32("big_endian");
+      dashboards_json__iter = this.decodeText(this.readBytesSlice(dashboards_json__iter_length), "utf8", "big_endian");
+      value.dashboards_json.push(dashboards_json__iter);
+    }
+    return value;
+  }
+}
+
+/**
+ * Client → server. Fetches one saved dashboard document from object storage by validated id.
+ */
+export interface DashboardGetRequestInput {
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  id: string;
+}
+
+/**
+ * Client → server. Fetches one saved dashboard document from object storage by validated id.
+ */
+export interface DashboardGetRequestOutput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  tag: number;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  id: string;
+}
+
+export type DashboardGetRequest = DashboardGetRequestOutput;
+
+export class DashboardGetRequestEncoder extends BitStreamEncoder {
+  constructor() {
+    super("msb_first");
+  }
+
+  encode(value: DashboardGetRequestInput): Uint8Array {
+    this.encodeContent(value);
+    return this.finish();
+  }
+
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: DashboardGetRequestInput): void {
+    this.writeUint8(8);
+    const value_id_bytes = new globalThis.TextEncoder().encode(value.id);
+    this.writeLength(value_id_bytes.length, "uint16", "big_endian");
+    for (const byte of value_id_bytes) {
+      this.writeUint8(byte);
+    }
+  }
+
+  /**
+   * Calculate the encoded size of a DashboardGetRequest value.
+   */
+  calculateSize(value: DashboardGetRequestInput): number {
+    let size = 0;
+    size += 1; // tag (const)
+    size += new globalThis.TextEncoder().encode(value.id).length;
+    size += 2; // id length prefix (uint16)
+    return size;
+  }
+}
+
+export class DashboardGetRequestDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
+    const reader = createReader(input);
+    super(reader, "msb_first");
+  }
+
+  decode(): DashboardGetRequestOutput {
+    const value: any = {};
+
+    value.tag = this.readUint8();
+    if (value.tag !== 8) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 8, got " + value.tag);
+    }
+    const id_length = this.readUint16("big_endian");
+    value.id = this.decodeText(this.readBytesSlice(id_length), "utf8", "big_endian");
+    return value;
+  }
+}
+
+/**
+ * Server → client. One terminal response. found = 0 means no dashboard with that id exists (etag and dashboard_json are empty).
+ */
+export interface DashboardGetResponseInput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  found: number;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  etag: string;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint32
+   */
+  dashboard_json: string;
+}
+
+/**
+ * Server → client. One terminal response. found = 0 means no dashboard with that id exists (etag and dashboard_json are empty).
+ */
+export interface DashboardGetResponseOutput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  tag: number;
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  found: number;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  etag: string;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint32
+   */
+  dashboard_json: string;
+}
+
+export type DashboardGetResponse = DashboardGetResponseOutput;
+
+export class DashboardGetResponseEncoder extends BitStreamEncoder {
+  constructor() {
+    super("msb_first");
+  }
+
+  encode(value: DashboardGetResponseInput): Uint8Array {
+    this.encodeContent(value);
+    return this.finish();
+  }
+
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: DashboardGetResponseInput): void {
+    this.writeUint8(38);
+    this.writeUint8(value.found);
+    const value_etag_bytes = new globalThis.TextEncoder().encode(value.etag);
+    this.writeLength(value_etag_bytes.length, "uint16", "big_endian");
+    for (const byte of value_etag_bytes) {
+      this.writeUint8(byte);
+    }
+    const value_dashboard_json_bytes = new globalThis.TextEncoder().encode(value.dashboard_json);
+    this.writeLength(value_dashboard_json_bytes.length, "uint32", "big_endian");
+    for (const byte of value_dashboard_json_bytes) {
+      this.writeUint8(byte);
+    }
+  }
+
+  /**
+   * Calculate the encoded size of a DashboardGetResponse value.
+   */
+  calculateSize(value: DashboardGetResponseInput): number {
+    let size = 0;
+    size += 2; // tag (const) + found
+    size += new globalThis.TextEncoder().encode(value.etag).length;
+    size += 2; // etag length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.dashboard_json).length;
+    size += 4; // dashboard_json length prefix (uint32)
+    return size;
+  }
+}
+
+export class DashboardGetResponseDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
+    const reader = createReader(input);
+    super(reader, "msb_first");
+  }
+
+  decode(): DashboardGetResponseOutput {
+    const value: any = {};
+
+    value.tag = this.readUint8();
+    if (value.tag !== 38) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 38, got " + value.tag);
+    }
+    value.found = this.readUint8();
+    const etag_length = this.readUint16("big_endian");
+    value.etag = this.decodeText(this.readBytesSlice(etag_length), "utf8", "big_endian");
+    const dashboard_json_length = this.readUint32("big_endian");
+    value.dashboard_json = this.decodeText(this.readBytesSlice(dashboard_json_length), "utf8", "big_endian");
+    return value;
+  }
+}
+
+/**
+ * Client → server. Persists a validated dashboard JSON document under _scry/dashboards/v1/<id>.json and updates the local catalog index. expected_etag: empty = unconditional upsert, '*' = create only (fails with QUERY_ERR_CONFLICT if it already exists), any other string = conditional update matching that etag.
+ */
+export interface DashboardPutRequestInput {
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  id: string;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  expected_etag: string;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint32
+   */
+  dashboard_json: string;
+}
+
+/**
+ * Client → server. Persists a validated dashboard JSON document under _scry/dashboards/v1/<id>.json and updates the local catalog index. expected_etag: empty = unconditional upsert, '*' = create only (fails with QUERY_ERR_CONFLICT if it already exists), any other string = conditional update matching that etag.
+ */
+export interface DashboardPutRequestOutput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  tag: number;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  id: string;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  expected_etag: string;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint32
+   */
+  dashboard_json: string;
+}
+
+export type DashboardPutRequest = DashboardPutRequestOutput;
+
+export class DashboardPutRequestEncoder extends BitStreamEncoder {
+  constructor() {
+    super("msb_first");
+  }
+
+  encode(value: DashboardPutRequestInput): Uint8Array {
+    this.encodeContent(value);
+    return this.finish();
+  }
+
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: DashboardPutRequestInput): void {
+    this.writeUint8(9);
+    const value_id_bytes = new globalThis.TextEncoder().encode(value.id);
+    this.writeLength(value_id_bytes.length, "uint16", "big_endian");
+    for (const byte of value_id_bytes) {
+      this.writeUint8(byte);
+    }
+    const value_expected_etag_bytes = new globalThis.TextEncoder().encode(value.expected_etag);
+    this.writeLength(value_expected_etag_bytes.length, "uint16", "big_endian");
+    for (const byte of value_expected_etag_bytes) {
+      this.writeUint8(byte);
+    }
+    const value_dashboard_json_bytes = new globalThis.TextEncoder().encode(value.dashboard_json);
+    this.writeLength(value_dashboard_json_bytes.length, "uint32", "big_endian");
+    for (const byte of value_dashboard_json_bytes) {
+      this.writeUint8(byte);
+    }
+  }
+
+  /**
+   * Calculate the encoded size of a DashboardPutRequest value.
+   */
+  calculateSize(value: DashboardPutRequestInput): number {
+    let size = 0;
+    size += 1; // tag (const)
+    size += new globalThis.TextEncoder().encode(value.id).length;
+    size += 2; // id length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.expected_etag).length;
+    size += 2; // expected_etag length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.dashboard_json).length;
+    size += 4; // dashboard_json length prefix (uint32)
+    return size;
+  }
+}
+
+export class DashboardPutRequestDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
+    const reader = createReader(input);
+    super(reader, "msb_first");
+  }
+
+  decode(): DashboardPutRequestOutput {
+    const value: any = {};
+
+    value.tag = this.readUint8();
+    if (value.tag !== 9) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 9, got " + value.tag);
+    }
+    const id_length = this.readUint16("big_endian");
+    value.id = this.decodeText(this.readBytesSlice(id_length), "utf8", "big_endian");
+    const expected_etag_length = this.readUint16("big_endian");
+    value.expected_etag = this.decodeText(this.readBytesSlice(expected_etag_length), "utf8", "big_endian");
+    const dashboard_json_length = this.readUint32("big_endian");
+    value.dashboard_json = this.decodeText(this.readBytesSlice(dashboard_json_length), "utf8", "big_endian");
+    return value;
+  }
+}
+
+/**
+ * Server → client. One terminal response containing the new object-store etag and canonical persisted dashboard JSON.
+ */
+export interface DashboardPutResponseInput {
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  etag: string;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint32
+   */
+  dashboard_json: string;
+}
+
+/**
+ * Server → client. One terminal response containing the new object-store etag and canonical persisted dashboard JSON.
+ */
+export interface DashboardPutResponseOutput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  tag: number;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  etag: string;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint32
+   */
+  dashboard_json: string;
+}
+
+export type DashboardPutResponse = DashboardPutResponseOutput;
+
+export class DashboardPutResponseEncoder extends BitStreamEncoder {
+  constructor() {
+    super("msb_first");
+  }
+
+  encode(value: DashboardPutResponseInput): Uint8Array {
+    this.encodeContent(value);
+    return this.finish();
+  }
+
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: DashboardPutResponseInput): void {
+    this.writeUint8(39);
+    const value_etag_bytes = new globalThis.TextEncoder().encode(value.etag);
+    this.writeLength(value_etag_bytes.length, "uint16", "big_endian");
+    for (const byte of value_etag_bytes) {
+      this.writeUint8(byte);
+    }
+    const value_dashboard_json_bytes = new globalThis.TextEncoder().encode(value.dashboard_json);
+    this.writeLength(value_dashboard_json_bytes.length, "uint32", "big_endian");
+    for (const byte of value_dashboard_json_bytes) {
+      this.writeUint8(byte);
+    }
+  }
+
+  /**
+   * Calculate the encoded size of a DashboardPutResponse value.
+   */
+  calculateSize(value: DashboardPutResponseInput): number {
+    let size = 0;
+    size += 1; // tag (const)
+    size += new globalThis.TextEncoder().encode(value.etag).length;
+    size += 2; // etag length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.dashboard_json).length;
+    size += 4; // dashboard_json length prefix (uint32)
+    return size;
+  }
+}
+
+export class DashboardPutResponseDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
+    const reader = createReader(input);
+    super(reader, "msb_first");
+  }
+
+  decode(): DashboardPutResponseOutput {
+    const value: any = {};
+
+    value.tag = this.readUint8();
+    if (value.tag !== 39) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 39, got " + value.tag);
+    }
+    const etag_length = this.readUint16("big_endian");
+    value.etag = this.decodeText(this.readBytesSlice(etag_length), "utf8", "big_endian");
+    const dashboard_json_length = this.readUint32("big_endian");
+    value.dashboard_json = this.decodeText(this.readBytesSlice(dashboard_json_length), "utf8", "big_endian");
+    return value;
+  }
+}
+
+/**
+ * Client → server. Deletes _scry/dashboards/v1/<id>.json from object storage and removes its catalog index row. Non-empty expected_etag requires the live object's etag to match or returns QUERY_ERR_CONFLICT.
+ */
+export interface DashboardDeleteRequestInput {
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  id: string;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  expected_etag: string;
+}
+
+/**
+ * Client → server. Deletes _scry/dashboards/v1/<id>.json from object storage and removes its catalog index row. Non-empty expected_etag requires the live object's etag to match or returns QUERY_ERR_CONFLICT.
+ */
+export interface DashboardDeleteRequestOutput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  tag: number;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  id: string;
+  /**
+   * String kind: length_prefixed
+   * Encoding: utf8
+   * Length prefix type: uint16
+   */
+  expected_etag: string;
+}
+
+export type DashboardDeleteRequest = DashboardDeleteRequestOutput;
+
+export class DashboardDeleteRequestEncoder extends BitStreamEncoder {
+  constructor() {
+    super("msb_first");
+  }
+
+  encode(value: DashboardDeleteRequestInput): Uint8Array {
+    this.encodeContent(value);
+    return this.finish();
+  }
+
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: DashboardDeleteRequestInput): void {
+    this.writeUint8(10);
+    const value_id_bytes = new globalThis.TextEncoder().encode(value.id);
+    this.writeLength(value_id_bytes.length, "uint16", "big_endian");
+    for (const byte of value_id_bytes) {
+      this.writeUint8(byte);
+    }
+    const value_expected_etag_bytes = new globalThis.TextEncoder().encode(value.expected_etag);
+    this.writeLength(value_expected_etag_bytes.length, "uint16", "big_endian");
+    for (const byte of value_expected_etag_bytes) {
+      this.writeUint8(byte);
+    }
+  }
+
+  /**
+   * Calculate the encoded size of a DashboardDeleteRequest value.
+   */
+  calculateSize(value: DashboardDeleteRequestInput): number {
+    let size = 0;
+    size += 1; // tag (const)
+    size += new globalThis.TextEncoder().encode(value.id).length;
+    size += 2; // id length prefix (uint16)
+    size += new globalThis.TextEncoder().encode(value.expected_etag).length;
+    size += 2; // expected_etag length prefix (uint16)
+    return size;
+  }
+}
+
+export class DashboardDeleteRequestDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
+    const reader = createReader(input);
+    super(reader, "msb_first");
+  }
+
+  decode(): DashboardDeleteRequestOutput {
+    const value: any = {};
+
+    value.tag = this.readUint8();
+    if (value.tag !== 10) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 10, got " + value.tag);
+    }
+    const id_length = this.readUint16("big_endian");
+    value.id = this.decodeText(this.readBytesSlice(id_length), "utf8", "big_endian");
+    const expected_etag_length = this.readUint16("big_endian");
+    value.expected_etag = this.decodeText(this.readBytesSlice(expected_etag_length), "utf8", "big_endian");
+    return value;
+  }
+}
+
+/**
+ * Server → client. One terminal response. deleted = 1 when an object was removed, 0 when it was already absent.
+ */
+export interface DashboardDeleteResponseInput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  deleted: number;
+}
+
+/**
+ * Server → client. One terminal response. deleted = 1 when an object was removed, 0 when it was already absent.
+ */
+export interface DashboardDeleteResponseOutput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  tag: number;
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  deleted: number;
+}
+
+export type DashboardDeleteResponse = DashboardDeleteResponseOutput;
+
+export class DashboardDeleteResponseEncoder extends BitStreamEncoder {
+  constructor() {
+    super("msb_first");
+  }
+
+  encode(value: DashboardDeleteResponseInput): Uint8Array {
+    this.encodeContent(value);
+    return this.finish();
+  }
+
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: DashboardDeleteResponseInput): void {
+    this.writeUint8(40);
+    this.writeUint8(value.deleted);
+  }
+
+  /**
+   * Calculate the encoded size of a DashboardDeleteResponse value.
+   */
+  calculateSize(_value: DashboardDeleteResponseInput): number {
+    return 2; // tag (const) + deleted
+  }
+}
+
+export class DashboardDeleteResponseDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
+    const reader = createReader(input);
+    super(reader, "msb_first");
+  }
+
+  decode(): DashboardDeleteResponseOutput {
+    const value: any = {};
+
+    value.tag = this.readUint8();
+    if (value.tag !== 40) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 40, got " + value.tag);
+    }
+    value.deleted = this.readUint8();
     return value;
   }
 }
@@ -1959,41 +2713,39 @@ export interface SchemaMsgOutput {
 export type SchemaMsg = SchemaMsgOutput;
 
 export class SchemaMsgEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: SchemaMsgInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: SchemaMsgInput): void {
     this.writeUint8(16);
-    this.writeUint32(value.ipc_bytes.length, "big_endian");
+    this.writeLength(value.ipc_bytes.length, "uint32", "big_endian");
     for (let value_ipc_bytes__iter_index = 0; value_ipc_bytes__iter_index < value.ipc_bytes.length; value_ipc_bytes__iter_index++) {
       const value_ipc_bytes__iter = value.ipc_bytes[value_ipc_bytes__iter_index];
       this.writeUint8(value_ipc_bytes__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a SchemaMsg value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: SchemaMsg): number {
+  calculateSize(value: SchemaMsgInput): number {
     let size = 0;
     size += 1; // tag (const)
-    // ipc_bytes: bytes (kind: length_prefixed)
     size += value.ipc_bytes.length;
-    size += 4; // length prefix (uint32)
+    size += 4; // ipc_bytes length prefix (uint32)
     return size;
   }
 }
 
 export class SchemaMsgDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2002,9 +2754,13 @@ export class SchemaMsgDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 16) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 16, got " + value.tag);
+    }
     value.ipc_bytes = [];
     const ipc_bytes_length = this.readUint32("big_endian");
-    for (let i = 0; i < ipc_bytes_length; i++) {
+    const ipc_bytes_length_checked = this.checkItemCount(ipc_bytes_length, 8);
+    for (let i = 0; i < ipc_bytes_length_checked; i++) {
       let ipc_bytes__iter: any;
       ipc_bytes__iter = this.readUint8();
       value.ipc_bytes.push(ipc_bytes__iter);
@@ -2043,41 +2799,39 @@ export interface BatchMsgOutput {
 export type BatchMsg = BatchMsgOutput;
 
 export class BatchMsgEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: BatchMsgInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: BatchMsgInput): void {
     this.writeUint8(17);
-    this.writeUint32(value.ipc_bytes.length, "big_endian");
+    this.writeLength(value.ipc_bytes.length, "uint32", "big_endian");
     for (let value_ipc_bytes__iter_index = 0; value_ipc_bytes__iter_index < value.ipc_bytes.length; value_ipc_bytes__iter_index++) {
       const value_ipc_bytes__iter = value.ipc_bytes[value_ipc_bytes__iter_index];
       this.writeUint8(value_ipc_bytes__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a BatchMsg value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: BatchMsg): number {
+  calculateSize(value: BatchMsgInput): number {
     let size = 0;
     size += 1; // tag (const)
-    // ipc_bytes: bytes (kind: length_prefixed)
     size += value.ipc_bytes.length;
-    size += 4; // length prefix (uint32)
+    size += 4; // ipc_bytes length prefix (uint32)
     return size;
   }
 }
 
 export class BatchMsgDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2086,9 +2840,13 @@ export class BatchMsgDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 17) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 17, got " + value.tag);
+    }
     value.ipc_bytes = [];
     const ipc_bytes_length = this.readUint32("big_endian");
-    for (let i = 0; i < ipc_bytes_length; i++) {
+    const ipc_bytes_length_checked = this.checkItemCount(ipc_bytes_length, 8);
+    for (let i = 0; i < ipc_bytes_length_checked; i++) {
       let ipc_bytes__iter: any;
       ipc_bytes__iter = this.readUint8();
       value.ipc_bytes.push(ipc_bytes__iter);
@@ -2147,34 +2905,33 @@ export interface ResponseSupersededOutput {
 export type ResponseSuperseded = ResponseSupersededOutput;
 
 export class ResponseSupersededEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: ResponseSupersededInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: ResponseSupersededInput): void {
     this.writeUint8(18);
     this.writeUint32(value.superseded_attempt, "big_endian");
     this.writeUint32(value.next_attempt, "big_endian");
     this.writeUint8(value.reason);
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a ResponseSuperseded value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: ResponseSuperseded): number {
+  calculateSize(_value: ResponseSupersededInput): number {
     return 10; // tag (const) + superseded_attempt + next_attempt + reason
   }
 }
 
 export class ResponseSupersededDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2183,6 +2940,9 @@ export class ResponseSupersededDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 18) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 18, got " + value.tag);
+    }
     value.superseded_attempt = this.readUint32("big_endian");
     value.next_attempt = this.readUint32("big_endian");
     value.reason = this.readUint8();
@@ -2247,42 +3007,40 @@ export interface LiveNodeTimingOutput {
 export type LiveNodeTiming = LiveNodeTimingOutput;
 
 export class LiveNodeTimingEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: LiveNodeTimingInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: LiveNodeTimingInput): void {
     const value_addr_bytes = Array.from(value.addr, c => c.charCodeAt(0));
-    this.writeUint16(value_addr_bytes.length, "big_endian");
+    this.writeLength(value_addr_bytes.length, "uint16", "big_endian");
     for (const byte of value_addr_bytes) {
       this.writeUint8(byte);
     }
     this.writeUint64(value.elapsed_us, "big_endian");
     this.writeUint64(value.rows, "big_endian");
     this.writeUint8(value.ok);
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a LiveNodeTiming value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: LiveNodeTiming): number {
+  calculateSize(value: LiveNodeTimingInput): number {
     let size = 0;
-    // addr: string (ascii)
     size += value.addr.length;
-    size += 17; // elapsed_us + rows + ok
+    size += 19; // addr length prefix (uint16) + elapsed_us + rows + ok
     return size;
   }
 }
 
 export class LiveNodeTimingDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2291,8 +3049,7 @@ export class LiveNodeTimingDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     const addr_length = this.readUint16("big_endian");
-    const addr_bytes = this.readBytesSlice(addr_length);
-    value.addr = String.fromCharCode(...addr_bytes);
+    value.addr = this.decodeText(this.readBytesSlice(addr_length), "ascii", "big_endian");
     value.elapsed_us = this.readUint64("big_endian");
     value.rows = this.readUint64("big_endian");
     value.ok = this.readUint8();
@@ -2556,16 +3313,17 @@ export interface QueryStatsOutput {
 export type QueryStats = QueryStatsOutput;
 
 export class QueryStatsEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: QueryStatsInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: QueryStatsInput): void {
     this.writeUint8(30);
     this.writeUint64(value.server_total_us, "big_endian");
     this.writeUint64(value.admission_wait_us, "big_endian");
@@ -2588,43 +3346,41 @@ export class QueryStatsEncoder extends BitStreamEncoder {
     this.writeUint32(value.blocks_scanned, "big_endian");
     this.writeUint64(value.bytes_scanned, "big_endian");
     const value_node_id_bytes = Array.from(value.node_id, c => c.charCodeAt(0));
-    this.writeUint16(value_node_id_bytes.length, "big_endian");
+    this.writeLength(value_node_id_bytes.length, "uint16", "big_endian");
     for (const byte of value_node_id_bytes) {
       this.writeUint8(byte);
     }
-    this.writeUint16(value.live_nodes.length, "big_endian");
+    this.writeLength(value.live_nodes.length, "uint16", "big_endian");
     for (let value_live_nodes__iter_index = 0; value_live_nodes__iter_index < value.live_nodes.length; value_live_nodes__iter_index++) {
       const value_live_nodes__iter = value.live_nodes[value_live_nodes__iter_index];
       const encoder_value_live_nodes__iter = new LiveNodeTimingEncoder();
-      const encoded_value_live_nodes__iter = encoder_value_live_nodes__iter.encode(value_live_nodes__iter);
-      for (const byte of encoded_value_live_nodes__iter) {
-        this.writeUint8(byte);
-      }
+      this.beginNested(encoder_value_live_nodes__iter);
+      encoder_value_live_nodes__iter.encodeContent(value_live_nodes__iter);
+      this.endNested(encoder_value_live_nodes__iter);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a QueryStats value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: QueryStats): number {
+  calculateSize(value: QueryStatsInput): number {
     let size = 0;
     size += 142; // tag (const) + server_total_us + admission_wait_us + catalog_us + cache_lookup_us + live_fetch_us + register_us + plan_us + execute_us + serialize_us + write_us + postings_fetch_us + bloom_fetch_us + df_opening_us + df_scanning_us + df_compute_us + cache_hit + attempts + blocks_considered + blocks_scanned + bytes_scanned
-    // node_id: string (ascii)
     size += value.node_id.length;
-    // live_nodes: array (kind: length_prefixed)
-    for (const item of value.live_nodes) {
-      const live_nodes_itemEncoder = new LiveNodeTimingEncoder();
-      size += live_nodes_itemEncoder.calculateSize(item);
+    size += 2; // node_id length prefix (uint16)
+    {
+      const live_nodes_encoder = new LiveNodeTimingEncoder();
+      for (const live_nodes_item of value.live_nodes) {
+        size += live_nodes_encoder.calculateSize(live_nodes_item);
+      }
     }
-    size += 2; // length prefix (uint16)
+    size += 2; // live_nodes length prefix (uint16)
     return size;
   }
 }
 
 export class QueryStatsDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2633,6 +3389,9 @@ export class QueryStatsDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 30) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 30, got " + value.tag);
+    }
     value.server_total_us = this.readUint64("big_endian");
     value.admission_wait_us = this.readUint64("big_endian");
     value.catalog_us = this.readUint64("big_endian");
@@ -2654,16 +3413,15 @@ export class QueryStatsDecoder extends SeekableBitStreamDecoder {
     value.blocks_scanned = this.readUint32("big_endian");
     value.bytes_scanned = this.readUint64("big_endian");
     const node_id_length = this.readUint16("big_endian");
-    const node_id_bytes = this.readBytesSlice(node_id_length);
-    value.node_id = String.fromCharCode(...node_id_bytes);
+    value.node_id = this.decodeText(this.readBytesSlice(node_id_length), "ascii", "big_endian");
     value.live_nodes = [];
     const live_nodes_length = this.readUint16("big_endian");
-    for (let i = 0; i < live_nodes_length; i++) {
+    const live_nodes_length_checked = this.checkItemCount(live_nodes_length, 152);
+    for (let i = 0; i < live_nodes_length_checked; i++) {
       let live_nodes__iter: any;
       live_nodes__iter = {};
       const live_nodes__iter_addr_length = this.readUint16("big_endian");
-      const live_nodes__iter_addr_bytes = this.readBytesSlice(live_nodes__iter_addr_length);
-      live_nodes__iter.addr = String.fromCharCode(...live_nodes__iter_addr_bytes);
+      live_nodes__iter.addr = this.decodeText(this.readBytesSlice(live_nodes__iter_addr_length), "ascii", "big_endian");
       live_nodes__iter.elapsed_us = this.readUint64("big_endian");
       live_nodes__iter.rows = this.readUint64("big_endian");
       live_nodes__iter.ok = this.readUint8();
@@ -2703,32 +3461,31 @@ export interface EndOfStreamOutput {
 export type EndOfStream = EndOfStreamOutput;
 
 export class EndOfStreamEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: EndOfStreamInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: EndOfStreamInput): void {
     this.writeUint8(31);
     this.writeUint64(value.total_rows, "big_endian");
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a EndOfStream value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: EndOfStream): number {
+  calculateSize(_value: EndOfStreamInput): number {
     return 9; // tag (const) + total_rows
   }
 }
 
 export class EndOfStreamDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2737,6 +3494,9 @@ export class EndOfStreamDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 31) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 31, got " + value.tag);
+    }
     value.total_rows = this.readUint64("big_endian");
     return value;
   }
@@ -2784,41 +3544,40 @@ export interface StreamErrorOutput {
 export type StreamError = StreamErrorOutput;
 
 export class StreamErrorEncoder extends BitStreamEncoder {
-  private compressionDict: Map<string, number> = new Map();
-
   constructor() {
     super("msb_first");
   }
 
   encode(value: StreamErrorInput): Uint8Array {
-    // Reset compression dictionary for each encode
-    this.compressionDict.clear();
+    this.encodeContent(value);
+    return this.finish();
+  }
 
+  /** Encode a value nested in another one, between its beginNested and endNested. */
+  encodeContent(value: StreamErrorInput): void {
     this.writeUint8(240);
     this.writeUint16(value.code, "big_endian");
-    const value_message_bytes = new TextEncoder().encode(value.message);
-    this.writeUint16(value_message_bytes.length, "big_endian");
+    const value_message_bytes = new globalThis.TextEncoder().encode(value.message);
+    this.writeLength(value_message_bytes.length, "uint16", "big_endian");
     for (const byte of value_message_bytes) {
       this.writeUint8(byte);
     }
-    return this.finish();
   }
 
   /**
    * Calculate the encoded size of a StreamError value.
-   * Used for from_after_field computed lengths and buffer pre-allocation.
    */
-  calculateSize(value: StreamError): number {
+  calculateSize(value: StreamErrorInput): number {
     let size = 0;
     size += 3; // tag (const) + code
-    // message: string (utf8)
-    size += new TextEncoder().encode(value.message).length;
+    size += new globalThis.TextEncoder().encode(value.message).length;
+    size += 2; // message length prefix (uint16)
     return size;
   }
 }
 
 export class StreamErrorDecoder extends SeekableBitStreamDecoder {
-  constructor(input: Uint8Array | number[] | string, private context?: any) {
+  constructor(input: Uint8Array | number[] | string, protected context?: any) {
     const reader = createReader(input);
     super(reader, "msb_first");
   }
@@ -2827,14 +3586,12 @@ export class StreamErrorDecoder extends SeekableBitStreamDecoder {
     const value: any = {};
 
     value.tag = this.readUint8();
+    if (value.tag !== 240) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field 'tag': expected the constant 240, got " + value.tag);
+    }
     value.code = this.readUint16("big_endian");
     const message_length = this.readUint16("big_endian");
-    const message_bytes = this.readBytesSlice(message_length);
-    try {
-      value.message = new TextDecoder("utf-8", { fatal: true }).decode(message_bytes);
-    } catch (e) {
-      throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });
-    }
+    value.message = this.decodeText(this.readBytesSlice(message_length), "utf8", "big_endian");
     return value;
   }
 }

@@ -23,6 +23,10 @@ pub enum QueryWorkerFrameMsg {
 }
 
 impl QueryWorkerFrameMsg {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -31,178 +35,22 @@ impl QueryWorkerFrameMsg {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         match self {
-            QueryWorkerFrameMsg::WorkerClientHello(v) => {
-                encoder.write_uint8(1);
-                encoder.write_uint16(v.protocol_version, Endianness::BigEndian);
-                for item in &v.coordinator_id {
-                    encoder.write_uint8(*item);
-                }
-                for item in &v.expected_worker_id {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint16(v.deployment.len() as u16, Endianness::BigEndian);
-                let string_bytes: &[u8] = v.deployment.as_bytes();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-                encoder.write_uint64(v.timestamp_unix_ms, Endianness::BigEndian);
-                for item in &v.nonce {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint8(v.key_id.chars().count() as u8);
-                let string_bytes: Vec<u8> = v.key_id.chars().map(|c| c as u8).collect();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-                for item in &v.mac {
-                    encoder.write_uint8(*item);
-                }
-            }
-            QueryWorkerFrameMsg::WorkerServerHello(v) => {
-                encoder.write_uint8(2);
-                encoder.write_uint16(v.protocol_version, Endianness::BigEndian);
-                for item in &v.worker_id {
-                    encoder.write_uint8(*item);
-                }
-                for item in &v.coordinator_nonce {
-                    encoder.write_uint8(*item);
-                }
-                for item in &v.worker_nonce {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint64(v.timestamp_unix_ms, Endianness::BigEndian);
-                encoder.write_uint8(v.key_id.chars().count() as u8);
-                let string_bytes: Vec<u8> = v.key_id.chars().map(|c| c as u8).collect();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-                for item in &v.mac {
-                    encoder.write_uint8(*item);
-                }
-            }
-            QueryWorkerFrameMsg::WorkerAuthenticated(v) => {
-                encoder.write_uint8(3);
-                encoder.write_uint64(v.sequence, Endianness::BigEndian);
-                encoder.write_uint32(v.payload.len() as u32, Endianness::BigEndian);
-                for item in &v.payload {
-                    encoder.write_uint8(*item);
-                }
-                for item in &v.mac {
-                    encoder.write_uint8(*item);
-                }
-            }
-            QueryWorkerFrameMsg::WorkerBidRequest(v) => {
-                encoder.write_uint8(16);
-                for item in &v.coordinator_id {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint32(v.query_attempt, Endianness::BigEndian);
-                for item in &v.offer_id {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint64(v.deadline_unix_ms, Endianness::BigEndian);
-                encoder.write_uint8(v.signal);
-                encoder.write_uint16(v.required_columns.len() as u16, Endianness::BigEndian);
-                for item in &v.required_columns {
-                    encoder.write_uint8(item.len() as u8);
-                    for b in item.as_bytes() {
-                        encoder.write_uint8(*b);
-                    }
-                }
-                encoder.write_uint8(v.requires_postings);
-                encoder.write_uint8(v.requires_bloom);
-                encoder.write_uint16(v.blocks.len() as u16, Endianness::BigEndian);
-                for item in &v.blocks {
-                    item.encode_into(encoder)?;
-                }
-                encoder.write_uint8(v.operation);
-                encoder.write_uint64(v.estimated_output_bytes, Endianness::BigEndian);
-                encoder.write_uint32(v.memory_units, Endianness::BigEndian);
-                for item in &v.block_set_digest {
-                    encoder.write_uint8(*item);
-                }
-            }
-            QueryWorkerFrameMsg::WorkerBidResponse(v) => {
-                encoder.write_uint8(17);
-                for item in &v.offer_id {
-                    encoder.write_uint8(*item);
-                }
-                for item in &v.worker_id {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint64(v.locality_generation, Endianness::BigEndian);
-                encoder.write_uint16(v.locality.len() as u16, Endianness::BigEndian);
-                for item in &v.locality {
-                    item.encode_into(encoder)?;
-                }
-                for item in &v.reservation_token {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint64(v.reservation_expires_unix_ms, Endianness::BigEndian);
-                encoder.write_uint32(v.estimated_start_delay_ms, Endianness::BigEndian);
-                encoder.write_uint16(v.available_fragment_slots, Endianness::BigEndian);
-                encoder.write_uint16(v.memory_pressure_per_mille, Endianness::BigEndian);
-            }
-            QueryWorkerFrameMsg::WorkerBidDecline(v) => {
-                encoder.write_uint8(18);
-                for item in &v.offer_id {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint16(v.reason, Endianness::BigEndian);
-                encoder.write_uint16(v.message.len() as u16, Endianness::BigEndian);
-                let string_bytes: &[u8] = v.message.as_bytes();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-            }
-            QueryWorkerFrameMsg::WorkerRelease(v) => {
-                encoder.write_uint8(32);
-                for item in &v.coordinator_id {
-                    encoder.write_uint8(*item);
-                }
-                for item in &v.reservation_token {
-                    encoder.write_uint8(*item);
-                }
-            }
-            QueryWorkerFrameMsg::WorkerReleaseAck(v) => {
-                encoder.write_uint8(33);
-                for item in &v.reservation_token {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint8(v.released);
-            }
-            QueryWorkerFrameMsg::WorkerCancel(v) => {
-                encoder.write_uint8(48);
-                for item in &v.coordinator_id {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint32(v.query_attempt, Endianness::BigEndian);
-                for item in &v.fragment_id {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint32(v.fragment_attempt, Endianness::BigEndian);
-            }
-            QueryWorkerFrameMsg::WorkerCancelAck(v) => {
-                encoder.write_uint8(49);
-                for item in &v.fragment_id {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint32(v.fragment_attempt, Endianness::BigEndian);
-                encoder.write_uint8(v.cancelled);
-            }
-            QueryWorkerFrameMsg::WorkerError(v) => {
-                encoder.write_uint8(240);
-                encoder.write_uint16(v.code, Endianness::BigEndian);
-                encoder.write_uint16(v.message.len() as u16, Endianness::BigEndian);
-                let string_bytes: &[u8] = v.message.as_bytes();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-            }
+            QueryWorkerFrameMsg::WorkerClientHello(v) => v.encode_into(encoder)?,
+            QueryWorkerFrameMsg::WorkerServerHello(v) => v.encode_into(encoder)?,
+            QueryWorkerFrameMsg::WorkerAuthenticated(v) => v.encode_into(encoder)?,
+            QueryWorkerFrameMsg::WorkerBidRequest(v) => v.encode_into(encoder)?,
+            QueryWorkerFrameMsg::WorkerBidResponse(v) => v.encode_into(encoder)?,
+            QueryWorkerFrameMsg::WorkerBidDecline(v) => v.encode_into(encoder)?,
+            QueryWorkerFrameMsg::WorkerRelease(v) => v.encode_into(encoder)?,
+            QueryWorkerFrameMsg::WorkerReleaseAck(v) => v.encode_into(encoder)?,
+            QueryWorkerFrameMsg::WorkerCancel(v) => v.encode_into(encoder)?,
+            QueryWorkerFrameMsg::WorkerCancelAck(v) => v.encode_into(encoder)?,
+            QueryWorkerFrameMsg::WorkerError(v) => v.encode_into(encoder)?,
         }
         Ok(())
     }
 
+    /// The schema's name for the type of this value.
     pub fn type_name(&self) -> &'static str {
         match self {
             QueryWorkerFrameMsg::WorkerClientHello(_) => "WorkerClientHello",
@@ -225,52 +73,41 @@ impl QueryWorkerFrameMsg {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        // Union type - try each variant in order until one succeeds
-        let start_pos = decoder.position();
-        if let Ok(v) = WorkerClientHelloOutput::decode_with_decoder(decoder) {
-            return Ok(QueryWorkerFrameMsg::WorkerClientHello(v));
+        let value = decoder.peek_uint8()?;
+        if value == 1 {
+            return Ok(QueryWorkerFrameMsg::WorkerClientHello(WorkerClientHelloOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = WorkerServerHelloOutput::decode_with_decoder(decoder) {
-            return Ok(QueryWorkerFrameMsg::WorkerServerHello(v));
+        if value == 2 {
+            return Ok(QueryWorkerFrameMsg::WorkerServerHello(WorkerServerHelloOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = WorkerAuthenticatedOutput::decode_with_decoder(decoder) {
-            return Ok(QueryWorkerFrameMsg::WorkerAuthenticated(v));
+        if value == 3 {
+            return Ok(QueryWorkerFrameMsg::WorkerAuthenticated(WorkerAuthenticatedOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = WorkerBidRequestOutput::decode_with_decoder(decoder) {
-            return Ok(QueryWorkerFrameMsg::WorkerBidRequest(v));
+        if value == 16 {
+            return Ok(QueryWorkerFrameMsg::WorkerBidRequest(WorkerBidRequestOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = WorkerBidResponseOutput::decode_with_decoder(decoder) {
-            return Ok(QueryWorkerFrameMsg::WorkerBidResponse(v));
+        if value == 17 {
+            return Ok(QueryWorkerFrameMsg::WorkerBidResponse(WorkerBidResponseOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = WorkerBidDeclineOutput::decode_with_decoder(decoder) {
-            return Ok(QueryWorkerFrameMsg::WorkerBidDecline(v));
+        if value == 18 {
+            return Ok(QueryWorkerFrameMsg::WorkerBidDecline(WorkerBidDeclineOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = WorkerReleaseOutput::decode_with_decoder(decoder) {
-            return Ok(QueryWorkerFrameMsg::WorkerRelease(v));
+        if value == 32 {
+            return Ok(QueryWorkerFrameMsg::WorkerRelease(WorkerReleaseOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = WorkerReleaseAckOutput::decode_with_decoder(decoder) {
-            return Ok(QueryWorkerFrameMsg::WorkerReleaseAck(v));
+        if value == 33 {
+            return Ok(QueryWorkerFrameMsg::WorkerReleaseAck(WorkerReleaseAckOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = WorkerCancelOutput::decode_with_decoder(decoder) {
-            return Ok(QueryWorkerFrameMsg::WorkerCancel(v));
+        if value == 48 {
+            return Ok(QueryWorkerFrameMsg::WorkerCancel(WorkerCancelOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = WorkerCancelAckOutput::decode_with_decoder(decoder) {
-            return Ok(QueryWorkerFrameMsg::WorkerCancelAck(v));
+        if value == 49 {
+            return Ok(QueryWorkerFrameMsg::WorkerCancelAck(WorkerCancelAckOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = WorkerErrorOutput::decode_with_decoder(decoder) {
-            return Ok(QueryWorkerFrameMsg::WorkerError(v));
+        if value == 240 {
+            return Ok(QueryWorkerFrameMsg::WorkerError(WorkerErrorOutput::decode_with_decoder(decoder)?));
         }
-        Err(binschema_runtime::BinSchemaError::InvalidVariant("no variant matched the input bytes".to_string()))
+        Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {}", value)))
     }
 }
 
@@ -280,6 +117,10 @@ pub struct QueryWorkerFrame {
 }
 
 impl QueryWorkerFrame {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -297,9 +138,9 @@ impl QueryWorkerFrame {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let msg = QueryWorkerFrameMsg::decode_with_decoder(decoder)?;
+        let msg_ = QueryWorkerFrameMsg::decode_with_decoder(decoder)?;
         Ok(Self {
-            msg,
+            msg: msg_,
         })
     }
 }
@@ -332,6 +173,10 @@ pub struct WorkerClientHelloOutput {
 pub type WorkerClientHello = WorkerClientHelloOutput;
 
 impl WorkerClientHelloInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -341,29 +186,17 @@ impl WorkerClientHelloInput {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(1);
         encoder.write_u16_be(self.protocol_version);
-        for item in &self.coordinator_id {
-            encoder.write_byte(*item);
-        }
-        for item in &self.expected_worker_id {
-            encoder.write_byte(*item);
-        }
-        encoder.write_u16_be(self.deployment.len() as u16);
-        let string_bytes: &[u8] = self.deployment.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_slice(&self.coordinator_id);
+        encoder.write_slice(&self.expected_worker_id);
+        encoder.write_length(self.deployment.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.deployment.as_bytes());
         encoder.write_u64_be(self.timestamp_unix_ms);
-        for item in &self.nonce {
-            encoder.write_byte(*item);
+        encoder.write_slice(&self.nonce);
+        encoder.write_length(self.key_id.chars().count() as u64, 1, Endianness::BigEndian)?;
+        for unit in self.key_id.chars().map(|c| c as u8) {
+            encoder.write_byte(unit);
         }
-        encoder.write_byte(self.key_id.chars().count() as u8);
-        let string_bytes: Vec<u8> = self.key_id.chars().map(|c| c as u8).collect();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        for item in &self.mac {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.mac);
         Ok(())
     }
 
@@ -376,40 +209,61 @@ impl WorkerClientHelloOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 1u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 1, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 1u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 1, got ", tag_)));
         }
-        let protocol_version = decoder.read_u16_be()?;
-        let coordinator_id = decoder.read_bytes_vec(16)?;
-        let expected_worker_id = decoder.read_bytes_vec(16)?;
+        let protocol_version_ = decoder.read_u16_be()?;
+        let coordinator_id_ = decoder.read_bytes_vec(16)?;
+        let expected_worker_id_ = decoder.read_bytes_vec(16)?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let deployment = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
-        let timestamp_unix_ms = decoder.read_u64_be()?;
-        let nonce = decoder.read_bytes_vec(32)?;
+        let deployment_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let timestamp_unix_ms_ = decoder.read_u64_be()?;
+        let nonce_ = decoder.read_bytes_vec(32)?;
         let length = decoder.read_byte()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let key_id: std::string::String = bytes.iter().map(|&b| b as char).collect();
-        let mac = decoder.read_bytes_vec(32)?;
+        let key_id_: std::string::String = bytes.iter().map(|&b| b as char).collect();
+        let mac_ = decoder.read_bytes_vec(32)?;
         Ok(Self {
-            tag,
-            protocol_version,
-            coordinator_id,
-            expected_worker_id,
-            deployment,
-            timestamp_unix_ms,
-            nonce,
-            key_id,
-            mac,
+            tag: tag_,
+            protocol_version: protocol_version_,
+            coordinator_id: coordinator_id_,
+            expected_worker_id: expected_worker_id_,
+            deployment: deployment_,
+            timestamp_unix_ms: timestamp_unix_ms_,
+            nonce: nonce_,
+            key_id: key_id_,
+            mac: mac_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        WorkerClientHelloInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        WorkerClientHelloInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(1);
+        encoder.write_u16_be(self.protocol_version);
+        encoder.write_slice(&self.coordinator_id);
+        encoder.write_slice(&self.expected_worker_id);
+        encoder.write_length(self.deployment.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.deployment.as_bytes());
+        encoder.write_u64_be(self.timestamp_unix_ms);
+        encoder.write_slice(&self.nonce);
+        encoder.write_length(self.key_id.chars().count() as u64, 1, Endianness::BigEndian)?;
+        for unit in self.key_id.chars().map(|c| c as u8) {
+            encoder.write_byte(unit);
+        }
+        encoder.write_slice(&self.mac);
+        Ok(())
     }
+
 }
 
 impl From<WorkerClientHelloOutput> for WorkerClientHelloInput {
@@ -469,6 +323,10 @@ pub struct WorkerServerHelloOutput {
 pub type WorkerServerHello = WorkerServerHelloOutput;
 
 impl WorkerServerHelloInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -478,24 +336,15 @@ impl WorkerServerHelloInput {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(2);
         encoder.write_u16_be(self.protocol_version);
-        for item in &self.worker_id {
-            encoder.write_byte(*item);
-        }
-        for item in &self.coordinator_nonce {
-            encoder.write_byte(*item);
-        }
-        for item in &self.worker_nonce {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.worker_id);
+        encoder.write_slice(&self.coordinator_nonce);
+        encoder.write_slice(&self.worker_nonce);
         encoder.write_u64_be(self.timestamp_unix_ms);
-        encoder.write_byte(self.key_id.chars().count() as u8);
-        let string_bytes: Vec<u8> = self.key_id.chars().map(|c| c as u8).collect();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
+        encoder.write_length(self.key_id.chars().count() as u64, 1, Endianness::BigEndian)?;
+        for unit in self.key_id.chars().map(|c| c as u8) {
+            encoder.write_byte(unit);
         }
-        for item in &self.mac {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.mac);
         Ok(())
     }
 
@@ -508,36 +357,55 @@ impl WorkerServerHelloOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 2u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 2, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 2u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 2, got ", tag_)));
         }
-        let protocol_version = decoder.read_u16_be()?;
-        let worker_id = decoder.read_bytes_vec(16)?;
-        let coordinator_nonce = decoder.read_bytes_vec(32)?;
-        let worker_nonce = decoder.read_bytes_vec(32)?;
-        let timestamp_unix_ms = decoder.read_u64_be()?;
+        let protocol_version_ = decoder.read_u16_be()?;
+        let worker_id_ = decoder.read_bytes_vec(16)?;
+        let coordinator_nonce_ = decoder.read_bytes_vec(32)?;
+        let worker_nonce_ = decoder.read_bytes_vec(32)?;
+        let timestamp_unix_ms_ = decoder.read_u64_be()?;
         let length = decoder.read_byte()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let key_id: std::string::String = bytes.iter().map(|&b| b as char).collect();
-        let mac = decoder.read_bytes_vec(32)?;
+        let key_id_: std::string::String = bytes.iter().map(|&b| b as char).collect();
+        let mac_ = decoder.read_bytes_vec(32)?;
         Ok(Self {
-            tag,
-            protocol_version,
-            worker_id,
-            coordinator_nonce,
-            worker_nonce,
-            timestamp_unix_ms,
-            key_id,
-            mac,
+            tag: tag_,
+            protocol_version: protocol_version_,
+            worker_id: worker_id_,
+            coordinator_nonce: coordinator_nonce_,
+            worker_nonce: worker_nonce_,
+            timestamp_unix_ms: timestamp_unix_ms_,
+            key_id: key_id_,
+            mac: mac_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        WorkerServerHelloInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        WorkerServerHelloInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(2);
+        encoder.write_u16_be(self.protocol_version);
+        encoder.write_slice(&self.worker_id);
+        encoder.write_slice(&self.coordinator_nonce);
+        encoder.write_slice(&self.worker_nonce);
+        encoder.write_u64_be(self.timestamp_unix_ms);
+        encoder.write_length(self.key_id.chars().count() as u64, 1, Endianness::BigEndian)?;
+        for unit in self.key_id.chars().map(|c| c as u8) {
+            encoder.write_byte(unit);
+        }
+        encoder.write_slice(&self.mac);
+        Ok(())
     }
+
 }
 
 impl From<WorkerServerHelloOutput> for WorkerServerHelloInput {
@@ -587,6 +455,10 @@ pub struct WorkerAuthenticatedOutput {
 pub type WorkerAuthenticated = WorkerAuthenticatedOutput;
 
 impl WorkerAuthenticatedInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -596,13 +468,9 @@ impl WorkerAuthenticatedInput {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(3);
         encoder.write_u64_be(self.sequence);
-        encoder.write_u32_be(self.payload.len() as u32);
-        for item in &self.payload {
-            encoder.write_byte(*item);
-        }
-        for item in &self.mac {
-            encoder.write_byte(*item);
-        }
+        encoder.write_length(self.payload.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(&self.payload);
+        encoder.write_slice(&self.mac);
         Ok(())
     }
 
@@ -615,27 +483,40 @@ impl WorkerAuthenticatedOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 3u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 3, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 3u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 3, got ", tag_)));
         }
-        let sequence = decoder.read_u64_be()?;
+        let sequence_ = decoder.read_u64_be()?;
         let length = decoder.read_u32_be()? as usize;
-        let payload = decoder.read_bytes_vec(length)?;
-        let mac = decoder.read_bytes_vec(32)?;
+        let payload_ = decoder.read_bytes_vec(length)?;
+        let mac_ = decoder.read_bytes_vec(32)?;
         Ok(Self {
-            tag,
-            sequence,
-            payload,
-            mac,
+            tag: tag_,
+            sequence: sequence_,
+            payload: payload_,
+            mac: mac_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        WorkerAuthenticatedInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        WorkerAuthenticatedInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(3);
+        encoder.write_u64_be(self.sequence);
+        encoder.write_length(self.payload.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(&self.payload);
+        encoder.write_slice(&self.mac);
+        Ok(())
     }
+
 }
 
 impl From<WorkerAuthenticatedOutput> for WorkerAuthenticatedInput {
@@ -666,6 +547,10 @@ pub struct WorkerBlockOffer {
 }
 
 impl WorkerBlockOffer {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -673,9 +558,7 @@ impl WorkerBlockOffer {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        for item in &self.uuid {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.uuid);
         encoder.write_u64_be(self.estimated_scan_bytes);
         Ok(())
     }
@@ -686,11 +569,11 @@ impl WorkerBlockOffer {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let uuid = decoder.read_bytes_vec(16)?;
-        let estimated_scan_bytes = decoder.read_u64_be()?;
+        let uuid_ = decoder.read_bytes_vec(16)?;
+        let estimated_scan_bytes_ = decoder.read_u64_be()?;
         Ok(Self {
-            uuid,
-            estimated_scan_bytes,
+            uuid: uuid_,
+            estimated_scan_bytes: estimated_scan_bytes_,
         })
     }
 }
@@ -702,6 +585,10 @@ pub struct WorkerBlockLocality {
 }
 
 impl WorkerBlockLocality {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -709,9 +596,7 @@ impl WorkerBlockLocality {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        for item in &self.uuid {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.uuid);
         encoder.write_byte(self.locality);
         Ok(())
     }
@@ -722,11 +607,11 @@ impl WorkerBlockLocality {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let uuid = decoder.read_bytes_vec(16)?;
-        let locality = decoder.read_byte()?;
+        let uuid_ = decoder.read_bytes_vec(16)?;
+        let locality_ = decoder.read_byte()?;
         Ok(Self {
-            uuid,
-            locality,
+            uuid: uuid_,
+            locality: locality_,
         })
     }
 }
@@ -769,6 +654,10 @@ pub struct WorkerBidRequestOutput {
 pub type WorkerBidRequest = WorkerBidRequestOutput;
 
 impl WorkerBidRequestInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -777,34 +666,26 @@ impl WorkerBidRequestInput {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(16);
-        for item in &self.coordinator_id {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.coordinator_id);
         encoder.write_u32_be(self.query_attempt);
-        for item in &self.offer_id {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.offer_id);
         encoder.write_u64_be(self.deadline_unix_ms);
         encoder.write_byte(self.signal);
-        encoder.write_u16_be(self.required_columns.len() as u16);
-        for item in &self.required_columns {
-            encoder.write_byte(item.len() as u8);
-            for b in item.as_bytes() {
-                encoder.write_byte(*b);
-            }
+        encoder.write_length(self.required_columns.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.required_columns.iter() {
+            encoder.write_length(item.len() as u64, 1, Endianness::BigEndian)?;
+            encoder.write_slice(item.as_bytes());
         }
         encoder.write_byte(self.requires_postings);
         encoder.write_byte(self.requires_bloom);
-        encoder.write_u16_be(self.blocks.len() as u16);
-        for item in &self.blocks {
+        encoder.write_length(self.blocks.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.blocks.iter() {
             item.encode_into(encoder)?;
         }
         encoder.write_byte(self.operation);
         encoder.write_u64_be(self.estimated_output_bytes);
         encoder.write_u32_be(self.memory_units);
-        for item in &self.block_set_digest {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.block_set_digest);
         Ok(())
     }
 
@@ -817,58 +698,90 @@ impl WorkerBidRequestOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 16u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 16, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 16u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 16, got ", tag_)));
         }
-        let coordinator_id = decoder.read_bytes_vec(16)?;
-        let query_attempt = decoder.read_u32_be()?;
-        let offer_id = decoder.read_bytes_vec(16)?;
-        let deadline_unix_ms = decoder.read_u64_be()?;
-        let signal = decoder.read_byte()?;
+        let coordinator_id_ = decoder.read_bytes_vec(16)?;
+        let query_attempt_ = decoder.read_u32_be()?;
+        let offer_id_ = decoder.read_bytes_vec(16)?;
+        let deadline_unix_ms_ = decoder.read_u64_be()?;
+        let signal_ = decoder.read_byte()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut required_columns = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut required_columns_ = Vec::with_capacity(decoder.capacity_hint(length));
         for _ in 0..length {
-            let str_len = decoder.read_byte()? as usize;
-            let str_bytes = decoder.read_bytes_vec(str_len)?;
-            let item = std::string::String::from_utf8(str_bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
-            required_columns.push(item);
+            let item = {
+                let length = decoder.read_byte()? as usize;
+                let bytes = decoder.read_bytes_vec(length)?;
+                let text = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+                text
+            };
+            required_columns_.push(item);
         }
-        let requires_postings = decoder.read_byte()?;
-        let requires_bloom = decoder.read_byte()?;
+        let requires_postings_ = decoder.read_byte()?;
+        let requires_bloom_ = decoder.read_byte()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut blocks = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut blocks_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 24));
         for _ in 0..length {
             let item = WorkerBlockOffer::decode_with_decoder(decoder)?;
-            blocks.push(item);
+            blocks_.push(item);
         }
-        let operation = decoder.read_byte()?;
-        let estimated_output_bytes = decoder.read_u64_be()?;
-        let memory_units = decoder.read_u32_be()?;
-        let block_set_digest = decoder.read_bytes_vec(32)?;
+        let operation_ = decoder.read_byte()?;
+        let estimated_output_bytes_ = decoder.read_u64_be()?;
+        let memory_units_ = decoder.read_u32_be()?;
+        let block_set_digest_ = decoder.read_bytes_vec(32)?;
         Ok(Self {
-            tag,
-            coordinator_id,
-            query_attempt,
-            offer_id,
-            deadline_unix_ms,
-            signal,
-            required_columns,
-            requires_postings,
-            requires_bloom,
-            blocks,
-            operation,
-            estimated_output_bytes,
-            memory_units,
-            block_set_digest,
+            tag: tag_,
+            coordinator_id: coordinator_id_,
+            query_attempt: query_attempt_,
+            offer_id: offer_id_,
+            deadline_unix_ms: deadline_unix_ms_,
+            signal: signal_,
+            required_columns: required_columns_,
+            requires_postings: requires_postings_,
+            requires_bloom: requires_bloom_,
+            blocks: blocks_,
+            operation: operation_,
+            estimated_output_bytes: estimated_output_bytes_,
+            memory_units: memory_units_,
+            block_set_digest: block_set_digest_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        WorkerBidRequestInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        WorkerBidRequestInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(16);
+        encoder.write_slice(&self.coordinator_id);
+        encoder.write_u32_be(self.query_attempt);
+        encoder.write_slice(&self.offer_id);
+        encoder.write_u64_be(self.deadline_unix_ms);
+        encoder.write_byte(self.signal);
+        encoder.write_length(self.required_columns.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.required_columns.iter() {
+            encoder.write_length(item.len() as u64, 1, Endianness::BigEndian)?;
+            encoder.write_slice(item.as_bytes());
+        }
+        encoder.write_byte(self.requires_postings);
+        encoder.write_byte(self.requires_bloom);
+        encoder.write_length(self.blocks.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.blocks.iter() {
+            item.encode_into(encoder)?;
+        }
+        encoder.write_byte(self.operation);
+        encoder.write_u64_be(self.estimated_output_bytes);
+        encoder.write_u32_be(self.memory_units);
+        encoder.write_slice(&self.block_set_digest);
+        Ok(())
     }
+
 }
 
 impl From<WorkerBidRequestOutput> for WorkerBidRequestInput {
@@ -942,6 +855,10 @@ pub struct WorkerBidResponseOutput {
 pub type WorkerBidResponse = WorkerBidResponseOutput;
 
 impl WorkerBidResponseInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -950,20 +867,14 @@ impl WorkerBidResponseInput {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(17);
-        for item in &self.offer_id {
-            encoder.write_byte(*item);
-        }
-        for item in &self.worker_id {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.offer_id);
+        encoder.write_slice(&self.worker_id);
         encoder.write_u64_be(self.locality_generation);
-        encoder.write_u16_be(self.locality.len() as u16);
-        for item in &self.locality {
+        encoder.write_length(self.locality.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.locality.iter() {
             item.encode_into(encoder)?;
         }
-        for item in &self.reservation_token {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.reservation_token);
         encoder.write_u64_be(self.reservation_expires_unix_ms);
         encoder.write_u32_be(self.estimated_start_delay_ms);
         encoder.write_u16_be(self.available_fragment_slots);
@@ -980,43 +891,64 @@ impl WorkerBidResponseOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 17u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 17, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 17u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 17, got ", tag_)));
         }
-        let offer_id = decoder.read_bytes_vec(16)?;
-        let worker_id = decoder.read_bytes_vec(16)?;
-        let locality_generation = decoder.read_u64_be()?;
+        let offer_id_ = decoder.read_bytes_vec(16)?;
+        let worker_id_ = decoder.read_bytes_vec(16)?;
+        let locality_generation_ = decoder.read_u64_be()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut locality = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut locality_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 17));
         for _ in 0..length {
             let item = WorkerBlockLocality::decode_with_decoder(decoder)?;
-            locality.push(item);
+            locality_.push(item);
         }
-        let reservation_token = decoder.read_bytes_vec(32)?;
-        let reservation_expires_unix_ms = decoder.read_u64_be()?;
-        let estimated_start_delay_ms = decoder.read_u32_be()?;
-        let available_fragment_slots = decoder.read_u16_be()?;
-        let memory_pressure_per_mille = decoder.read_u16_be()?;
+        let reservation_token_ = decoder.read_bytes_vec(32)?;
+        let reservation_expires_unix_ms_ = decoder.read_u64_be()?;
+        let estimated_start_delay_ms_ = decoder.read_u32_be()?;
+        let available_fragment_slots_ = decoder.read_u16_be()?;
+        let memory_pressure_per_mille_ = decoder.read_u16_be()?;
         Ok(Self {
-            tag,
-            offer_id,
-            worker_id,
-            locality_generation,
-            locality,
-            reservation_token,
-            reservation_expires_unix_ms,
-            estimated_start_delay_ms,
-            available_fragment_slots,
-            memory_pressure_per_mille,
+            tag: tag_,
+            offer_id: offer_id_,
+            worker_id: worker_id_,
+            locality_generation: locality_generation_,
+            locality: locality_,
+            reservation_token: reservation_token_,
+            reservation_expires_unix_ms: reservation_expires_unix_ms_,
+            estimated_start_delay_ms: estimated_start_delay_ms_,
+            available_fragment_slots: available_fragment_slots_,
+            memory_pressure_per_mille: memory_pressure_per_mille_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        WorkerBidResponseInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        WorkerBidResponseInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(17);
+        encoder.write_slice(&self.offer_id);
+        encoder.write_slice(&self.worker_id);
+        encoder.write_u64_be(self.locality_generation);
+        encoder.write_length(self.locality.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.locality.iter() {
+            item.encode_into(encoder)?;
+        }
+        encoder.write_slice(&self.reservation_token);
+        encoder.write_u64_be(self.reservation_expires_unix_ms);
+        encoder.write_u32_be(self.estimated_start_delay_ms);
+        encoder.write_u16_be(self.available_fragment_slots);
+        encoder.write_u16_be(self.memory_pressure_per_mille);
+        Ok(())
     }
+
 }
 
 impl From<WorkerBidResponseOutput> for WorkerBidResponseInput {
@@ -1070,6 +1002,10 @@ pub struct WorkerBidDeclineOutput {
 pub type WorkerBidDecline = WorkerBidDeclineOutput;
 
 impl WorkerBidDeclineInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1078,15 +1014,10 @@ impl WorkerBidDeclineInput {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(18);
-        for item in &self.offer_id {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.offer_id);
         encoder.write_u16_be(self.reason);
-        encoder.write_u16_be(self.message.len() as u16);
-        let string_bytes: &[u8] = self.message.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.message.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.message.as_bytes());
         Ok(())
     }
 
@@ -1099,28 +1030,41 @@ impl WorkerBidDeclineOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 18u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 18, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 18u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 18, got ", tag_)));
         }
-        let offer_id = decoder.read_bytes_vec(16)?;
-        let reason = decoder.read_u16_be()?;
+        let offer_id_ = decoder.read_bytes_vec(16)?;
+        let reason_ = decoder.read_u16_be()?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let message = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let message_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         Ok(Self {
-            tag,
-            offer_id,
-            reason,
-            message,
+            tag: tag_,
+            offer_id: offer_id_,
+            reason: reason_,
+            message: message_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        WorkerBidDeclineInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        WorkerBidDeclineInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(18);
+        encoder.write_slice(&self.offer_id);
+        encoder.write_u16_be(self.reason);
+        encoder.write_length(self.message.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.message.as_bytes());
+        Ok(())
     }
+
 }
 
 impl From<WorkerBidDeclineOutput> for WorkerBidDeclineInput {
@@ -1160,6 +1104,10 @@ pub struct WorkerReleaseOutput {
 pub type WorkerRelease = WorkerReleaseOutput;
 
 impl WorkerReleaseInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1168,12 +1116,8 @@ impl WorkerReleaseInput {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(32);
-        for item in &self.coordinator_id {
-            encoder.write_byte(*item);
-        }
-        for item in &self.reservation_token {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.coordinator_id);
+        encoder.write_slice(&self.reservation_token);
         Ok(())
     }
 
@@ -1186,24 +1130,35 @@ impl WorkerReleaseOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 32u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 32, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 32u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 32, got ", tag_)));
         }
-        let coordinator_id = decoder.read_bytes_vec(16)?;
-        let reservation_token = decoder.read_bytes_vec(32)?;
+        let coordinator_id_ = decoder.read_bytes_vec(16)?;
+        let reservation_token_ = decoder.read_bytes_vec(32)?;
         Ok(Self {
-            tag,
-            coordinator_id,
-            reservation_token,
+            tag: tag_,
+            coordinator_id: coordinator_id_,
+            reservation_token: reservation_token_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        WorkerReleaseInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        WorkerReleaseInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(32);
+        encoder.write_slice(&self.coordinator_id);
+        encoder.write_slice(&self.reservation_token);
+        Ok(())
     }
+
 }
 
 impl From<WorkerReleaseOutput> for WorkerReleaseInput {
@@ -1241,6 +1196,10 @@ pub struct WorkerReleaseAckOutput {
 pub type WorkerReleaseAck = WorkerReleaseAckOutput;
 
 impl WorkerReleaseAckInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1249,9 +1208,7 @@ impl WorkerReleaseAckInput {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(33);
-        for item in &self.reservation_token {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.reservation_token);
         encoder.write_byte(self.released);
         Ok(())
     }
@@ -1265,24 +1222,35 @@ impl WorkerReleaseAckOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 33u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 33, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 33u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 33, got ", tag_)));
         }
-        let reservation_token = decoder.read_bytes_vec(32)?;
-        let released = decoder.read_byte()?;
+        let reservation_token_ = decoder.read_bytes_vec(32)?;
+        let released_ = decoder.read_byte()?;
         Ok(Self {
-            tag,
-            reservation_token,
-            released,
+            tag: tag_,
+            reservation_token: reservation_token_,
+            released: released_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        WorkerReleaseAckInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        WorkerReleaseAckInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(33);
+        encoder.write_slice(&self.reservation_token);
+        encoder.write_byte(self.released);
+        Ok(())
     }
+
 }
 
 impl From<WorkerReleaseAckOutput> for WorkerReleaseAckInput {
@@ -1324,6 +1292,10 @@ pub struct WorkerCancelOutput {
 pub type WorkerCancel = WorkerCancelOutput;
 
 impl WorkerCancelInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1332,13 +1304,9 @@ impl WorkerCancelInput {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(48);
-        for item in &self.coordinator_id {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.coordinator_id);
         encoder.write_u32_be(self.query_attempt);
-        for item in &self.fragment_id {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.fragment_id);
         encoder.write_u32_be(self.fragment_attempt);
         Ok(())
     }
@@ -1352,28 +1320,41 @@ impl WorkerCancelOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 48u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 48, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 48u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 48, got ", tag_)));
         }
-        let coordinator_id = decoder.read_bytes_vec(16)?;
-        let query_attempt = decoder.read_u32_be()?;
-        let fragment_id = decoder.read_bytes_vec(16)?;
-        let fragment_attempt = decoder.read_u32_be()?;
+        let coordinator_id_ = decoder.read_bytes_vec(16)?;
+        let query_attempt_ = decoder.read_u32_be()?;
+        let fragment_id_ = decoder.read_bytes_vec(16)?;
+        let fragment_attempt_ = decoder.read_u32_be()?;
         Ok(Self {
-            tag,
-            coordinator_id,
-            query_attempt,
-            fragment_id,
-            fragment_attempt,
+            tag: tag_,
+            coordinator_id: coordinator_id_,
+            query_attempt: query_attempt_,
+            fragment_id: fragment_id_,
+            fragment_attempt: fragment_attempt_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        WorkerCancelInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        WorkerCancelInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(48);
+        encoder.write_slice(&self.coordinator_id);
+        encoder.write_u32_be(self.query_attempt);
+        encoder.write_slice(&self.fragment_id);
+        encoder.write_u32_be(self.fragment_attempt);
+        Ok(())
     }
+
 }
 
 impl From<WorkerCancelOutput> for WorkerCancelInput {
@@ -1417,6 +1398,10 @@ pub struct WorkerCancelAckOutput {
 pub type WorkerCancelAck = WorkerCancelAckOutput;
 
 impl WorkerCancelAckInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1425,9 +1410,7 @@ impl WorkerCancelAckInput {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(49);
-        for item in &self.fragment_id {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.fragment_id);
         encoder.write_u32_be(self.fragment_attempt);
         encoder.write_byte(self.cancelled);
         Ok(())
@@ -1442,26 +1425,38 @@ impl WorkerCancelAckOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 49u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 49, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 49u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 49, got ", tag_)));
         }
-        let fragment_id = decoder.read_bytes_vec(16)?;
-        let fragment_attempt = decoder.read_u32_be()?;
-        let cancelled = decoder.read_byte()?;
+        let fragment_id_ = decoder.read_bytes_vec(16)?;
+        let fragment_attempt_ = decoder.read_u32_be()?;
+        let cancelled_ = decoder.read_byte()?;
         Ok(Self {
-            tag,
-            fragment_id,
-            fragment_attempt,
-            cancelled,
+            tag: tag_,
+            fragment_id: fragment_id_,
+            fragment_attempt: fragment_attempt_,
+            cancelled: cancelled_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        WorkerCancelAckInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        WorkerCancelAckInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(49);
+        encoder.write_slice(&self.fragment_id);
+        encoder.write_u32_be(self.fragment_attempt);
+        encoder.write_byte(self.cancelled);
+        Ok(())
     }
+
 }
 
 impl From<WorkerCancelAckOutput> for WorkerCancelAckInput {
@@ -1501,6 +1496,10 @@ pub struct WorkerErrorOutput {
 pub type WorkerError = WorkerErrorOutput;
 
 impl WorkerErrorInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1510,11 +1509,8 @@ impl WorkerErrorInput {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(240);
         encoder.write_u16_be(self.code);
-        encoder.write_u16_be(self.message.len() as u16);
-        let string_bytes: &[u8] = self.message.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.message.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.message.as_bytes());
         Ok(())
     }
 
@@ -1527,26 +1523,38 @@ impl WorkerErrorOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 240u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 240, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 240u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 240, got ", tag_)));
         }
-        let code = decoder.read_u16_be()?;
+        let code_ = decoder.read_u16_be()?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let message = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let message_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         Ok(Self {
-            tag,
-            code,
-            message,
+            tag: tag_,
+            code: code_,
+            message: message_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        WorkerErrorInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        WorkerErrorInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(240);
+        encoder.write_u16_be(self.code);
+        encoder.write_length(self.message.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.message.as_bytes());
+        Ok(())
     }
+
 }
 
 impl From<WorkerErrorOutput> for WorkerErrorInput {

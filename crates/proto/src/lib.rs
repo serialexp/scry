@@ -68,7 +68,15 @@ pub use streaming_logs_v2::{
 };
 
 pub use generated_query::{
-    BatchMsg, BatchMsgInput, BatchMsgOutput, EndOfStream, EndOfStreamInput, EndOfStreamOutput,
+    BatchMsg, BatchMsgInput, BatchMsgOutput, DashboardDeleteRequest, DashboardDeleteRequestInput,
+    DashboardDeleteRequestOutput, DashboardDeleteResponse, DashboardDeleteResponseInput,
+    DashboardDeleteResponseOutput, DashboardGetRequest, DashboardGetRequestInput,
+    DashboardGetRequestOutput, DashboardGetResponse, DashboardGetResponseInput,
+    DashboardGetResponseOutput, DashboardListRequest, DashboardListRequestInput,
+    DashboardListRequestOutput, DashboardListResponse, DashboardListResponseInput,
+    DashboardListResponseOutput, DashboardPutRequest, DashboardPutRequestInput,
+    DashboardPutRequestOutput, DashboardPutResponse, DashboardPutResponseInput,
+    DashboardPutResponseOutput, EndOfStream, EndOfStreamInput, EndOfStreamOutput,
     FleetStatusRequest, FleetStatusRequestInput, FleetStatusRequestOutput, FleetStatusResponse,
     FleetStatusResponseInput, FleetStatusResponseOutput, IssueListRequest, IssueListRequestInput,
     IssueListRequestOutput, IssueListResponse, IssueListResponseInput, IssueListResponseOutput,

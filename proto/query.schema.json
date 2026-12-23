@@ -25,6 +25,10 @@
             { "type": "FleetStatusRequest", "when": "value === 0x04" },
             { "type": "IssueListRequest",  "when": "value === 0x05" },
             { "type": "IssueOccurrencesRequest", "when": "value === 0x06" },
+            { "type": "DashboardListRequest",    "when": "value === 0x07" },
+            { "type": "DashboardGetRequest",     "when": "value === 0x08" },
+            { "type": "DashboardPutRequest",     "when": "value === 0x09" },
+            { "type": "DashboardDeleteRequest",  "when": "value === 0x0A" },
             { "type": "SchemaMsg",          "when": "value === 0x10" },
             { "type": "BatchMsg",           "when": "value === 0x11" },
             { "type": "ResponseSuperseded", "when": "value === 0x12" },
@@ -35,6 +39,10 @@
             { "type": "FleetStatusResponse","when": "value === 0x22" },
             { "type": "IssueListResponse", "when": "value === 0x23" },
             { "type": "IssueOccurrencesResponse", "when": "value === 0x24" },
+            { "type": "DashboardListResponse",    "when": "value === 0x25" },
+            { "type": "DashboardGetResponse",     "when": "value === 0x26" },
+            { "type": "DashboardPutResponse",     "when": "value === 0x27" },
+            { "type": "DashboardDeleteResponse",  "when": "value === 0x28" },
             { "type": "StreamError",        "when": "value === 0xF0" }
           ]
         }
@@ -164,6 +172,77 @@
         { "name": "issue_json", "type": "string", "kind": "length_prefixed", "length_type": "uint32", "encoding": "utf8" },
         { "name": "occurrences_json", "type": "array", "kind": "length_prefixed", "length_type": "uint32",
           "items": { "type": "string", "kind": "length_prefixed", "length_type": "uint32", "encoding": "utf8" } }
+      ]
+    },
+
+    "DashboardListRequest": {
+      "description": "Client → server. Requests the index of saved dashboards persisted in object storage under _scry/dashboards/v1/. Set force_refresh = 1 to bypass the short sync TTL and reconcile against the bucket immediately.",
+      "sequence": [
+        { "name": "tag",           "type": "uint8", "const": 7 },
+        { "name": "force_refresh", "type": "uint8" }
+      ]
+    },
+
+    "DashboardListResponse": {
+      "description": "Server → client. One terminal response containing DashboardSummary JSON strings ordered by folder, name, id.",
+      "sequence": [
+        { "name": "tag", "type": "uint8", "const": 37 },
+        { "name": "dashboards_json", "type": "array", "kind": "length_prefixed", "length_type": "uint32",
+          "items": { "type": "string", "kind": "length_prefixed", "length_type": "uint32", "encoding": "utf8" } }
+      ]
+    },
+
+    "DashboardGetRequest": {
+      "description": "Client → server. Fetches one saved dashboard document from object storage by validated id.",
+      "sequence": [
+        { "name": "tag", "type": "uint8", "const": 8 },
+        { "name": "id",  "type": "string", "kind": "length_prefixed", "length_type": "uint16", "encoding": "utf8" }
+      ]
+    },
+
+    "DashboardGetResponse": {
+      "description": "Server → client. One terminal response. found = 0 means no dashboard with that id exists (etag and dashboard_json are empty).",
+      "sequence": [
+        { "name": "tag",            "type": "uint8", "const": 38 },
+        { "name": "found",          "type": "uint8" },
+        { "name": "etag",           "type": "string", "kind": "length_prefixed", "length_type": "uint16", "encoding": "utf8" },
+        { "name": "dashboard_json", "type": "string", "kind": "length_prefixed", "length_type": "uint32", "encoding": "utf8" }
+      ]
+    },
+
+    "DashboardPutRequest": {
+      "description": "Client → server. Persists a validated dashboard JSON document under _scry/dashboards/v1/<id>.json and updates the local catalog index. expected_etag: empty = unconditional upsert, '*' = create only (fails with QUERY_ERR_CONFLICT if it already exists), any other string = conditional update matching that etag.",
+      "sequence": [
+        { "name": "tag",            "type": "uint8", "const": 9 },
+        { "name": "id",             "type": "string", "kind": "length_prefixed", "length_type": "uint16", "encoding": "utf8" },
+        { "name": "expected_etag",  "type": "string", "kind": "length_prefixed", "length_type": "uint16", "encoding": "utf8" },
+        { "name": "dashboard_json", "type": "string", "kind": "length_prefixed", "length_type": "uint32", "encoding": "utf8" }
+      ]
+    },
+
+    "DashboardPutResponse": {
+      "description": "Server → client. One terminal response containing the new object-store etag and canonical persisted dashboard JSON.",
+      "sequence": [
+        { "name": "tag",            "type": "uint8", "const": 39 },
+        { "name": "etag",           "type": "string", "kind": "length_prefixed", "length_type": "uint16", "encoding": "utf8" },
+        { "name": "dashboard_json", "type": "string", "kind": "length_prefixed", "length_type": "uint32", "encoding": "utf8" }
+      ]
+    },
+
+    "DashboardDeleteRequest": {
+      "description": "Client → server. Deletes _scry/dashboards/v1/<id>.json from object storage and removes its catalog index row. Non-empty expected_etag requires the live object's etag to match or returns QUERY_ERR_CONFLICT.",
+      "sequence": [
+        { "name": "tag",           "type": "uint8", "const": 10 },
+        { "name": "id",            "type": "string", "kind": "length_prefixed", "length_type": "uint16", "encoding": "utf8" },
+        { "name": "expected_etag", "type": "string", "kind": "length_prefixed", "length_type": "uint16", "encoding": "utf8" }
+      ]
+    },
+
+    "DashboardDeleteResponse": {
+      "description": "Server → client. One terminal response. deleted = 1 when an object was removed, 0 when it was already absent.",
+      "sequence": [
+        { "name": "tag",     "type": "uint8", "const": 40 },
+        { "name": "deleted", "type": "uint8" }
       ]
     },
 

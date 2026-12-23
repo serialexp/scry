@@ -28,6 +28,10 @@ pub enum FrameMsg {
 }
 
 impl FrameMsg {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -36,194 +40,27 @@ impl FrameMsg {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         match self {
-            FrameMsg::Hello(v) => {
-                encoder.write_uint8(1);
-                encoder.write_uint16(v.protocol_version, Endianness::BigEndian);
-                for item in &v.agent_id {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint8(v.agent_version.chars().count() as u8);
-                let string_bytes: Vec<u8> = v.agent_version.chars().map(|c| c as u8).collect();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-                encoder.write_uint8(v.hostname.len() as u8);
-                let string_bytes: &[u8] = v.hostname.as_bytes();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-                encoder.write_uint8(v.signals);
-                encoder.write_uint32(v.capabilities, Endianness::BigEndian);
-                encoder.write_uint16(v.resource_attrs.len() as u16, Endianness::BigEndian);
-                for item in &v.resource_attrs {
-                    item.encode_into(encoder)?;
-                }
-            }
-            FrameMsg::HelloAck(v) => {
-                encoder.write_uint8(2);
-                encoder.write_uint16(v.protocol_version, Endianness::BigEndian);
-                encoder.write_uint8(v.writer_id.chars().count() as u8);
-                let string_bytes: Vec<u8> = v.writer_id.chars().map(|c| c as u8).collect();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-                encoder.write_uint64(v.session_id, Endianness::BigEndian);
-                encoder.write_uint32(v.capabilities, Endianness::BigEndian);
-                encoder.write_uint32(v.suggested_batch_bytes, Endianness::BigEndian);
-                encoder.write_uint32(v.max_batch_bytes, Endianness::BigEndian);
-                encoder.write_uint16(v.max_inflight_batches, Endianness::BigEndian);
-            }
-            FrameMsg::Batch(v) => {
-                encoder.write_uint8(16);
-                encoder.write_uint64(v.session_id, Endianness::BigEndian);
-                encoder.write_uint64(v.batch_id, Endianness::BigEndian);
-                encoder.write_uint8(v.signal);
-                encoder.write_uint64(v.ts_min_unix_nano, Endianness::BigEndian);
-                encoder.write_uint64(v.ts_max_unix_nano, Endianness::BigEndian);
-                encoder.write_uint32(v.record_count, Endianness::BigEndian);
-                encoder.write_uint8(v.compression);
-                encoder.write_uint32(v.uncompressed_size, Endianness::BigEndian);
-                encoder.write_uint32(v.payload.len() as u32, Endianness::BigEndian);
-                for item in &v.payload {
-                    encoder.write_uint8(*item);
-                }
-            }
-            FrameMsg::BatchAck(v) => {
-                encoder.write_uint8(17);
-                encoder.write_uint64(v.session_id, Endianness::BigEndian);
-                encoder.write_uint64(v.batch_id, Endianness::BigEndian);
-                encoder.write_uint8(v.status);
-                encoder.write_uint32(v.retry_after_ms, Endianness::BigEndian);
-                encoder.write_uint16(v.reason_code, Endianness::BigEndian);
-                encoder.write_uint16(v.message.len() as u16, Endianness::BigEndian);
-                let string_bytes: &[u8] = v.message.as_bytes();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-            }
-            FrameMsg::FlowControl(v) => {
-                encoder.write_uint8(32);
-                encoder.write_uint64(v.session_id, Endianness::BigEndian);
-                encoder.write_uint8(v.signal);
-                encoder.write_uint32(v.max_bytes_per_sec, Endianness::BigEndian);
-                encoder.write_uint16(v.max_batches_inflight, Endianness::BigEndian);
-                encoder.write_uint32(v.valid_for_ms, Endianness::BigEndian);
-            }
-            FrameMsg::AgentStatus(v) => {
-                encoder.write_uint8(33);
-                encoder.write_uint64(v.session_id, Endianness::BigEndian);
-                encoder.write_uint64(v.sequence, Endianness::BigEndian);
-                encoder.write_uint32(v.snapshot_json.len() as u32, Endianness::BigEndian);
-                let string_bytes: &[u8] = v.snapshot_json.as_bytes();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-            }
-            FrameMsg::Ping(v) => {
-                encoder.write_uint8(48);
-                encoder.write_uint64(v.nonce, Endianness::BigEndian);
-            }
-            FrameMsg::Pong(v) => {
-                encoder.write_uint8(49);
-                encoder.write_uint64(v.nonce, Endianness::BigEndian);
-            }
-            FrameMsg::Goodbye(v) => {
-                encoder.write_uint8(64);
-                encoder.write_uint16(v.reason_code, Endianness::BigEndian);
-                encoder.write_uint16(v.message.len() as u16, Endianness::BigEndian);
-                let string_bytes: &[u8] = v.message.as_bytes();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-            }
-            FrameMsg::Subscribe(v) => {
-                encoder.write_uint8(80);
-                encoder.write_uint8(v.signal);
-                encoder.write_uint16(v.matchers.len() as u16, Endianness::BigEndian);
-                for item in &v.matchers {
-                    item.encode_into(encoder)?;
-                }
-            }
-            FrameMsg::TailRecord(v) => {
-                encoder.write_uint8(81);
-                encoder.write_uint8(v.signal);
-                encoder.write_uint64(v.ts_unix_nano, Endianness::BigEndian);
-                encoder.write_uint8(v.severity);
-                encoder.write_uint16(v.labels.len() as u16, Endianness::BigEndian);
-                for item in &v.labels {
-                    item.encode_into(encoder)?;
-                }
-                encoder.write_uint32(v.body.len() as u32, Endianness::BigEndian);
-                let string_bytes: &[u8] = v.body.as_bytes();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-                encoder.write_uint16(v.attributes.len() as u16, Endianness::BigEndian);
-                for item in &v.attributes {
-                    item.encode_into(encoder)?;
-                }
-            }
-            FrameMsg::LiveQuery(v) => {
-                encoder.write_uint8(82);
-                encoder.write_uint8(v.signal);
-                encoder.write_uint16(v.matchers.len() as u16, Endianness::BigEndian);
-                for item in &v.matchers {
-                    item.encode_into(encoder)?;
-                }
-                encoder.write_uint64(v.ts_min_unix_nano, Endianness::BigEndian);
-                encoder.write_uint64(v.ts_max_unix_nano, Endianness::BigEndian);
-                encoder.write_uint32(v.body_contains.len() as u32, Endianness::BigEndian);
-                let string_bytes: &[u8] = v.body_contains.as_bytes();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-            }
-            FrameMsg::LiveBatch(v) => {
-                encoder.write_uint8(83);
-                for item in &v.writer_uuid {
-                    encoder.write_uint8(*item);
-                }
-                encoder.write_uint32(v.records.len() as u32, Endianness::BigEndian);
-                for item in &v.records {
-                    item.encode_into(encoder)?;
-                }
-            }
-            FrameMsg::TailSample(v) => {
-                encoder.write_uint8(84);
-                encoder.write_uint8(v.signal);
-                encoder.write_uint64(v.ts_unix_nano, Endianness::BigEndian);
-                encoder.write_uint8(v.metric_type);
-                encoder.write_uint64(v.series_fingerprint, Endianness::BigEndian);
-                encoder.write_float64(v.value, Endianness::BigEndian);
-                encoder.write_uint16(v.labels.len() as u16, Endianness::BigEndian);
-                for item in &v.labels {
-                    item.encode_into(encoder)?;
-                }
-            }
-            FrameMsg::TailMetricPointV2(v) => {
-                encoder.write_uint8(85);
-                encoder.write_uint8(v.signal);
-                encoder.write_uint64(v.series_fingerprint, Endianness::BigEndian);
-                encoder.write_uint16(v.labels.len() as u16, Endianness::BigEndian);
-                for item in &v.labels {
-                    item.encode_into(encoder)?;
-                }
-                v.descriptor.encode_into(encoder)?;
-                v.point.encode_into(encoder)?;
-            }
-            FrameMsg::Error(v) => {
-                encoder.write_uint8(240);
-                encoder.write_uint16(v.code, Endianness::BigEndian);
-                encoder.write_uint16(v.message.len() as u16, Endianness::BigEndian);
-                let string_bytes: &[u8] = v.message.as_bytes();
-                for &b in string_bytes.iter() {
-                    encoder.write_uint8(b);
-                }
-            }
+            FrameMsg::Hello(v) => v.encode_into(encoder)?,
+            FrameMsg::HelloAck(v) => v.encode_into(encoder)?,
+            FrameMsg::Batch(v) => v.encode_into(encoder)?,
+            FrameMsg::BatchAck(v) => v.encode_into(encoder)?,
+            FrameMsg::FlowControl(v) => v.encode_into(encoder)?,
+            FrameMsg::AgentStatus(v) => v.encode_into(encoder)?,
+            FrameMsg::Ping(v) => v.encode_into(encoder)?,
+            FrameMsg::Pong(v) => v.encode_into(encoder)?,
+            FrameMsg::Goodbye(v) => v.encode_into(encoder)?,
+            FrameMsg::Subscribe(v) => v.encode_into(encoder)?,
+            FrameMsg::TailRecord(v) => v.encode_into(encoder)?,
+            FrameMsg::LiveQuery(v) => v.encode_into(encoder)?,
+            FrameMsg::LiveBatch(v) => v.encode_into(encoder)?,
+            FrameMsg::TailSample(v) => v.encode_into(encoder)?,
+            FrameMsg::TailMetricPointV2(v) => v.encode_into(encoder)?,
+            FrameMsg::Error(v) => v.encode_into(encoder)?,
         }
         Ok(())
     }
 
+    /// The schema's name for the type of this value.
     pub fn type_name(&self) -> &'static str {
         match self {
             FrameMsg::Hello(_) => "Hello",
@@ -251,72 +88,56 @@ impl FrameMsg {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        // Union type - try each variant in order until one succeeds
-        let start_pos = decoder.position();
-        if let Ok(v) = HelloOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::Hello(v));
+        let value = decoder.peek_uint8()?;
+        if value == 1 {
+            return Ok(FrameMsg::Hello(HelloOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = HelloAckOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::HelloAck(v));
+        if value == 2 {
+            return Ok(FrameMsg::HelloAck(HelloAckOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = BatchOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::Batch(v));
+        if value == 16 {
+            return Ok(FrameMsg::Batch(BatchOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = BatchAckOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::BatchAck(v));
+        if value == 17 {
+            return Ok(FrameMsg::BatchAck(BatchAckOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = FlowControlOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::FlowControl(v));
+        if value == 32 {
+            return Ok(FrameMsg::FlowControl(FlowControlOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = AgentStatusOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::AgentStatus(v));
+        if value == 33 {
+            return Ok(FrameMsg::AgentStatus(AgentStatusOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = PingOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::Ping(v));
+        if value == 48 {
+            return Ok(FrameMsg::Ping(PingOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = PongOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::Pong(v));
+        if value == 49 {
+            return Ok(FrameMsg::Pong(PongOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = GoodbyeOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::Goodbye(v));
+        if value == 64 {
+            return Ok(FrameMsg::Goodbye(GoodbyeOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = SubscribeOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::Subscribe(v));
+        if value == 80 {
+            return Ok(FrameMsg::Subscribe(SubscribeOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = TailRecordOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::TailRecord(v));
+        if value == 81 {
+            return Ok(FrameMsg::TailRecord(TailRecordOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = LiveQueryOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::LiveQuery(v));
+        if value == 82 {
+            return Ok(FrameMsg::LiveQuery(LiveQueryOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = LiveBatchOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::LiveBatch(v));
+        if value == 83 {
+            return Ok(FrameMsg::LiveBatch(LiveBatchOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = TailSampleOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::TailSample(v));
+        if value == 84 {
+            return Ok(FrameMsg::TailSample(TailSampleOutput::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = TailMetricPointV2Output::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::TailMetricPointV2(v));
+        if value == 85 {
+            return Ok(FrameMsg::TailMetricPointV2(TailMetricPointV2Output::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = ErrorOutput::decode_with_decoder(decoder) {
-            return Ok(FrameMsg::Error(v));
+        if value == 240 {
+            return Ok(FrameMsg::Error(ErrorOutput::decode_with_decoder(decoder)?));
         }
-        Err(binschema_runtime::BinSchemaError::InvalidVariant("no variant matched the input bytes".to_string()))
+        Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {}", value)))
     }
 }
 
@@ -329,6 +150,10 @@ pub enum MetricPointV2Value {
 }
 
 impl MetricPointV2Value {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -337,109 +162,15 @@ impl MetricPointV2Value {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         match self {
-            MetricPointV2Value::ScalarPointV2(v) => {
-                encoder.write_uint8(1);
-                encoder.write_uint32(v.descriptor_id, Endianness::BigEndian);
-                encoder.write_uint64(v.start_unix_nano, Endianness::BigEndian);
-                encoder.write_uint64(v.ts_unix_nano, Endianness::BigEndian);
-                encoder.write_uint32(v.flags, Endianness::BigEndian);
-                encoder.write_uint16(v.attributes.len() as u16, Endianness::BigEndian);
-                for item in &v.attributes {
-                    item.encode_into(encoder)?;
-                }
-                encoder.write_uint16(v.exemplars.len() as u16, Endianness::BigEndian);
-                for item in &v.exemplars {
-                    item.encode_into(encoder)?;
-                }
-                v.number.encode_into(encoder)?;
-            }
-            MetricPointV2Value::HistogramPointV2(v) => {
-                encoder.write_uint8(2);
-                encoder.write_uint32(v.descriptor_id, Endianness::BigEndian);
-                encoder.write_uint64(v.start_unix_nano, Endianness::BigEndian);
-                encoder.write_uint64(v.ts_unix_nano, Endianness::BigEndian);
-                encoder.write_uint32(v.flags, Endianness::BigEndian);
-                encoder.write_uint16(v.attributes.len() as u16, Endianness::BigEndian);
-                for item in &v.attributes {
-                    item.encode_into(encoder)?;
-                }
-                encoder.write_uint16(v.exemplars.len() as u16, Endianness::BigEndian);
-                for item in &v.exemplars {
-                    item.encode_into(encoder)?;
-                }
-                encoder.write_uint64(v.count, Endianness::BigEndian);
-                encoder.write_uint8(v.has_sum);
-                encoder.write_float64(v.sum, Endianness::BigEndian);
-                encoder.write_uint8(v.has_min);
-                encoder.write_float64(v.min, Endianness::BigEndian);
-                encoder.write_uint8(v.has_max);
-                encoder.write_float64(v.max, Endianness::BigEndian);
-                encoder.write_uint32(v.explicit_bounds.len() as u32, Endianness::BigEndian);
-                for item in &v.explicit_bounds {
-                    encoder.write_float64(*item, Endianness::BigEndian);
-                }
-                encoder.write_uint32(v.bucket_counts.len() as u32, Endianness::BigEndian);
-                for item in &v.bucket_counts {
-                    encoder.write_uint64(*item, Endianness::BigEndian);
-                }
-            }
-            MetricPointV2Value::ExponentialHistogramPointV2(v) => {
-                encoder.write_uint8(3);
-                encoder.write_uint32(v.descriptor_id, Endianness::BigEndian);
-                encoder.write_uint64(v.start_unix_nano, Endianness::BigEndian);
-                encoder.write_uint64(v.ts_unix_nano, Endianness::BigEndian);
-                encoder.write_uint32(v.flags, Endianness::BigEndian);
-                encoder.write_uint16(v.attributes.len() as u16, Endianness::BigEndian);
-                for item in &v.attributes {
-                    item.encode_into(encoder)?;
-                }
-                encoder.write_uint16(v.exemplars.len() as u16, Endianness::BigEndian);
-                for item in &v.exemplars {
-                    item.encode_into(encoder)?;
-                }
-                v.count.encode_into(encoder)?;
-                encoder.write_uint8(v.has_sum);
-                encoder.write_float64(v.sum, Endianness::BigEndian);
-                encoder.write_uint8(v.has_min);
-                encoder.write_float64(v.min, Endianness::BigEndian);
-                encoder.write_uint8(v.has_max);
-                encoder.write_float64(v.max, Endianness::BigEndian);
-                encoder.write_int32(v.scale, Endianness::BigEndian);
-                encoder.write_float64(v.zero_threshold, Endianness::BigEndian);
-                v.zero_count.encode_into(encoder)?;
-                v.positive.encode_into(encoder)?;
-                v.negative.encode_into(encoder)?;
-                encoder.write_uint32(v.custom_bounds.len() as u32, Endianness::BigEndian);
-                for item in &v.custom_bounds {
-                    encoder.write_float64(*item, Endianness::BigEndian);
-                }
-                encoder.write_uint8(v.reset_hint);
-            }
-            MetricPointV2Value::SummaryPointV2(v) => {
-                encoder.write_uint8(4);
-                encoder.write_uint32(v.descriptor_id, Endianness::BigEndian);
-                encoder.write_uint64(v.start_unix_nano, Endianness::BigEndian);
-                encoder.write_uint64(v.ts_unix_nano, Endianness::BigEndian);
-                encoder.write_uint32(v.flags, Endianness::BigEndian);
-                encoder.write_uint16(v.attributes.len() as u16, Endianness::BigEndian);
-                for item in &v.attributes {
-                    item.encode_into(encoder)?;
-                }
-                encoder.write_uint16(v.exemplars.len() as u16, Endianness::BigEndian);
-                for item in &v.exemplars {
-                    item.encode_into(encoder)?;
-                }
-                encoder.write_uint64(v.count, Endianness::BigEndian);
-                encoder.write_float64(v.sum, Endianness::BigEndian);
-                encoder.write_uint16(v.quantiles.len() as u16, Endianness::BigEndian);
-                for item in &v.quantiles {
-                    item.encode_into(encoder)?;
-                }
-            }
+            MetricPointV2Value::ScalarPointV2(v) => v.encode_into(encoder)?,
+            MetricPointV2Value::HistogramPointV2(v) => v.encode_into(encoder)?,
+            MetricPointV2Value::ExponentialHistogramPointV2(v) => v.encode_into(encoder)?,
+            MetricPointV2Value::SummaryPointV2(v) => v.encode_into(encoder)?,
         }
         Ok(())
     }
 
+    /// The schema's name for the type of this value.
     pub fn type_name(&self) -> &'static str {
         match self {
             MetricPointV2Value::ScalarPointV2(_) => "ScalarPointV2",
@@ -455,24 +186,20 @@ impl MetricPointV2Value {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        // Union type - try each variant in order until one succeeds
-        let start_pos = decoder.position();
-        if let Ok(v) = ScalarPointV2Output::decode_with_decoder(decoder) {
-            return Ok(MetricPointV2Value::ScalarPointV2(v));
+        let value = decoder.peek_uint8()?;
+        if value == 1 {
+            return Ok(MetricPointV2Value::ScalarPointV2(ScalarPointV2Output::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = HistogramPointV2Output::decode_with_decoder(decoder) {
-            return Ok(MetricPointV2Value::HistogramPointV2(v));
+        if value == 2 {
+            return Ok(MetricPointV2Value::HistogramPointV2(HistogramPointV2Output::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = ExponentialHistogramPointV2Output::decode_with_decoder(decoder) {
-            return Ok(MetricPointV2Value::ExponentialHistogramPointV2(v));
+        if value == 3 {
+            return Ok(MetricPointV2Value::ExponentialHistogramPointV2(ExponentialHistogramPointV2Output::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = SummaryPointV2Output::decode_with_decoder(decoder) {
-            return Ok(MetricPointV2Value::SummaryPointV2(v));
+        if value == 4 {
+            return Ok(MetricPointV2Value::SummaryPointV2(SummaryPointV2Output::decode_with_decoder(decoder)?));
         }
-        Err(binschema_runtime::BinSchemaError::InvalidVariant("no variant matched the input bytes".to_string()))
+        Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {}", value)))
     }
 }
 
@@ -483,6 +210,10 @@ pub enum MetricNumberV2Value {
 }
 
 impl MetricNumberV2Value {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -491,18 +222,13 @@ impl MetricNumberV2Value {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         match self {
-            MetricNumberV2Value::IntegerValueV2(v) => {
-                encoder.write_uint8(1);
-                encoder.write_int64(v.value, Endianness::BigEndian);
-            }
-            MetricNumberV2Value::DoubleValueV2(v) => {
-                encoder.write_uint8(2);
-                encoder.write_float64(v.value, Endianness::BigEndian);
-            }
+            MetricNumberV2Value::IntegerValueV2(v) => v.encode_into(encoder)?,
+            MetricNumberV2Value::DoubleValueV2(v) => v.encode_into(encoder)?,
         }
         Ok(())
     }
 
+    /// The schema's name for the type of this value.
     pub fn type_name(&self) -> &'static str {
         match self {
             MetricNumberV2Value::IntegerValueV2(_) => "IntegerValueV2",
@@ -516,16 +242,14 @@ impl MetricNumberV2Value {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        // Union type - try each variant in order until one succeeds
-        let start_pos = decoder.position();
-        if let Ok(v) = IntegerValueV2Output::decode_with_decoder(decoder) {
-            return Ok(MetricNumberV2Value::IntegerValueV2(v));
+        let value = decoder.peek_uint8()?;
+        if value == 1 {
+            return Ok(MetricNumberV2Value::IntegerValueV2(IntegerValueV2Output::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = DoubleValueV2Output::decode_with_decoder(decoder) {
-            return Ok(MetricNumberV2Value::DoubleValueV2(v));
+        if value == 2 {
+            return Ok(MetricNumberV2Value::DoubleValueV2(DoubleValueV2Output::decode_with_decoder(decoder)?));
         }
-        Err(binschema_runtime::BinSchemaError::InvalidVariant("no variant matched the input bytes".to_string()))
+        Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {}", value)))
     }
 }
 
@@ -536,6 +260,10 @@ pub enum MetricCountV2Value {
 }
 
 impl MetricCountV2Value {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -544,18 +272,13 @@ impl MetricCountV2Value {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         match self {
-            MetricCountV2Value::IntegerCountV2(v) => {
-                encoder.write_uint8(1);
-                encoder.write_uint64(v.value, Endianness::BigEndian);
-            }
-            MetricCountV2Value::FloatCountV2(v) => {
-                encoder.write_uint8(2);
-                encoder.write_float64(v.value, Endianness::BigEndian);
-            }
+            MetricCountV2Value::IntegerCountV2(v) => v.encode_into(encoder)?,
+            MetricCountV2Value::FloatCountV2(v) => v.encode_into(encoder)?,
         }
         Ok(())
     }
 
+    /// The schema's name for the type of this value.
     pub fn type_name(&self) -> &'static str {
         match self {
             MetricCountV2Value::IntegerCountV2(_) => "IntegerCountV2",
@@ -569,16 +292,14 @@ impl MetricCountV2Value {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        // Union type - try each variant in order until one succeeds
-        let start_pos = decoder.position();
-        if let Ok(v) = IntegerCountV2Output::decode_with_decoder(decoder) {
-            return Ok(MetricCountV2Value::IntegerCountV2(v));
+        let value = decoder.peek_uint8()?;
+        if value == 1 {
+            return Ok(MetricCountV2Value::IntegerCountV2(IntegerCountV2Output::decode_with_decoder(decoder)?));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = FloatCountV2Output::decode_with_decoder(decoder) {
-            return Ok(MetricCountV2Value::FloatCountV2(v));
+        if value == 2 {
+            return Ok(MetricCountV2Value::FloatCountV2(FloatCountV2Output::decode_with_decoder(decoder)?));
         }
-        Err(binschema_runtime::BinSchemaError::InvalidVariant("no variant matched the input bytes".to_string()))
+        Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {}", value)))
     }
 }
 
@@ -588,6 +309,10 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -605,9 +330,9 @@ impl Frame {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let msg = FrameMsg::decode_with_decoder(decoder)?;
+        let msg_ = FrameMsg::decode_with_decoder(decoder)?;
         Ok(Self {
-            msg,
+            msg: msg_,
         })
     }
 }
@@ -638,6 +363,10 @@ pub struct HelloOutput {
 pub type Hello = HelloOutput;
 
 impl HelloInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -647,23 +376,17 @@ impl HelloInput {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(1);
         encoder.write_u16_be(self.protocol_version);
-        for item in &self.agent_id {
-            encoder.write_byte(*item);
+        encoder.write_slice(&self.agent_id);
+        encoder.write_length(self.agent_version.chars().count() as u64, 1, Endianness::BigEndian)?;
+        for unit in self.agent_version.chars().map(|c| c as u8) {
+            encoder.write_byte(unit);
         }
-        encoder.write_byte(self.agent_version.chars().count() as u8);
-        let string_bytes: Vec<u8> = self.agent_version.chars().map(|c| c as u8).collect();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_byte(self.hostname.len() as u8);
-        let string_bytes: &[u8] = self.hostname.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.hostname.len() as u64, 1, Endianness::BigEndian)?;
+        encoder.write_slice(self.hostname.as_bytes());
         encoder.write_byte(self.signals);
         encoder.write_u32_be(self.capabilities);
-        encoder.write_u16_be(self.resource_attrs.len() as u16);
-        for item in &self.resource_attrs {
+        encoder.write_length(self.resource_attrs.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.resource_attrs.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -678,43 +401,66 @@ impl HelloOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 1u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 1, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 1u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 1, got ", tag_)));
         }
-        let protocol_version = decoder.read_u16_be()?;
-        let agent_id = decoder.read_bytes_vec(16)?;
+        let protocol_version_ = decoder.read_u16_be()?;
+        let agent_id_ = decoder.read_bytes_vec(16)?;
         let length = decoder.read_byte()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let agent_version: std::string::String = bytes.iter().map(|&b| b as char).collect();
+        let agent_version_: std::string::String = bytes.iter().map(|&b| b as char).collect();
         let length = decoder.read_byte()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let hostname = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
-        let signals = decoder.read_byte()?;
-        let capabilities = decoder.read_u32_be()?;
+        let hostname_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let signals_ = decoder.read_byte()?;
+        let capabilities_ = decoder.read_u32_be()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut resource_attrs = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut resource_attrs_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            resource_attrs.push(item);
+            resource_attrs_.push(item);
         }
         Ok(Self {
-            tag,
-            protocol_version,
-            agent_id,
-            agent_version,
-            hostname,
-            signals,
-            capabilities,
-            resource_attrs,
+            tag: tag_,
+            protocol_version: protocol_version_,
+            agent_id: agent_id_,
+            agent_version: agent_version_,
+            hostname: hostname_,
+            signals: signals_,
+            capabilities: capabilities_,
+            resource_attrs: resource_attrs_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        HelloInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        HelloInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(1);
+        encoder.write_u16_be(self.protocol_version);
+        encoder.write_slice(&self.agent_id);
+        encoder.write_length(self.agent_version.chars().count() as u64, 1, Endianness::BigEndian)?;
+        for unit in self.agent_version.chars().map(|c| c as u8) {
+            encoder.write_byte(unit);
+        }
+        encoder.write_length(self.hostname.len() as u64, 1, Endianness::BigEndian)?;
+        encoder.write_slice(self.hostname.as_bytes());
+        encoder.write_byte(self.signals);
+        encoder.write_u32_be(self.capabilities);
+        encoder.write_length(self.resource_attrs.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.resource_attrs.iter() {
+            item.encode_into(encoder)?;
+        }
+        Ok(())
     }
+
 }
 
 impl From<HelloOutput> for HelloInput {
@@ -772,6 +518,10 @@ pub struct HelloAckOutput {
 pub type HelloAck = HelloAckOutput;
 
 impl HelloAckInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -781,10 +531,9 @@ impl HelloAckInput {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(2);
         encoder.write_u16_be(self.protocol_version);
-        encoder.write_byte(self.writer_id.chars().count() as u8);
-        let string_bytes: Vec<u8> = self.writer_id.chars().map(|c| c as u8).collect();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
+        encoder.write_length(self.writer_id.chars().count() as u64, 1, Endianness::BigEndian)?;
+        for unit in self.writer_id.chars().map(|c| c as u8) {
+            encoder.write_byte(unit);
         }
         encoder.write_u64_be(self.session_id);
         encoder.write_u32_be(self.capabilities);
@@ -803,36 +552,55 @@ impl HelloAckOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 2u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 2, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 2u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 2, got ", tag_)));
         }
-        let protocol_version = decoder.read_u16_be()?;
+        let protocol_version_ = decoder.read_u16_be()?;
         let length = decoder.read_byte()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let writer_id: std::string::String = bytes.iter().map(|&b| b as char).collect();
-        let session_id = decoder.read_u64_be()?;
-        let capabilities = decoder.read_u32_be()?;
-        let suggested_batch_bytes = decoder.read_u32_be()?;
-        let max_batch_bytes = decoder.read_u32_be()?;
-        let max_inflight_batches = decoder.read_u16_be()?;
+        let writer_id_: std::string::String = bytes.iter().map(|&b| b as char).collect();
+        let session_id_ = decoder.read_u64_be()?;
+        let capabilities_ = decoder.read_u32_be()?;
+        let suggested_batch_bytes_ = decoder.read_u32_be()?;
+        let max_batch_bytes_ = decoder.read_u32_be()?;
+        let max_inflight_batches_ = decoder.read_u16_be()?;
         Ok(Self {
-            tag,
-            protocol_version,
-            writer_id,
-            session_id,
-            capabilities,
-            suggested_batch_bytes,
-            max_batch_bytes,
-            max_inflight_batches,
+            tag: tag_,
+            protocol_version: protocol_version_,
+            writer_id: writer_id_,
+            session_id: session_id_,
+            capabilities: capabilities_,
+            suggested_batch_bytes: suggested_batch_bytes_,
+            max_batch_bytes: max_batch_bytes_,
+            max_inflight_batches: max_inflight_batches_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        HelloAckInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        HelloAckInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(2);
+        encoder.write_u16_be(self.protocol_version);
+        encoder.write_length(self.writer_id.chars().count() as u64, 1, Endianness::BigEndian)?;
+        for unit in self.writer_id.chars().map(|c| c as u8) {
+            encoder.write_byte(unit);
+        }
+        encoder.write_u64_be(self.session_id);
+        encoder.write_u32_be(self.capabilities);
+        encoder.write_u32_be(self.suggested_batch_bytes);
+        encoder.write_u32_be(self.max_batch_bytes);
+        encoder.write_u16_be(self.max_inflight_batches);
+        Ok(())
     }
+
 }
 
 impl From<HelloAckOutput> for HelloAckInput {
@@ -894,6 +662,10 @@ pub struct BatchOutput {
 pub type Batch = BatchOutput;
 
 impl BatchInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -910,10 +682,8 @@ impl BatchInput {
         encoder.write_u32_be(self.record_count);
         encoder.write_byte(self.compression);
         encoder.write_u32_be(self.uncompressed_size);
-        encoder.write_u32_be(self.payload.len() as u32);
-        for item in &self.payload {
-            encoder.write_byte(*item);
-        }
+        encoder.write_length(self.payload.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(&self.payload);
         Ok(())
     }
 
@@ -926,39 +696,58 @@ impl BatchOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 16u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 16, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 16u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 16, got ", tag_)));
         }
-        let session_id = decoder.read_u64_be()?;
-        let batch_id = decoder.read_u64_be()?;
-        let signal = decoder.read_byte()?;
-        let ts_min_unix_nano = decoder.read_u64_be()?;
-        let ts_max_unix_nano = decoder.read_u64_be()?;
-        let record_count = decoder.read_u32_be()?;
-        let compression = decoder.read_byte()?;
-        let uncompressed_size = decoder.read_u32_be()?;
+        let session_id_ = decoder.read_u64_be()?;
+        let batch_id_ = decoder.read_u64_be()?;
+        let signal_ = decoder.read_byte()?;
+        let ts_min_unix_nano_ = decoder.read_u64_be()?;
+        let ts_max_unix_nano_ = decoder.read_u64_be()?;
+        let record_count_ = decoder.read_u32_be()?;
+        let compression_ = decoder.read_byte()?;
+        let uncompressed_size_ = decoder.read_u32_be()?;
         let length = decoder.read_u32_be()? as usize;
-        let payload = decoder.read_bytes_vec(length)?;
+        let payload_ = decoder.read_bytes_vec(length)?;
         Ok(Self {
-            tag,
-            session_id,
-            batch_id,
-            signal,
-            ts_min_unix_nano,
-            ts_max_unix_nano,
-            record_count,
-            compression,
-            uncompressed_size,
-            payload,
+            tag: tag_,
+            session_id: session_id_,
+            batch_id: batch_id_,
+            signal: signal_,
+            ts_min_unix_nano: ts_min_unix_nano_,
+            ts_max_unix_nano: ts_max_unix_nano_,
+            record_count: record_count_,
+            compression: compression_,
+            uncompressed_size: uncompressed_size_,
+            payload: payload_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        BatchInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        BatchInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(16);
+        encoder.write_u64_be(self.session_id);
+        encoder.write_u64_be(self.batch_id);
+        encoder.write_byte(self.signal);
+        encoder.write_u64_be(self.ts_min_unix_nano);
+        encoder.write_u64_be(self.ts_max_unix_nano);
+        encoder.write_u32_be(self.record_count);
+        encoder.write_byte(self.compression);
+        encoder.write_u32_be(self.uncompressed_size);
+        encoder.write_length(self.payload.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(&self.payload);
+        Ok(())
     }
+
 }
 
 impl From<BatchOutput> for BatchInput {
@@ -1018,6 +807,10 @@ pub struct BatchAckOutput {
 pub type BatchAck = BatchAckOutput;
 
 impl BatchAckInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1031,11 +824,8 @@ impl BatchAckInput {
         encoder.write_byte(self.status);
         encoder.write_u32_be(self.retry_after_ms);
         encoder.write_u16_be(self.reason_code);
-        encoder.write_u16_be(self.message.len() as u16);
-        let string_bytes: &[u8] = self.message.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.message.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.message.as_bytes());
         Ok(())
     }
 
@@ -1048,34 +838,50 @@ impl BatchAckOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 17u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 17, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 17u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 17, got ", tag_)));
         }
-        let session_id = decoder.read_u64_be()?;
-        let batch_id = decoder.read_u64_be()?;
-        let status = decoder.read_byte()?;
-        let retry_after_ms = decoder.read_u32_be()?;
-        let reason_code = decoder.read_u16_be()?;
+        let session_id_ = decoder.read_u64_be()?;
+        let batch_id_ = decoder.read_u64_be()?;
+        let status_ = decoder.read_byte()?;
+        let retry_after_ms_ = decoder.read_u32_be()?;
+        let reason_code_ = decoder.read_u16_be()?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let message = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let message_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         Ok(Self {
-            tag,
-            session_id,
-            batch_id,
-            status,
-            retry_after_ms,
-            reason_code,
-            message,
+            tag: tag_,
+            session_id: session_id_,
+            batch_id: batch_id_,
+            status: status_,
+            retry_after_ms: retry_after_ms_,
+            reason_code: reason_code_,
+            message: message_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        BatchAckInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        BatchAckInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(17);
+        encoder.write_u64_be(self.session_id);
+        encoder.write_u64_be(self.batch_id);
+        encoder.write_byte(self.status);
+        encoder.write_u32_be(self.retry_after_ms);
+        encoder.write_u16_be(self.reason_code);
+        encoder.write_length(self.message.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.message.as_bytes());
+        Ok(())
     }
+
 }
 
 impl From<BatchAckOutput> for BatchAckInput {
@@ -1127,6 +933,10 @@ pub struct FlowControlOutput {
 pub type FlowControl = FlowControlOutput;
 
 impl FlowControlInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1152,30 +962,44 @@ impl FlowControlOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 32u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 32, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 32u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 32, got ", tag_)));
         }
-        let session_id = decoder.read_u64_be()?;
-        let signal = decoder.read_byte()?;
-        let max_bytes_per_sec = decoder.read_u32_be()?;
-        let max_batches_inflight = decoder.read_u16_be()?;
-        let valid_for_ms = decoder.read_u32_be()?;
+        let session_id_ = decoder.read_u64_be()?;
+        let signal_ = decoder.read_byte()?;
+        let max_bytes_per_sec_ = decoder.read_u32_be()?;
+        let max_batches_inflight_ = decoder.read_u16_be()?;
+        let valid_for_ms_ = decoder.read_u32_be()?;
         Ok(Self {
-            tag,
-            session_id,
-            signal,
-            max_bytes_per_sec,
-            max_batches_inflight,
-            valid_for_ms,
+            tag: tag_,
+            session_id: session_id_,
+            signal: signal_,
+            max_bytes_per_sec: max_bytes_per_sec_,
+            max_batches_inflight: max_batches_inflight_,
+            valid_for_ms: valid_for_ms_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        FlowControlInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        FlowControlInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(32);
+        encoder.write_u64_be(self.session_id);
+        encoder.write_byte(self.signal);
+        encoder.write_u32_be(self.max_bytes_per_sec);
+        encoder.write_u16_be(self.max_batches_inflight);
+        encoder.write_u32_be(self.valid_for_ms);
+        Ok(())
     }
+
 }
 
 impl From<FlowControlOutput> for FlowControlInput {
@@ -1221,6 +1045,10 @@ pub struct AgentStatusOutput {
 pub type AgentStatus = AgentStatusOutput;
 
 impl AgentStatusInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1231,11 +1059,8 @@ impl AgentStatusInput {
         encoder.write_byte(33);
         encoder.write_u64_be(self.session_id);
         encoder.write_u64_be(self.sequence);
-        encoder.write_u32_be(self.snapshot_json.len() as u32);
-        let string_bytes: &[u8] = self.snapshot_json.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.snapshot_json.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(self.snapshot_json.as_bytes());
         Ok(())
     }
 
@@ -1248,28 +1073,41 @@ impl AgentStatusOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 33u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 33, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 33u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 33, got ", tag_)));
         }
-        let session_id = decoder.read_u64_be()?;
-        let sequence = decoder.read_u64_be()?;
+        let session_id_ = decoder.read_u64_be()?;
+        let sequence_ = decoder.read_u64_be()?;
         let length = decoder.read_u32_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let snapshot_json = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let snapshot_json_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         Ok(Self {
-            tag,
-            session_id,
-            sequence,
-            snapshot_json,
+            tag: tag_,
+            session_id: session_id_,
+            sequence: sequence_,
+            snapshot_json: snapshot_json_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        AgentStatusInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        AgentStatusInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(33);
+        encoder.write_u64_be(self.session_id);
+        encoder.write_u64_be(self.sequence);
+        encoder.write_length(self.snapshot_json.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(self.snapshot_json.as_bytes());
+        Ok(())
     }
+
 }
 
 impl From<AgentStatusOutput> for AgentStatusInput {
@@ -1307,6 +1145,10 @@ pub struct PingOutput {
 pub type Ping = PingOutput;
 
 impl PingInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1328,22 +1170,32 @@ impl PingOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 48u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 48, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 48u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 48, got ", tag_)));
         }
-        let nonce = decoder.read_u64_be()?;
+        let nonce_ = decoder.read_u64_be()?;
         Ok(Self {
-            tag,
-            nonce,
+            tag: tag_,
+            nonce: nonce_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        PingInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        PingInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(48);
+        encoder.write_u64_be(self.nonce);
+        Ok(())
     }
+
 }
 
 impl From<PingOutput> for PingInput {
@@ -1377,6 +1229,10 @@ pub struct PongOutput {
 pub type Pong = PongOutput;
 
 impl PongInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1398,22 +1254,32 @@ impl PongOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 49u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 49, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 49u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 49, got ", tag_)));
         }
-        let nonce = decoder.read_u64_be()?;
+        let nonce_ = decoder.read_u64_be()?;
         Ok(Self {
-            tag,
-            nonce,
+            tag: tag_,
+            nonce: nonce_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        PongInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        PongInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(49);
+        encoder.write_u64_be(self.nonce);
+        Ok(())
     }
+
 }
 
 impl From<PongOutput> for PongInput {
@@ -1449,6 +1315,10 @@ pub struct GoodbyeOutput {
 pub type Goodbye = GoodbyeOutput;
 
 impl GoodbyeInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1458,11 +1328,8 @@ impl GoodbyeInput {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(64);
         encoder.write_u16_be(self.reason_code);
-        encoder.write_u16_be(self.message.len() as u16);
-        let string_bytes: &[u8] = self.message.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.message.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.message.as_bytes());
         Ok(())
     }
 
@@ -1475,26 +1342,38 @@ impl GoodbyeOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 64u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 64, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 64u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 64, got ", tag_)));
         }
-        let reason_code = decoder.read_u16_be()?;
+        let reason_code_ = decoder.read_u16_be()?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let message = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let message_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         Ok(Self {
-            tag,
-            reason_code,
-            message,
+            tag: tag_,
+            reason_code: reason_code_,
+            message: message_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        GoodbyeInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        GoodbyeInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(64);
+        encoder.write_u16_be(self.reason_code);
+        encoder.write_length(self.message.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.message.as_bytes());
+        Ok(())
     }
+
 }
 
 impl From<GoodbyeOutput> for GoodbyeInput {
@@ -1532,6 +1411,10 @@ pub struct ErrorOutput {
 pub type Error = ErrorOutput;
 
 impl ErrorInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1541,11 +1424,8 @@ impl ErrorInput {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(240);
         encoder.write_u16_be(self.code);
-        encoder.write_u16_be(self.message.len() as u16);
-        let string_bytes: &[u8] = self.message.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.message.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.message.as_bytes());
         Ok(())
     }
 
@@ -1558,26 +1438,38 @@ impl ErrorOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 240u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 240, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 240u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 240, got ", tag_)));
         }
-        let code = decoder.read_u16_be()?;
+        let code_ = decoder.read_u16_be()?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let message = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let message_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         Ok(Self {
-            tag,
-            code,
-            message,
+            tag: tag_,
+            code: code_,
+            message: message_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        ErrorInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        ErrorInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(240);
+        encoder.write_u16_be(self.code);
+        encoder.write_length(self.message.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.message.as_bytes());
+        Ok(())
     }
+
 }
 
 impl From<ErrorOutput> for ErrorInput {
@@ -1615,6 +1507,10 @@ pub struct SubscribeOutput {
 pub type Subscribe = SubscribeOutput;
 
 impl SubscribeInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1624,8 +1520,8 @@ impl SubscribeInput {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(80);
         encoder.write_byte(self.signal);
-        encoder.write_u16_be(self.matchers.len() as u16);
-        for item in &self.matchers {
+        encoder.write_length(self.matchers.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.matchers.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -1640,29 +1536,43 @@ impl SubscribeOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 80u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 80, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 80u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 80, got ", tag_)));
         }
-        let signal = decoder.read_byte()?;
+        let signal_ = decoder.read_byte()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut matchers = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut matchers_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 2));
         for _ in 0..length {
             let item = MatcherSpec::decode_with_decoder(decoder)?;
-            matchers.push(item);
+            matchers_.push(item);
         }
         Ok(Self {
-            tag,
-            signal,
-            matchers,
+            tag: tag_,
+            signal: signal_,
+            matchers: matchers_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        SubscribeInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        SubscribeInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(80);
+        encoder.write_byte(self.signal);
+        encoder.write_length(self.matchers.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.matchers.iter() {
+            item.encode_into(encoder)?;
+        }
+        Ok(())
     }
+
 }
 
 impl From<SubscribeOutput> for SubscribeInput {
@@ -1690,6 +1600,10 @@ pub struct MatcherSpec {
 }
 
 impl MatcherSpec {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1697,11 +1611,8 @@ impl MatcherSpec {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        encoder.write_u16_be(self.spec.len() as u16);
-        let string_bytes: &[u8] = self.spec.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.spec.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.spec.as_bytes());
         Ok(())
     }
 
@@ -1713,9 +1624,9 @@ impl MatcherSpec {
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let spec = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let spec_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         Ok(Self {
-            spec,
+            spec: spec_,
         })
     }
 }
@@ -1744,6 +1655,10 @@ pub struct TailRecordOutput {
 pub type TailRecord = TailRecordOutput;
 
 impl TailRecordInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1755,17 +1670,14 @@ impl TailRecordInput {
         encoder.write_byte(self.signal);
         encoder.write_u64_be(self.ts_unix_nano);
         encoder.write_byte(self.severity);
-        encoder.write_u16_be(self.labels.len() as u16);
-        for item in &self.labels {
+        encoder.write_length(self.labels.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.labels.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u32_be(self.body.len() as u32);
-        let string_bytes: &[u8] = self.body.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_u16_be(self.attributes.len() as u16);
-        for item in &self.attributes {
+        encoder.write_length(self.body.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(self.body.as_bytes());
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -1780,44 +1692,66 @@ impl TailRecordOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 81u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 81, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 81u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 81, got ", tag_)));
         }
-        let signal = decoder.read_byte()?;
-        let ts_unix_nano = decoder.read_u64_be()?;
-        let severity = decoder.read_byte()?;
+        let signal_ = decoder.read_byte()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
+        let severity_ = decoder.read_byte()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut labels = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut labels_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            labels.push(item);
+            labels_.push(item);
         }
         let length = decoder.read_u32_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let body = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let body_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_u16_be()? as usize;
-        let mut attributes = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut attributes_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            attributes.push(item);
+            attributes_.push(item);
         }
         Ok(Self {
-            tag,
-            signal,
-            ts_unix_nano,
-            severity,
-            labels,
-            body,
-            attributes,
+            tag: tag_,
+            signal: signal_,
+            ts_unix_nano: ts_unix_nano_,
+            severity: severity_,
+            labels: labels_,
+            body: body_,
+            attributes: attributes_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        TailRecordInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        TailRecordInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(81);
+        encoder.write_byte(self.signal);
+        encoder.write_u64_be(self.ts_unix_nano);
+        encoder.write_byte(self.severity);
+        encoder.write_length(self.labels.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.labels.iter() {
+            item.encode_into(encoder)?;
+        }
+        encoder.write_length(self.body.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(self.body.as_bytes());
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
+            item.encode_into(encoder)?;
+        }
+        Ok(())
     }
+
 }
 
 impl From<TailRecordOutput> for TailRecordInput {
@@ -1871,6 +1805,10 @@ pub struct TailSampleOutput {
 pub type TailSample = TailSampleOutput;
 
 impl TailSampleInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1884,8 +1822,8 @@ impl TailSampleInput {
         encoder.write_byte(self.metric_type);
         encoder.write_u64_be(self.series_fingerprint);
         encoder.write_u64_be((self.value).to_bits());
-        encoder.write_u16_be(self.labels.len() as u16);
-        for item in &self.labels {
+        encoder.write_length(self.labels.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.labels.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -1900,37 +1838,55 @@ impl TailSampleOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 84u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 84, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 84u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 84, got ", tag_)));
         }
-        let signal = decoder.read_byte()?;
-        let ts_unix_nano = decoder.read_u64_be()?;
-        let metric_type = decoder.read_byte()?;
-        let series_fingerprint = decoder.read_u64_be()?;
-        let value = f64::from_bits(decoder.read_u64_be()?);
+        let signal_ = decoder.read_byte()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
+        let metric_type_ = decoder.read_byte()?;
+        let series_fingerprint_ = decoder.read_u64_be()?;
+        let value_ = f64::from_bits(decoder.read_u64_be()?);
         let length = decoder.read_u16_be()? as usize;
-        let mut labels = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut labels_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            labels.push(item);
+            labels_.push(item);
         }
         Ok(Self {
-            tag,
-            signal,
-            ts_unix_nano,
-            metric_type,
-            series_fingerprint,
-            value,
-            labels,
+            tag: tag_,
+            signal: signal_,
+            ts_unix_nano: ts_unix_nano_,
+            metric_type: metric_type_,
+            series_fingerprint: series_fingerprint_,
+            value: value_,
+            labels: labels_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        TailSampleInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        TailSampleInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(84);
+        encoder.write_byte(self.signal);
+        encoder.write_u64_be(self.ts_unix_nano);
+        encoder.write_byte(self.metric_type);
+        encoder.write_u64_be(self.series_fingerprint);
+        encoder.write_u64_be((self.value).to_bits());
+        encoder.write_length(self.labels.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.labels.iter() {
+            item.encode_into(encoder)?;
+        }
+        Ok(())
     }
+
 }
 
 impl From<TailSampleOutput> for TailSampleInput {
@@ -1982,6 +1938,10 @@ pub struct TailMetricPointV2Output {
 pub type TailMetricPointV2 = TailMetricPointV2Output;
 
 impl TailMetricPointV2Input {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -1992,8 +1952,8 @@ impl TailMetricPointV2Input {
         encoder.write_byte(85);
         encoder.write_byte(self.signal);
         encoder.write_u64_be(self.series_fingerprint);
-        encoder.write_u16_be(self.labels.len() as u16);
-        for item in &self.labels {
+        encoder.write_length(self.labels.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.labels.iter() {
             item.encode_into(encoder)?;
         }
         self.descriptor.encode_into(encoder)?;
@@ -2010,35 +1970,52 @@ impl TailMetricPointV2Output {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 85u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 85, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 85u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 85, got ", tag_)));
         }
-        let signal = decoder.read_byte()?;
-        let series_fingerprint = decoder.read_u64_be()?;
+        let signal_ = decoder.read_byte()?;
+        let series_fingerprint_ = decoder.read_u64_be()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut labels = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut labels_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            labels.push(item);
+            labels_.push(item);
         }
-        let descriptor = MetricDescriptorV2::decode_with_decoder(decoder)?;
-        let point = MetricPointV2::decode_with_decoder(decoder)?;
+        let descriptor_ = MetricDescriptorV2::decode_with_decoder(decoder)?;
+        let point_ = MetricPointV2::decode_with_decoder(decoder)?;
         Ok(Self {
-            tag,
-            signal,
-            series_fingerprint,
-            labels,
-            descriptor,
-            point,
+            tag: tag_,
+            signal: signal_,
+            series_fingerprint: series_fingerprint_,
+            labels: labels_,
+            descriptor: descriptor_,
+            point: point_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        TailMetricPointV2Input::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        TailMetricPointV2Input::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(85);
+        encoder.write_byte(self.signal);
+        encoder.write_u64_be(self.series_fingerprint);
+        encoder.write_length(self.labels.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.labels.iter() {
+            item.encode_into(encoder)?;
+        }
+        self.descriptor.encode_into(encoder)?;
+        self.point.encode_into(encoder)?;
+        Ok(())
     }
+
 }
 
 impl From<TailMetricPointV2Output> for TailMetricPointV2Input {
@@ -2088,6 +2065,10 @@ pub struct LiveQueryOutput {
 pub type LiveQuery = LiveQueryOutput;
 
 impl LiveQueryInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2097,17 +2078,14 @@ impl LiveQueryInput {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(82);
         encoder.write_byte(self.signal);
-        encoder.write_u16_be(self.matchers.len() as u16);
-        for item in &self.matchers {
+        encoder.write_length(self.matchers.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.matchers.iter() {
             item.encode_into(encoder)?;
         }
         encoder.write_u64_be(self.ts_min_unix_nano);
         encoder.write_u64_be(self.ts_max_unix_nano);
-        encoder.write_u32_be(self.body_contains.len() as u32);
-        let string_bytes: &[u8] = self.body_contains.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.body_contains.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(self.body_contains.as_bytes());
         Ok(())
     }
 
@@ -2120,37 +2098,55 @@ impl LiveQueryOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 82u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 82, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 82u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 82, got ", tag_)));
         }
-        let signal = decoder.read_byte()?;
+        let signal_ = decoder.read_byte()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut matchers = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut matchers_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 2));
         for _ in 0..length {
             let item = MatcherSpec::decode_with_decoder(decoder)?;
-            matchers.push(item);
+            matchers_.push(item);
         }
-        let ts_min_unix_nano = decoder.read_u64_be()?;
-        let ts_max_unix_nano = decoder.read_u64_be()?;
+        let ts_min_unix_nano_ = decoder.read_u64_be()?;
+        let ts_max_unix_nano_ = decoder.read_u64_be()?;
         let length = decoder.read_u32_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let body_contains = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let body_contains_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         Ok(Self {
-            tag,
-            signal,
-            matchers,
-            ts_min_unix_nano,
-            ts_max_unix_nano,
-            body_contains,
+            tag: tag_,
+            signal: signal_,
+            matchers: matchers_,
+            ts_min_unix_nano: ts_min_unix_nano_,
+            ts_max_unix_nano: ts_max_unix_nano_,
+            body_contains: body_contains_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        LiveQueryInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        LiveQueryInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(82);
+        encoder.write_byte(self.signal);
+        encoder.write_length(self.matchers.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.matchers.iter() {
+            item.encode_into(encoder)?;
+        }
+        encoder.write_u64_be(self.ts_min_unix_nano);
+        encoder.write_u64_be(self.ts_max_unix_nano);
+        encoder.write_length(self.body_contains.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(self.body_contains.as_bytes());
+        Ok(())
     }
+
 }
 
 impl From<LiveQueryOutput> for LiveQueryInput {
@@ -2194,6 +2190,10 @@ pub struct LiveBatchOutput {
 pub type LiveBatch = LiveBatchOutput;
 
 impl LiveBatchInput {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2202,11 +2202,9 @@ impl LiveBatchInput {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_byte(83);
-        for item in &self.writer_uuid {
-            encoder.write_byte(*item);
-        }
-        encoder.write_u32_be(self.records.len() as u32);
-        for item in &self.records {
+        encoder.write_slice(&self.writer_uuid);
+        encoder.write_length(self.records.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.records.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -2221,29 +2219,43 @@ impl LiveBatchOutput {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 83u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 83, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 83u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 83, got ", tag_)));
         }
-        let writer_uuid = decoder.read_bytes_vec(16)?;
+        let writer_uuid_ = decoder.read_bytes_vec(16)?;
         let length = decoder.read_u32_be()? as usize;
-        let mut records = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut records_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 29));
         for _ in 0..length {
             let item = LiveRecord::decode_with_decoder(decoder)?;
-            records.push(item);
+            records_.push(item);
         }
         Ok(Self {
-            tag,
-            writer_uuid,
-            records,
+            tag: tag_,
+            writer_uuid: writer_uuid_,
+            records: records_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        LiveBatchInput::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        LiveBatchInput::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(83);
+        encoder.write_slice(&self.writer_uuid);
+        encoder.write_length(self.records.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.records.iter() {
+            item.encode_into(encoder)?;
+        }
+        Ok(())
     }
+
 }
 
 impl From<LiveBatchOutput> for LiveBatchInput {
@@ -2277,6 +2289,10 @@ pub struct LiveRecord {
 }
 
 impl LiveRecord {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2288,17 +2304,14 @@ impl LiveRecord {
         encoder.write_u64_be(self.wal_seg);
         encoder.write_u64_be(self.ts_unix_nano);
         encoder.write_byte(self.severity);
-        encoder.write_u16_be(self.labels.len() as u16);
-        for item in &self.labels {
+        encoder.write_length(self.labels.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.labels.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u32_be(self.body.len() as u32);
-        let string_bytes: &[u8] = self.body.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_u16_be(self.attributes.len() as u16);
-        for item in &self.attributes {
+        encoder.write_length(self.body.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(self.body.as_bytes());
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -2310,33 +2323,33 @@ impl LiveRecord {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let wal_shard = decoder.read_u32_be()?;
-        let wal_seg = decoder.read_u64_be()?;
-        let ts_unix_nano = decoder.read_u64_be()?;
-        let severity = decoder.read_byte()?;
+        let wal_shard_ = decoder.read_u32_be()?;
+        let wal_seg_ = decoder.read_u64_be()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
+        let severity_ = decoder.read_byte()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut labels = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut labels_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            labels.push(item);
+            labels_.push(item);
         }
         let length = decoder.read_u32_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let body = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let body_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_u16_be()? as usize;
-        let mut attributes = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut attributes_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            attributes.push(item);
+            attributes_.push(item);
         }
         Ok(Self {
-            wal_shard,
-            wal_seg,
-            ts_unix_nano,
-            severity,
-            labels,
-            body,
-            attributes,
+            wal_shard: wal_shard_,
+            wal_seg: wal_seg_,
+            ts_unix_nano: ts_unix_nano_,
+            severity: severity_,
+            labels: labels_,
+            body: body_,
+            attributes: attributes_,
         })
     }
 }
@@ -2348,6 +2361,10 @@ pub struct LabelPair {
 }
 
 impl LabelPair {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2355,16 +2372,10 @@ impl LabelPair {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        encoder.write_byte(self.key.len() as u8);
-        let string_bytes: &[u8] = self.key.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_u16_be(self.value.len() as u16);
-        let string_bytes: &[u8] = self.value.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.key.len() as u64, 1, Endianness::BigEndian)?;
+        encoder.write_slice(self.key.as_bytes());
+        encoder.write_length(self.value.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.value.as_bytes());
         Ok(())
     }
 
@@ -2376,13 +2387,13 @@ impl LabelPair {
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
         let length = decoder.read_byte()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let key = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let key_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let value = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let value_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         Ok(Self {
-            key,
-            value,
+            key: key_,
+            value: value_,
         })
     }
 }
@@ -2394,6 +2405,10 @@ pub struct MetricsBatch {
 }
 
 impl MetricsBatch {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2401,12 +2416,12 @@ impl MetricsBatch {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        encoder.write_u32_be(self.series.len() as u32);
-        for item in &self.series {
+        encoder.write_length(self.series.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.series.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u32_be(self.samples.len() as u32);
-        for item in &self.samples {
+        encoder.write_length(self.samples.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.samples.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -2419,20 +2434,20 @@ impl MetricsBatch {
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
         let length = decoder.read_u32_be()? as usize;
-        let mut series = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut series_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 11));
         for _ in 0..length {
             let item = SeriesDictEntry::decode_with_decoder(decoder)?;
-            series.push(item);
+            series_.push(item);
         }
         let length = decoder.read_u32_be()? as usize;
-        let mut samples = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut samples_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 24));
         for _ in 0..length {
             let item = MetricSample::decode_with_decoder(decoder)?;
-            samples.push(item);
+            samples_.push(item);
         }
         Ok(Self {
-            series,
-            samples,
+            series: series_,
+            samples: samples_,
         })
     }
 }
@@ -2445,6 +2460,10 @@ pub struct SeriesDictEntry {
 }
 
 impl SeriesDictEntry {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2454,8 +2473,8 @@ impl SeriesDictEntry {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u64_be(self.fingerprint);
         encoder.write_byte(self.metric_type);
-        encoder.write_u16_be(self.labels.len() as u16);
-        for item in &self.labels {
+        encoder.write_length(self.labels.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.labels.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -2467,18 +2486,18 @@ impl SeriesDictEntry {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let fingerprint = decoder.read_u64_be()?;
-        let metric_type = decoder.read_byte()?;
+        let fingerprint_ = decoder.read_u64_be()?;
+        let metric_type_ = decoder.read_byte()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut labels = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut labels_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            labels.push(item);
+            labels_.push(item);
         }
         Ok(Self {
-            fingerprint,
-            metric_type,
-            labels,
+            fingerprint: fingerprint_,
+            metric_type: metric_type_,
+            labels: labels_,
         })
     }
 }
@@ -2491,6 +2510,10 @@ pub struct MetricSample {
 }
 
 impl MetricSample {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2510,13 +2533,13 @@ impl MetricSample {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let fingerprint = decoder.read_u64_be()?;
-        let ts_unix_nano = decoder.read_u64_be()?;
-        let value = f64::from_bits(decoder.read_u64_be()?);
+        let fingerprint_ = decoder.read_u64_be()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
+        let value_ = f64::from_bits(decoder.read_u64_be()?);
         Ok(Self {
-            fingerprint,
-            ts_unix_nano,
-            value,
+            fingerprint: fingerprint_,
+            ts_unix_nano: ts_unix_nano_,
+            value: value_,
         })
     }
 }
@@ -2527,6 +2550,10 @@ pub struct LogsBatch {
 }
 
 impl LogsBatch {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2534,8 +2561,8 @@ impl LogsBatch {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        encoder.write_u32_be(self.streams.len() as u32);
-        for item in &self.streams {
+        encoder.write_length(self.streams.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.streams.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -2548,13 +2575,13 @@ impl LogsBatch {
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
         let length = decoder.read_u32_be()? as usize;
-        let mut streams = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut streams_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 14));
         for _ in 0..length {
             let item = LogStream::decode_with_decoder(decoder)?;
-            streams.push(item);
+            streams_.push(item);
         }
         Ok(Self {
-            streams,
+            streams: streams_,
         })
     }
 }
@@ -2574,6 +2601,10 @@ pub struct LogsBatchV2Output {
 pub type LogsBatchV2 = LogsBatchV2Output;
 
 impl LogsBatchV2Input {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2583,8 +2614,8 @@ impl LogsBatchV2Input {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u32_be(1397502464);
         encoder.write_u16_be(1);
-        encoder.write_u32_be(self.records.len() as u32);
-        for item in &self.records {
+        encoder.write_length(self.records.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.records.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -2599,32 +2630,46 @@ impl LogsBatchV2Output {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let magic = decoder.read_u32_be()?;
-        if magic != 1397502464u32 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 1397502464, got {}", magic)));
+        let magic_ = decoder.read_u32_be()?;
+        if magic_ != 1397502464u32 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'magic': expected the constant 1397502464, got ", magic_)));
         }
-        let raw_version = decoder.read_u16_be()?;
-        if raw_version != 1u16 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 1, got {}", raw_version)));
+        let raw_version_ = decoder.read_u16_be()?;
+        if raw_version_ != 1u16 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'raw_version': expected the constant 1, got ", raw_version_)));
         }
         let length = decoder.read_u32_be()? as usize;
-        let mut records = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut records_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 4));
         for _ in 0..length {
             let item = OpaqueLogRecordV2::decode_with_decoder(decoder)?;
-            records.push(item);
+            records_.push(item);
         }
         Ok(Self {
-            magic,
-            raw_version,
-            records,
+            magic: magic_,
+            raw_version: raw_version_,
+            records: records_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        LogsBatchV2Input::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        LogsBatchV2Input::from(self.clone()).encode_into(encoder)
+        encoder.write_u32_be(1397502464);
+        encoder.write_u16_be(1);
+        encoder.write_length(self.records.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.records.iter() {
+            item.encode_into(encoder)?;
+        }
+        Ok(())
     }
+
 }
 
 impl From<LogsBatchV2Output> for LogsBatchV2Input {
@@ -2651,6 +2696,10 @@ pub struct OpaqueLogRecordV2 {
 }
 
 impl OpaqueLogRecordV2 {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2658,10 +2707,8 @@ impl OpaqueLogRecordV2 {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        encoder.write_u32_be(self.value.len() as u32);
-        for item in &self.value {
-            encoder.write_byte(*item);
-        }
+        encoder.write_length(self.value.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(&self.value);
         Ok(())
     }
 
@@ -2672,9 +2719,9 @@ impl OpaqueLogRecordV2 {
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
         let length = decoder.read_u32_be()? as usize;
-        let value = decoder.read_bytes_vec(length)?;
+        let value_ = decoder.read_bytes_vec(length)?;
         Ok(Self {
-            value,
+            value: value_,
         })
     }
 }
@@ -2687,6 +2734,10 @@ pub struct LogStream {
 }
 
 impl LogStream {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2695,12 +2746,12 @@ impl LogStream {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u64_be(self.fingerprint);
-        encoder.write_u16_be(self.labels.len() as u16);
-        for item in &self.labels {
+        encoder.write_length(self.labels.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.labels.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u32_be(self.entries.len() as u32);
-        for item in &self.entries {
+        encoder.write_length(self.entries.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.entries.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -2712,23 +2763,23 @@ impl LogStream {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let fingerprint = decoder.read_u64_be()?;
+        let fingerprint_ = decoder.read_u64_be()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut labels = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut labels_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            labels.push(item);
+            labels_.push(item);
         }
         let length = decoder.read_u32_be()? as usize;
-        let mut entries = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut entries_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 15));
         for _ in 0..length {
             let item = LogEntry::decode_with_decoder(decoder)?;
-            entries.push(item);
+            entries_.push(item);
         }
         Ok(Self {
-            fingerprint,
-            labels,
-            entries,
+            fingerprint: fingerprint_,
+            labels: labels_,
+            entries: entries_,
         })
     }
 }
@@ -2742,6 +2793,10 @@ pub struct LogEntry {
 }
 
 impl LogEntry {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2751,13 +2806,10 @@ impl LogEntry {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u64_be(self.ts_unix_nano);
         encoder.write_byte(self.severity);
-        encoder.write_u32_be(self.body.len() as u32);
-        let string_bytes: &[u8] = self.body.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_u16_be(self.attributes.len() as u16);
-        for item in &self.attributes {
+        encoder.write_length(self.body.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(self.body.as_bytes());
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -2769,22 +2821,22 @@ impl LogEntry {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let ts_unix_nano = decoder.read_u64_be()?;
-        let severity = decoder.read_byte()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
+        let severity_ = decoder.read_byte()?;
         let length = decoder.read_u32_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let body = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let body_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_u16_be()? as usize;
-        let mut attributes = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut attributes_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            attributes.push(item);
+            attributes_.push(item);
         }
         Ok(Self {
-            ts_unix_nano,
-            severity,
-            body,
-            attributes,
+            ts_unix_nano: ts_unix_nano_,
+            severity: severity_,
+            body: body_,
+            attributes: attributes_,
         })
     }
 }
@@ -2797,6 +2849,10 @@ pub struct TracesBatch {
 }
 
 impl TracesBatch {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2804,16 +2860,16 @@ impl TracesBatch {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        encoder.write_u16_be(self.resources.len() as u16);
-        for item in &self.resources {
+        encoder.write_length(self.resources.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.resources.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u16_be(self.scopes.len() as u16);
-        for item in &self.scopes {
+        encoder.write_length(self.scopes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.scopes.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u32_be(self.spans.len() as u32);
-        for item in &self.spans {
+        encoder.write_length(self.spans.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.spans.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -2826,27 +2882,27 @@ impl TracesBatch {
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
         let length = decoder.read_u16_be()? as usize;
-        let mut resources = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut resources_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 2));
         for _ in 0..length {
             let item = ResourceEntry::decode_with_decoder(decoder)?;
-            resources.push(item);
+            resources_.push(item);
         }
         let length = decoder.read_u16_be()? as usize;
-        let mut scopes = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut scopes_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 2));
         for _ in 0..length {
             let item = ScopeEntry::decode_with_decoder(decoder)?;
-            scopes.push(item);
+            scopes_.push(item);
         }
         let length = decoder.read_u32_be()? as usize;
-        let mut spans = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut spans_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 56));
         for _ in 0..length {
             let item = Span::decode_with_decoder(decoder)?;
-            spans.push(item);
+            spans_.push(item);
         }
         Ok(Self {
-            resources,
-            scopes,
-            spans,
+            resources: resources_,
+            scopes: scopes_,
+            spans: spans_,
         })
     }
 }
@@ -2857,6 +2913,10 @@ pub struct ResourceEntry {
 }
 
 impl ResourceEntry {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2864,8 +2924,8 @@ impl ResourceEntry {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        encoder.write_u16_be(self.labels.len() as u16);
-        for item in &self.labels {
+        encoder.write_length(self.labels.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.labels.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -2878,13 +2938,13 @@ impl ResourceEntry {
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
         let length = decoder.read_u16_be()? as usize;
-        let mut labels = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut labels_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            labels.push(item);
+            labels_.push(item);
         }
         Ok(Self {
-            labels,
+            labels: labels_,
         })
     }
 }
@@ -2896,6 +2956,10 @@ pub struct ScopeEntry {
 }
 
 impl ScopeEntry {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2903,15 +2967,11 @@ impl ScopeEntry {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        encoder.write_byte(self.name.len() as u8);
-        let string_bytes: &[u8] = self.name.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_byte(self.version.chars().count() as u8);
-        let string_bytes: Vec<u8> = self.version.chars().map(|c| c as u8).collect();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
+        encoder.write_length(self.name.len() as u64, 1, Endianness::BigEndian)?;
+        encoder.write_slice(self.name.as_bytes());
+        encoder.write_length(self.version.chars().count() as u64, 1, Endianness::BigEndian)?;
+        for unit in self.version.chars().map(|c| c as u8) {
+            encoder.write_byte(unit);
         }
         Ok(())
     }
@@ -2924,13 +2984,13 @@ impl ScopeEntry {
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
         let length = decoder.read_byte()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let name = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let name_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_byte()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let version: std::string::String = bytes.iter().map(|&b| b as char).collect();
+        let version_: std::string::String = bytes.iter().map(|&b| b as char).collect();
         Ok(Self {
-            name,
-            version,
+            name: name_,
+            version: version_,
         })
     }
 }
@@ -2954,6 +3014,10 @@ pub struct Span {
 }
 
 impl Span {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -2963,44 +3027,32 @@ impl Span {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u16_be(self.resource_idx);
         encoder.write_u16_be(self.scope_idx);
-        for item in &self.trace_id {
-            encoder.write_byte(*item);
-        }
-        for item in &self.span_id {
-            encoder.write_byte(*item);
-        }
-        if let Some(ref v) = self.parent_span_id {
+        encoder.write_slice(&self.trace_id);
+        encoder.write_slice(&self.span_id);
+        if let Some(value) = &self.parent_span_id {
             encoder.write_uint8(1);
-            for b in v.iter() {
-                encoder.write_byte(*b);
-            }
+            encoder.write_slice(value);
         } else {
             encoder.write_uint8(0);
         }
-        encoder.write_u16_be(self.name.len() as u16);
-        let string_bytes: &[u8] = self.name.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.name.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.name.as_bytes());
         encoder.write_byte(self.kind);
         encoder.write_u64_be(self.start_unix_nano);
         encoder.write_u64_be(self.end_unix_nano);
         encoder.write_byte(self.status_code);
-        encoder.write_u16_be(self.status_message.len() as u16);
-        let string_bytes: &[u8] = self.status_message.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_u16_be(self.attributes.len() as u16);
-        for item in &self.attributes {
+        encoder.write_length(self.status_message.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.status_message.as_bytes());
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u16_be(self.events.len() as u16);
-        for item in &self.events {
+        encoder.write_length(self.events.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.events.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_byte(self.links.len() as u8);
-        for item in &self.links {
+        encoder.write_length(self.links.len() as u64, 1, Endianness::BigEndian)?;
+        for item in self.links.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -3012,61 +3064,64 @@ impl Span {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let resource_idx = decoder.read_u16_be()?;
-        let scope_idx = decoder.read_u16_be()?;
-        let trace_id = decoder.read_bytes_vec(16)?;
-        let span_id = decoder.read_bytes_vec(8)?;
+        let resource_idx_ = decoder.read_u16_be()?;
+        let scope_idx_ = decoder.read_u16_be()?;
+        let trace_id_ = decoder.read_bytes_vec(16)?;
+        let span_id_ = decoder.read_bytes_vec(8)?;
         let has_value = decoder.read_uint8()? != 0;
-        let parent_span_id = if has_value {
-            {
-                Some(decoder.read_bytes_vec(8)?)
+        let parent_span_id_ = if has_value {
+            let mut parent_span_id_ = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let item = decoder.read_uint8()?;
+                parent_span_id_.push(item);
             }
+            Some(parent_span_id_)
         } else {
             None
         };
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let name = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
-        let kind = decoder.read_byte()?;
-        let start_unix_nano = decoder.read_u64_be()?;
-        let end_unix_nano = decoder.read_u64_be()?;
-        let status_code = decoder.read_byte()?;
+        let name_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let kind_ = decoder.read_byte()?;
+        let start_unix_nano_ = decoder.read_u64_be()?;
+        let end_unix_nano_ = decoder.read_u64_be()?;
+        let status_code_ = decoder.read_byte()?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let status_message = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let status_message_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_u16_be()? as usize;
-        let mut attributes = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut attributes_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            attributes.push(item);
+            attributes_.push(item);
         }
         let length = decoder.read_u16_be()? as usize;
-        let mut events = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut events_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 11));
         for _ in 0..length {
             let item = SpanEvent::decode_with_decoder(decoder)?;
-            events.push(item);
+            events_.push(item);
         }
         let length = decoder.read_byte()? as usize;
-        let mut links = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut links_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 25));
         for _ in 0..length {
             let item = SpanLink::decode_with_decoder(decoder)?;
-            links.push(item);
+            links_.push(item);
         }
         Ok(Self {
-            resource_idx,
-            scope_idx,
-            trace_id,
-            span_id,
-            parent_span_id,
-            name,
-            kind,
-            start_unix_nano,
-            end_unix_nano,
-            status_code,
-            status_message,
-            attributes,
-            events,
-            links,
+            resource_idx: resource_idx_,
+            scope_idx: scope_idx_,
+            trace_id: trace_id_,
+            span_id: span_id_,
+            parent_span_id: parent_span_id_,
+            name: name_,
+            kind: kind_,
+            start_unix_nano: start_unix_nano_,
+            end_unix_nano: end_unix_nano_,
+            status_code: status_code_,
+            status_message: status_message_,
+            attributes: attributes_,
+            events: events_,
+            links: links_,
         })
     }
 }
@@ -3079,6 +3134,10 @@ pub struct SpanEvent {
 }
 
 impl SpanEvent {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3087,13 +3146,10 @@ impl SpanEvent {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u64_be(self.ts_unix_nano);
-        encoder.write_u16_be(self.name.len() as u16);
-        let string_bytes: &[u8] = self.name.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_byte(self.attributes.len() as u8);
-        for item in &self.attributes {
+        encoder.write_length(self.name.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.name.as_bytes());
+        encoder.write_length(self.attributes.len() as u64, 1, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -3105,20 +3161,20 @@ impl SpanEvent {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let ts_unix_nano = decoder.read_u64_be()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let name = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let name_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_byte()? as usize;
-        let mut attributes = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut attributes_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            attributes.push(item);
+            attributes_.push(item);
         }
         Ok(Self {
-            ts_unix_nano,
-            name,
-            attributes,
+            ts_unix_nano: ts_unix_nano_,
+            name: name_,
+            attributes: attributes_,
         })
     }
 }
@@ -3131,6 +3187,10 @@ pub struct SpanLink {
 }
 
 impl SpanLink {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3138,14 +3198,10 @@ impl SpanLink {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        for item in &self.trace_id {
-            encoder.write_byte(*item);
-        }
-        for item in &self.span_id {
-            encoder.write_byte(*item);
-        }
-        encoder.write_byte(self.attributes.len() as u8);
-        for item in &self.attributes {
+        encoder.write_slice(&self.trace_id);
+        encoder.write_slice(&self.span_id);
+        encoder.write_length(self.attributes.len() as u64, 1, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -3157,18 +3213,18 @@ impl SpanLink {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let trace_id = decoder.read_bytes_vec(16)?;
-        let span_id = decoder.read_bytes_vec(8)?;
+        let trace_id_ = decoder.read_bytes_vec(16)?;
+        let span_id_ = decoder.read_bytes_vec(8)?;
         let length = decoder.read_byte()? as usize;
-        let mut attributes = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut attributes_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            attributes.push(item);
+            attributes_.push(item);
         }
         Ok(Self {
-            trace_id,
-            span_id,
-            attributes,
+            trace_id: trace_id_,
+            span_id: span_id_,
+            attributes: attributes_,
         })
     }
 }
@@ -3179,6 +3235,10 @@ pub struct ProfilesBatch {
 }
 
 impl ProfilesBatch {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3186,8 +3246,8 @@ impl ProfilesBatch {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        encoder.write_u32_be(self.samples.len() as u32);
-        for item in &self.samples {
+        encoder.write_length(self.samples.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.samples.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -3200,13 +3260,13 @@ impl ProfilesBatch {
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
         let length = decoder.read_u32_be()? as usize;
-        let mut samples = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut samples_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 23));
         for _ in 0..length {
             let item = ProfileBlob::decode_with_decoder(decoder)?;
-            samples.push(item);
+            samples_.push(item);
         }
         Ok(Self {
-            samples,
+            samples: samples_,
         })
     }
 }
@@ -3221,6 +3281,10 @@ pub struct ProfileBlob {
 }
 
 impl ProfileBlob {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3230,15 +3294,13 @@ impl ProfileBlob {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u64_be(self.ts_unix_nano);
         encoder.write_u64_be(self.duration_nano);
-        encoder.write_u16_be(self.labels.len() as u16);
-        for item in &self.labels {
+        encoder.write_length(self.labels.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.labels.iter() {
             item.encode_into(encoder)?;
         }
         encoder.write_byte(self.format);
-        encoder.write_u32_be(self.data.len() as u32);
-        for item in &self.data {
-            encoder.write_byte(*item);
-        }
+        encoder.write_length(self.data.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(&self.data);
         Ok(())
     }
 
@@ -3248,23 +3310,23 @@ impl ProfileBlob {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let ts_unix_nano = decoder.read_u64_be()?;
-        let duration_nano = decoder.read_u64_be()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
+        let duration_nano_ = decoder.read_u64_be()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut labels = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut labels_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            labels.push(item);
+            labels_.push(item);
         }
-        let format = decoder.read_byte()?;
+        let format_ = decoder.read_byte()?;
         let length = decoder.read_u32_be()? as usize;
-        let data = decoder.read_bytes_vec(length)?;
+        let data_ = decoder.read_bytes_vec(length)?;
         Ok(Self {
-            ts_unix_nano,
-            duration_nano,
-            labels,
-            format,
-            data,
+            ts_unix_nano: ts_unix_nano_,
+            duration_nano: duration_nano_,
+            labels: labels_,
+            format: format_,
+            data: data_,
         })
     }
 }
@@ -3275,6 +3337,10 @@ pub struct DummyBatch {
 }
 
 impl DummyBatch {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3282,8 +3348,8 @@ impl DummyBatch {
     }
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        encoder.write_u32_be(self.records.len() as u32);
-        for item in &self.records {
+        encoder.write_length(self.records.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.records.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -3296,13 +3362,13 @@ impl DummyBatch {
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
         let length = decoder.read_u32_be()? as usize;
-        let mut records = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut records_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 14));
         for _ in 0..length {
             let item = DummyRecord::decode_with_decoder(decoder)?;
-            records.push(item);
+            records_.push(item);
         }
         Ok(Self {
-            records,
+            records: records_,
         })
     }
 }
@@ -3315,6 +3381,10 @@ pub struct DummyRecord {
 }
 
 impl DummyRecord {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3323,15 +3393,10 @@ impl DummyRecord {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u64_be(self.ts_unix_nano);
-        encoder.write_u16_be(self.key.len() as u16);
-        let string_bytes: &[u8] = self.key.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_u32_be(self.value.len() as u32);
-        for item in &self.value {
-            encoder.write_byte(*item);
-        }
+        encoder.write_length(self.key.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.key.as_bytes());
+        encoder.write_length(self.value.len() as u64, 4, Endianness::BigEndian)?;
+        encoder.write_slice(&self.value);
         Ok(())
     }
 
@@ -3341,16 +3406,16 @@ impl DummyRecord {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let ts_unix_nano = decoder.read_u64_be()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let key = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let key_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_u32_be()? as usize;
-        let value = decoder.read_bytes_vec(length)?;
+        let value_ = decoder.read_bytes_vec(length)?;
         Ok(Self {
-            ts_unix_nano,
-            key,
-            value,
+            ts_unix_nano: ts_unix_nano_,
+            key: key_,
+            value: value_,
         })
     }
 }
@@ -3371,6 +3436,10 @@ pub struct MetricsBatchV2Output {
 pub type MetricsBatchV2 = MetricsBatchV2Output;
 
 impl MetricsBatchV2Input {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3379,12 +3448,12 @@ impl MetricsBatchV2Input {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u32_be(1397568000);
-        encoder.write_u32_be(self.descriptors.len() as u32);
-        for item in &self.descriptors {
+        encoder.write_length(self.descriptors.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.descriptors.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u32_be(self.points.len() as u32);
-        for item in &self.points {
+        encoder.write_length(self.points.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.points.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -3399,34 +3468,51 @@ impl MetricsBatchV2Output {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let magic = decoder.read_u32_be()?;
-        if magic != 1397568000u32 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 1397568000, got {}", magic)));
+        let magic_ = decoder.read_u32_be()?;
+        if magic_ != 1397568000u32 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'magic': expected the constant 1397568000, got ", magic_)));
         }
         let length = decoder.read_u32_be()? as usize;
-        let mut descriptors = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut descriptors_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 19));
         for _ in 0..length {
             let item = MetricDescriptorV2::decode_with_decoder(decoder)?;
-            descriptors.push(item);
+            descriptors_.push(item);
         }
         let length = decoder.read_u32_be()? as usize;
-        let mut points = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut points_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 38));
         for _ in 0..length {
             let item = MetricPointV2::decode_with_decoder(decoder)?;
-            points.push(item);
+            points_.push(item);
         }
         Ok(Self {
-            magic,
-            descriptors,
-            points,
+            magic: magic_,
+            descriptors: descriptors_,
+            points: points_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        MetricsBatchV2Input::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        MetricsBatchV2Input::from(self.clone()).encode_into(encoder)
+        encoder.write_u32_be(1397568000);
+        encoder.write_length(self.descriptors.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.descriptors.iter() {
+            item.encode_into(encoder)?;
+        }
+        encoder.write_length(self.points.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.points.iter() {
+            item.encode_into(encoder)?;
+        }
+        Ok(())
     }
+
 }
 
 impl From<MetricsBatchV2Output> for MetricsBatchV2Input {
@@ -3464,6 +3550,10 @@ pub struct MetricDescriptorV2 {
 }
 
 impl MetricDescriptorV2 {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3472,40 +3562,25 @@ impl MetricDescriptorV2 {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u32_be(self.id);
-        encoder.write_u16_be(self.name.len() as u16);
-        let string_bytes: &[u8] = self.name.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_u16_be(self.description.len() as u16);
-        let string_bytes: &[u8] = self.description.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_u16_be(self.unit.len() as u16);
-        let string_bytes: &[u8] = self.unit.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
+        encoder.write_length(self.name.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.name.as_bytes());
+        encoder.write_length(self.description.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.description.as_bytes());
+        encoder.write_length(self.unit.len() as u64, 2, Endianness::BigEndian)?;
+        encoder.write_slice(self.unit.as_bytes());
         encoder.write_byte(self.metric_kind);
         encoder.write_byte(self.temporality);
         encoder.write_byte(self.monotonic);
-        encoder.write_u16_be(self.resource_attrs.len() as u16);
-        for item in &self.resource_attrs {
+        encoder.write_length(self.resource_attrs.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.resource_attrs.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_byte(self.scope_name.len() as u8);
-        let string_bytes: &[u8] = self.scope_name.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_byte(self.scope_version.len() as u8);
-        let string_bytes: &[u8] = self.scope_version.as_bytes();
-        for &b in string_bytes.iter() {
-            encoder.write_byte(b);
-        }
-        encoder.write_u16_be(self.scope_attrs.len() as u16);
-        for item in &self.scope_attrs {
+        encoder.write_length(self.scope_name.len() as u64, 1, Endianness::BigEndian)?;
+        encoder.write_slice(self.scope_name.as_bytes());
+        encoder.write_length(self.scope_version.len() as u64, 1, Endianness::BigEndian)?;
+        encoder.write_slice(self.scope_version.as_bytes());
+        encoder.write_length(self.scope_attrs.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.scope_attrs.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -3517,49 +3592,49 @@ impl MetricDescriptorV2 {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let id = decoder.read_u32_be()?;
+        let id_ = decoder.read_u32_be()?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let name = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let name_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let description = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let description_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_u16_be()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let unit = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
-        let metric_kind = decoder.read_byte()?;
-        let temporality = decoder.read_byte()?;
-        let monotonic = decoder.read_byte()?;
+        let unit_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let metric_kind_ = decoder.read_byte()?;
+        let temporality_ = decoder.read_byte()?;
+        let monotonic_ = decoder.read_byte()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut resource_attrs = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut resource_attrs_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            resource_attrs.push(item);
+            resource_attrs_.push(item);
         }
         let length = decoder.read_byte()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let scope_name = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let scope_name_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_byte()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
-        let scope_version = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
+        let scope_version_ = std::string::String::from_utf8(bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;
         let length = decoder.read_u16_be()? as usize;
-        let mut scope_attrs = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut scope_attrs_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            scope_attrs.push(item);
+            scope_attrs_.push(item);
         }
         Ok(Self {
-            id,
-            name,
-            description,
-            unit,
-            metric_kind,
-            temporality,
-            monotonic,
-            resource_attrs,
-            scope_name,
-            scope_version,
-            scope_attrs,
+            id: id_,
+            name: name_,
+            description: description_,
+            unit: unit_,
+            metric_kind: metric_kind_,
+            temporality: temporality_,
+            monotonic: monotonic_,
+            resource_attrs: resource_attrs_,
+            scope_name: scope_name_,
+            scope_version: scope_version_,
+            scope_attrs: scope_attrs_,
         })
     }
 }
@@ -3570,6 +3645,10 @@ pub struct MetricPointV2 {
 }
 
 impl MetricPointV2 {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3587,9 +3666,9 @@ impl MetricPointV2 {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let value = MetricPointV2Value::decode_with_decoder(decoder)?;
+        let value_ = MetricPointV2Value::decode_with_decoder(decoder)?;
         Ok(Self {
-            value,
+            value: value_,
         })
     }
 }
@@ -3620,6 +3699,10 @@ pub struct ScalarPointV2Output {
 pub type ScalarPointV2 = ScalarPointV2Output;
 
 impl ScalarPointV2Input {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3632,12 +3715,12 @@ impl ScalarPointV2Input {
         encoder.write_u64_be(self.start_unix_nano);
         encoder.write_u64_be(self.ts_unix_nano);
         encoder.write_u32_be(self.flags);
-        encoder.write_u16_be(self.attributes.len() as u16);
-        for item in &self.attributes {
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u16_be(self.exemplars.len() as u16);
-        for item in &self.exemplars {
+        encoder.write_length(self.exemplars.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.exemplars.iter() {
             item.encode_into(encoder)?;
         }
         self.number.encode_into(encoder)?;
@@ -3653,44 +3736,66 @@ impl ScalarPointV2Output {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 1u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 1, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 1u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 1, got ", tag_)));
         }
-        let descriptor_id = decoder.read_u32_be()?;
-        let start_unix_nano = decoder.read_u64_be()?;
-        let ts_unix_nano = decoder.read_u64_be()?;
-        let flags = decoder.read_u32_be()?;
+        let descriptor_id_ = decoder.read_u32_be()?;
+        let start_unix_nano_ = decoder.read_u64_be()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
+        let flags_ = decoder.read_u32_be()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut attributes = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut attributes_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            attributes.push(item);
+            attributes_.push(item);
         }
         let length = decoder.read_u16_be()? as usize;
-        let mut exemplars = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut exemplars_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 43));
         for _ in 0..length {
             let item = MetricExemplarV2::decode_with_decoder(decoder)?;
-            exemplars.push(item);
+            exemplars_.push(item);
         }
-        let number = MetricNumberV2::decode_with_decoder(decoder)?;
+        let number_ = MetricNumberV2::decode_with_decoder(decoder)?;
         Ok(Self {
-            tag,
-            descriptor_id,
-            start_unix_nano,
-            ts_unix_nano,
-            flags,
-            attributes,
-            exemplars,
-            number,
+            tag: tag_,
+            descriptor_id: descriptor_id_,
+            start_unix_nano: start_unix_nano_,
+            ts_unix_nano: ts_unix_nano_,
+            flags: flags_,
+            attributes: attributes_,
+            exemplars: exemplars_,
+            number: number_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        ScalarPointV2Input::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        ScalarPointV2Input::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(1);
+        encoder.write_u32_be(self.descriptor_id);
+        encoder.write_u64_be(self.start_unix_nano);
+        encoder.write_u64_be(self.ts_unix_nano);
+        encoder.write_u32_be(self.flags);
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
+            item.encode_into(encoder)?;
+        }
+        encoder.write_length(self.exemplars.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.exemplars.iter() {
+            item.encode_into(encoder)?;
+        }
+        self.number.encode_into(encoder)?;
+        Ok(())
     }
+
 }
 
 impl From<ScalarPointV2Output> for ScalarPointV2Input {
@@ -3764,6 +3869,10 @@ pub struct HistogramPointV2Output {
 pub type HistogramPointV2 = HistogramPointV2Output;
 
 impl HistogramPointV2Input {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3776,12 +3885,12 @@ impl HistogramPointV2Input {
         encoder.write_u64_be(self.start_unix_nano);
         encoder.write_u64_be(self.ts_unix_nano);
         encoder.write_u32_be(self.flags);
-        encoder.write_u16_be(self.attributes.len() as u16);
-        for item in &self.attributes {
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u16_be(self.exemplars.len() as u16);
-        for item in &self.exemplars {
+        encoder.write_length(self.exemplars.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.exemplars.iter() {
             item.encode_into(encoder)?;
         }
         encoder.write_u64_be(self.count);
@@ -3791,12 +3900,12 @@ impl HistogramPointV2Input {
         encoder.write_u64_be((self.min).to_bits());
         encoder.write_byte(self.has_max);
         encoder.write_u64_be((self.max).to_bits());
-        encoder.write_u32_be(self.explicit_bounds.len() as u32);
-        for item in &self.explicit_bounds {
+        encoder.write_length(self.explicit_bounds.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.explicit_bounds.iter() {
             encoder.write_u64_be((*item).to_bits());
         }
-        encoder.write_u32_be(self.bucket_counts.len() as u32);
-        for item in &self.bucket_counts {
+        encoder.write_length(self.bucket_counts.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.bucket_counts.iter() {
             encoder.write_u64_be(*item);
         }
         Ok(())
@@ -3811,70 +3920,106 @@ impl HistogramPointV2Output {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 2u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 2, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 2u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 2, got ", tag_)));
         }
-        let descriptor_id = decoder.read_u32_be()?;
-        let start_unix_nano = decoder.read_u64_be()?;
-        let ts_unix_nano = decoder.read_u64_be()?;
-        let flags = decoder.read_u32_be()?;
+        let descriptor_id_ = decoder.read_u32_be()?;
+        let start_unix_nano_ = decoder.read_u64_be()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
+        let flags_ = decoder.read_u32_be()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut attributes = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut attributes_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            attributes.push(item);
+            attributes_.push(item);
         }
         let length = decoder.read_u16_be()? as usize;
-        let mut exemplars = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut exemplars_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 43));
         for _ in 0..length {
             let item = MetricExemplarV2::decode_with_decoder(decoder)?;
-            exemplars.push(item);
+            exemplars_.push(item);
         }
-        let count = decoder.read_u64_be()?;
-        let has_sum = decoder.read_byte()?;
-        let sum = f64::from_bits(decoder.read_u64_be()?);
-        let has_min = decoder.read_byte()?;
-        let min = f64::from_bits(decoder.read_u64_be()?);
-        let has_max = decoder.read_byte()?;
-        let max = f64::from_bits(decoder.read_u64_be()?);
+        let count_ = decoder.read_u64_be()?;
+        let has_sum_ = decoder.read_byte()?;
+        let sum_ = f64::from_bits(decoder.read_u64_be()?);
+        let has_min_ = decoder.read_byte()?;
+        let min_ = f64::from_bits(decoder.read_u64_be()?);
+        let has_max_ = decoder.read_byte()?;
+        let max_ = f64::from_bits(decoder.read_u64_be()?);
         let length = decoder.read_u32_be()? as usize;
-        let mut explicit_bounds = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut explicit_bounds_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 8));
         for _ in 0..length {
             let item = f64::from_bits(decoder.read_u64_be()?);
-            explicit_bounds.push(item);
+            explicit_bounds_.push(item);
         }
         let length = decoder.read_u32_be()? as usize;
-        let mut bucket_counts = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut bucket_counts_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 8));
         for _ in 0..length {
             let item = decoder.read_u64_be()?;
-            bucket_counts.push(item);
+            bucket_counts_.push(item);
         }
         Ok(Self {
-            tag,
-            descriptor_id,
-            start_unix_nano,
-            ts_unix_nano,
-            flags,
-            attributes,
-            exemplars,
-            count,
-            has_sum,
-            sum,
-            has_min,
-            min,
-            has_max,
-            max,
-            explicit_bounds,
-            bucket_counts,
+            tag: tag_,
+            descriptor_id: descriptor_id_,
+            start_unix_nano: start_unix_nano_,
+            ts_unix_nano: ts_unix_nano_,
+            flags: flags_,
+            attributes: attributes_,
+            exemplars: exemplars_,
+            count: count_,
+            has_sum: has_sum_,
+            sum: sum_,
+            has_min: has_min_,
+            min: min_,
+            has_max: has_max_,
+            max: max_,
+            explicit_bounds: explicit_bounds_,
+            bucket_counts: bucket_counts_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        HistogramPointV2Input::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        HistogramPointV2Input::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(2);
+        encoder.write_u32_be(self.descriptor_id);
+        encoder.write_u64_be(self.start_unix_nano);
+        encoder.write_u64_be(self.ts_unix_nano);
+        encoder.write_u32_be(self.flags);
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
+            item.encode_into(encoder)?;
+        }
+        encoder.write_length(self.exemplars.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.exemplars.iter() {
+            item.encode_into(encoder)?;
+        }
+        encoder.write_u64_be(self.count);
+        encoder.write_byte(self.has_sum);
+        encoder.write_u64_be((self.sum).to_bits());
+        encoder.write_byte(self.has_min);
+        encoder.write_u64_be((self.min).to_bits());
+        encoder.write_byte(self.has_max);
+        encoder.write_u64_be((self.max).to_bits());
+        encoder.write_length(self.explicit_bounds.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.explicit_bounds.iter() {
+            encoder.write_u64_be((*item).to_bits());
+        }
+        encoder.write_length(self.bucket_counts.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.bucket_counts.iter() {
+            encoder.write_u64_be(*item);
+        }
+        Ok(())
     }
+
 }
 
 impl From<HistogramPointV2Output> for HistogramPointV2Input {
@@ -3974,6 +4119,10 @@ pub struct ExponentialHistogramPointV2Output {
 pub type ExponentialHistogramPointV2 = ExponentialHistogramPointV2Output;
 
 impl ExponentialHistogramPointV2Input {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -3986,12 +4135,12 @@ impl ExponentialHistogramPointV2Input {
         encoder.write_u64_be(self.start_unix_nano);
         encoder.write_u64_be(self.ts_unix_nano);
         encoder.write_u32_be(self.flags);
-        encoder.write_u16_be(self.attributes.len() as u16);
-        for item in &self.attributes {
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u16_be(self.exemplars.len() as u16);
-        for item in &self.exemplars {
+        encoder.write_length(self.exemplars.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.exemplars.iter() {
             item.encode_into(encoder)?;
         }
         self.count.encode_into(encoder)?;
@@ -4006,8 +4155,8 @@ impl ExponentialHistogramPointV2Input {
         self.zero_count.encode_into(encoder)?;
         self.positive.encode_into(encoder)?;
         self.negative.encode_into(encoder)?;
-        encoder.write_u32_be(self.custom_bounds.len() as u32);
-        for item in &self.custom_bounds {
+        encoder.write_length(self.custom_bounds.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.custom_bounds.iter() {
             encoder.write_u64_be((*item).to_bits());
         }
         encoder.write_byte(self.reset_hint);
@@ -4023,75 +4172,113 @@ impl ExponentialHistogramPointV2Output {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 3u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 3, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 3u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 3, got ", tag_)));
         }
-        let descriptor_id = decoder.read_u32_be()?;
-        let start_unix_nano = decoder.read_u64_be()?;
-        let ts_unix_nano = decoder.read_u64_be()?;
-        let flags = decoder.read_u32_be()?;
+        let descriptor_id_ = decoder.read_u32_be()?;
+        let start_unix_nano_ = decoder.read_u64_be()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
+        let flags_ = decoder.read_u32_be()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut attributes = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut attributes_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            attributes.push(item);
+            attributes_.push(item);
         }
         let length = decoder.read_u16_be()? as usize;
-        let mut exemplars = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut exemplars_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 43));
         for _ in 0..length {
             let item = MetricExemplarV2::decode_with_decoder(decoder)?;
-            exemplars.push(item);
+            exemplars_.push(item);
         }
-        let count = MetricCountV2::decode_with_decoder(decoder)?;
-        let has_sum = decoder.read_byte()?;
-        let sum = f64::from_bits(decoder.read_u64_be()?);
-        let has_min = decoder.read_byte()?;
-        let min = f64::from_bits(decoder.read_u64_be()?);
-        let has_max = decoder.read_byte()?;
-        let max = f64::from_bits(decoder.read_u64_be()?);
-        let scale = decoder.read_u32_be()? as i32;
-        let zero_threshold = f64::from_bits(decoder.read_u64_be()?);
-        let zero_count = MetricCountV2::decode_with_decoder(decoder)?;
-        let positive = SparseBucketsV2::decode_with_decoder(decoder)?;
-        let negative = SparseBucketsV2::decode_with_decoder(decoder)?;
+        let count_ = MetricCountV2::decode_with_decoder(decoder)?;
+        let has_sum_ = decoder.read_byte()?;
+        let sum_ = f64::from_bits(decoder.read_u64_be()?);
+        let has_min_ = decoder.read_byte()?;
+        let min_ = f64::from_bits(decoder.read_u64_be()?);
+        let has_max_ = decoder.read_byte()?;
+        let max_ = f64::from_bits(decoder.read_u64_be()?);
+        let scale_ = decoder.read_u32_be()? as i32;
+        let zero_threshold_ = f64::from_bits(decoder.read_u64_be()?);
+        let zero_count_ = MetricCountV2::decode_with_decoder(decoder)?;
+        let positive_ = SparseBucketsV2::decode_with_decoder(decoder)?;
+        let negative_ = SparseBucketsV2::decode_with_decoder(decoder)?;
         let length = decoder.read_u32_be()? as usize;
-        let mut custom_bounds = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut custom_bounds_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 8));
         for _ in 0..length {
             let item = f64::from_bits(decoder.read_u64_be()?);
-            custom_bounds.push(item);
+            custom_bounds_.push(item);
         }
-        let reset_hint = decoder.read_byte()?;
+        let reset_hint_ = decoder.read_byte()?;
         Ok(Self {
-            tag,
-            descriptor_id,
-            start_unix_nano,
-            ts_unix_nano,
-            flags,
-            attributes,
-            exemplars,
-            count,
-            has_sum,
-            sum,
-            has_min,
-            min,
-            has_max,
-            max,
-            scale,
-            zero_threshold,
-            zero_count,
-            positive,
-            negative,
-            custom_bounds,
-            reset_hint,
+            tag: tag_,
+            descriptor_id: descriptor_id_,
+            start_unix_nano: start_unix_nano_,
+            ts_unix_nano: ts_unix_nano_,
+            flags: flags_,
+            attributes: attributes_,
+            exemplars: exemplars_,
+            count: count_,
+            has_sum: has_sum_,
+            sum: sum_,
+            has_min: has_min_,
+            min: min_,
+            has_max: has_max_,
+            max: max_,
+            scale: scale_,
+            zero_threshold: zero_threshold_,
+            zero_count: zero_count_,
+            positive: positive_,
+            negative: negative_,
+            custom_bounds: custom_bounds_,
+            reset_hint: reset_hint_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        ExponentialHistogramPointV2Input::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        ExponentialHistogramPointV2Input::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(3);
+        encoder.write_u32_be(self.descriptor_id);
+        encoder.write_u64_be(self.start_unix_nano);
+        encoder.write_u64_be(self.ts_unix_nano);
+        encoder.write_u32_be(self.flags);
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
+            item.encode_into(encoder)?;
+        }
+        encoder.write_length(self.exemplars.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.exemplars.iter() {
+            item.encode_into(encoder)?;
+        }
+        self.count.encode_into(encoder)?;
+        encoder.write_byte(self.has_sum);
+        encoder.write_u64_be((self.sum).to_bits());
+        encoder.write_byte(self.has_min);
+        encoder.write_u64_be((self.min).to_bits());
+        encoder.write_byte(self.has_max);
+        encoder.write_u64_be((self.max).to_bits());
+        encoder.write_u32_be(self.scale as u32);
+        encoder.write_u64_be((self.zero_threshold).to_bits());
+        self.zero_count.encode_into(encoder)?;
+        self.positive.encode_into(encoder)?;
+        self.negative.encode_into(encoder)?;
+        encoder.write_length(self.custom_bounds.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.custom_bounds.iter() {
+            encoder.write_u64_be((*item).to_bits());
+        }
+        encoder.write_byte(self.reset_hint);
+        Ok(())
     }
+
 }
 
 impl From<ExponentialHistogramPointV2Output> for ExponentialHistogramPointV2Input {
@@ -4179,6 +4366,10 @@ pub struct SummaryPointV2Output {
 pub type SummaryPointV2 = SummaryPointV2Output;
 
 impl SummaryPointV2Input {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -4191,18 +4382,18 @@ impl SummaryPointV2Input {
         encoder.write_u64_be(self.start_unix_nano);
         encoder.write_u64_be(self.ts_unix_nano);
         encoder.write_u32_be(self.flags);
-        encoder.write_u16_be(self.attributes.len() as u16);
-        for item in &self.attributes {
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
             item.encode_into(encoder)?;
         }
-        encoder.write_u16_be(self.exemplars.len() as u16);
-        for item in &self.exemplars {
+        encoder.write_length(self.exemplars.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.exemplars.iter() {
             item.encode_into(encoder)?;
         }
         encoder.write_u64_be(self.count);
         encoder.write_u64_be((self.sum).to_bits());
-        encoder.write_u16_be(self.quantiles.len() as u16);
-        for item in &self.quantiles {
+        encoder.write_length(self.quantiles.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.quantiles.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -4217,53 +4408,80 @@ impl SummaryPointV2Output {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 4u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 4, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 4u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 4, got ", tag_)));
         }
-        let descriptor_id = decoder.read_u32_be()?;
-        let start_unix_nano = decoder.read_u64_be()?;
-        let ts_unix_nano = decoder.read_u64_be()?;
-        let flags = decoder.read_u32_be()?;
+        let descriptor_id_ = decoder.read_u32_be()?;
+        let start_unix_nano_ = decoder.read_u64_be()?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
+        let flags_ = decoder.read_u32_be()?;
         let length = decoder.read_u16_be()? as usize;
-        let mut attributes = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut attributes_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            attributes.push(item);
+            attributes_.push(item);
         }
         let length = decoder.read_u16_be()? as usize;
-        let mut exemplars = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut exemplars_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 43));
         for _ in 0..length {
             let item = MetricExemplarV2::decode_with_decoder(decoder)?;
-            exemplars.push(item);
+            exemplars_.push(item);
         }
-        let count = decoder.read_u64_be()?;
-        let sum = f64::from_bits(decoder.read_u64_be()?);
+        let count_ = decoder.read_u64_be()?;
+        let sum_ = f64::from_bits(decoder.read_u64_be()?);
         let length = decoder.read_u16_be()? as usize;
-        let mut quantiles = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut quantiles_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 16));
         for _ in 0..length {
             let item = QuantileValueV2::decode_with_decoder(decoder)?;
-            quantiles.push(item);
+            quantiles_.push(item);
         }
         Ok(Self {
-            tag,
-            descriptor_id,
-            start_unix_nano,
-            ts_unix_nano,
-            flags,
-            attributes,
-            exemplars,
-            count,
-            sum,
-            quantiles,
+            tag: tag_,
+            descriptor_id: descriptor_id_,
+            start_unix_nano: start_unix_nano_,
+            ts_unix_nano: ts_unix_nano_,
+            flags: flags_,
+            attributes: attributes_,
+            exemplars: exemplars_,
+            count: count_,
+            sum: sum_,
+            quantiles: quantiles_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        SummaryPointV2Input::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        SummaryPointV2Input::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(4);
+        encoder.write_u32_be(self.descriptor_id);
+        encoder.write_u64_be(self.start_unix_nano);
+        encoder.write_u64_be(self.ts_unix_nano);
+        encoder.write_u32_be(self.flags);
+        encoder.write_length(self.attributes.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.attributes.iter() {
+            item.encode_into(encoder)?;
+        }
+        encoder.write_length(self.exemplars.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.exemplars.iter() {
+            item.encode_into(encoder)?;
+        }
+        encoder.write_u64_be(self.count);
+        encoder.write_u64_be((self.sum).to_bits());
+        encoder.write_length(self.quantiles.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.quantiles.iter() {
+            item.encode_into(encoder)?;
+        }
+        Ok(())
     }
+
 }
 
 impl From<SummaryPointV2Output> for SummaryPointV2Input {
@@ -4305,6 +4523,10 @@ pub struct MetricNumberV2 {
 }
 
 impl MetricNumberV2 {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -4322,9 +4544,9 @@ impl MetricNumberV2 {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let value = MetricNumberV2Value::decode_with_decoder(decoder)?;
+        let value_ = MetricNumberV2Value::decode_with_decoder(decoder)?;
         Ok(Self {
-            value,
+            value: value_,
         })
     }
 }
@@ -4335,6 +4557,10 @@ pub struct MetricCountV2 {
 }
 
 impl MetricCountV2 {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -4352,9 +4578,9 @@ impl MetricCountV2 {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let value = MetricCountV2Value::decode_with_decoder(decoder)?;
+        let value_ = MetricCountV2Value::decode_with_decoder(decoder)?;
         Ok(Self {
-            value,
+            value: value_,
         })
     }
 }
@@ -4373,6 +4599,10 @@ pub struct IntegerValueV2Output {
 pub type IntegerValueV2 = IntegerValueV2Output;
 
 impl IntegerValueV2Input {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -4394,22 +4624,32 @@ impl IntegerValueV2Output {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 1u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 1, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 1u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 1, got ", tag_)));
         }
-        let value = decoder.read_u64_be()? as i64;
+        let value_ = decoder.read_u64_be()? as i64;
         Ok(Self {
-            tag,
-            value,
+            tag: tag_,
+            value: value_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        IntegerValueV2Input::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        IntegerValueV2Input::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(1);
+        encoder.write_u64_be(self.value as u64);
+        Ok(())
     }
+
 }
 
 impl From<IntegerValueV2Output> for IntegerValueV2Input {
@@ -4443,6 +4683,10 @@ pub struct DoubleValueV2Output {
 pub type DoubleValueV2 = DoubleValueV2Output;
 
 impl DoubleValueV2Input {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -4464,22 +4708,32 @@ impl DoubleValueV2Output {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 2u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 2, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 2u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 2, got ", tag_)));
         }
-        let value = f64::from_bits(decoder.read_u64_be()?);
+        let value_ = f64::from_bits(decoder.read_u64_be()?);
         Ok(Self {
-            tag,
-            value,
+            tag: tag_,
+            value: value_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        DoubleValueV2Input::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        DoubleValueV2Input::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(2);
+        encoder.write_u64_be((self.value).to_bits());
+        Ok(())
     }
+
 }
 
 impl From<DoubleValueV2Output> for DoubleValueV2Input {
@@ -4513,6 +4767,10 @@ pub struct IntegerCountV2Output {
 pub type IntegerCountV2 = IntegerCountV2Output;
 
 impl IntegerCountV2Input {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -4534,22 +4792,32 @@ impl IntegerCountV2Output {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 1u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 1, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 1u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 1, got ", tag_)));
         }
-        let value = decoder.read_u64_be()?;
+        let value_ = decoder.read_u64_be()?;
         Ok(Self {
-            tag,
-            value,
+            tag: tag_,
+            value: value_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        IntegerCountV2Input::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        IntegerCountV2Input::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(1);
+        encoder.write_u64_be(self.value);
+        Ok(())
     }
+
 }
 
 impl From<IntegerCountV2Output> for IntegerCountV2Input {
@@ -4583,6 +4851,10 @@ pub struct FloatCountV2Output {
 pub type FloatCountV2 = FloatCountV2Output;
 
 impl FloatCountV2Input {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -4604,22 +4876,32 @@ impl FloatCountV2Output {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let tag = decoder.read_byte()?;
-        if tag != 2u8 {
-            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected 2, got {}", tag)));
+        let tag_ = decoder.read_byte()?;
+        if tag_ != 2u8 {
+            return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", "Field 'tag': expected the constant 2, got ", tag_)));
         }
-        let value = f64::from_bits(decoder.read_u64_be()?);
+        let value_ = f64::from_bits(decoder.read_u64_be()?);
         Ok(Self {
-            tag,
-            value,
+            tag: tag_,
+            value: value_,
         })
     }
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        FloatCountV2Input::from(self.clone()).encode()
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
     }
+
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
-        FloatCountV2Input::from(self.clone()).encode_into(encoder)
+        encoder.write_byte(2);
+        encoder.write_u64_be((self.value).to_bits());
+        Ok(())
     }
+
 }
 
 impl From<FloatCountV2Output> for FloatCountV2Input {
@@ -4647,6 +4929,10 @@ pub struct SparseBucketsV2 {
 }
 
 impl SparseBucketsV2 {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -4655,12 +4941,12 @@ impl SparseBucketsV2 {
 
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u32_be(self.offset as u32);
-        encoder.write_u32_be(self.deltas.len() as u32);
-        for item in &self.deltas {
+        encoder.write_length(self.deltas.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.deltas.iter() {
             encoder.write_u32_be(*item as u32);
         }
-        encoder.write_u32_be(self.counts.len() as u32);
-        for item in &self.counts {
+        encoder.write_length(self.counts.len() as u64, 4, Endianness::BigEndian)?;
+        for item in self.counts.iter() {
             item.encode_into(encoder)?;
         }
         Ok(())
@@ -4672,23 +4958,23 @@ impl SparseBucketsV2 {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let offset = decoder.read_u32_be()? as i32;
+        let offset_ = decoder.read_u32_be()? as i32;
         let length = decoder.read_u32_be()? as usize;
-        let mut deltas = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut deltas_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 4));
         for _ in 0..length {
             let item = decoder.read_u32_be()? as i32;
-            deltas.push(item);
+            deltas_.push(item);
         }
         let length = decoder.read_u32_be()? as usize;
-        let mut counts = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut counts_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 9));
         for _ in 0..length {
             let item = MetricCountV2::decode_with_decoder(decoder)?;
-            counts.push(item);
+            counts_.push(item);
         }
         Ok(Self {
-            offset,
-            deltas,
-            counts,
+            offset: offset_,
+            deltas: deltas_,
+            counts: counts_,
         })
     }
 }
@@ -4700,6 +4986,10 @@ pub struct QuantileValueV2 {
 }
 
 impl QuantileValueV2 {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -4718,11 +5008,11 @@ impl QuantileValueV2 {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let quantile = f64::from_bits(decoder.read_u64_be()?);
-        let value = f64::from_bits(decoder.read_u64_be()?);
+        let quantile_ = f64::from_bits(decoder.read_u64_be()?);
+        let value_ = f64::from_bits(decoder.read_u64_be()?);
         Ok(Self {
-            quantile,
-            value,
+            quantile: quantile_,
+            value: value_,
         })
     }
 }
@@ -4737,6 +5027,10 @@ pub struct MetricExemplarV2 {
 }
 
 impl MetricExemplarV2 {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         self.encode_into(&mut encoder)?;
@@ -4746,16 +5040,12 @@ impl MetricExemplarV2 {
     pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
         encoder.write_u64_be(self.ts_unix_nano);
         self.number.encode_into(encoder)?;
-        encoder.write_u16_be(self.filtered_attrs.len() as u16);
-        for item in &self.filtered_attrs {
+        encoder.write_length(self.filtered_attrs.len() as u64, 2, Endianness::BigEndian)?;
+        for item in self.filtered_attrs.iter() {
             item.encode_into(encoder)?;
         }
-        for item in &self.trace_id {
-            encoder.write_byte(*item);
-        }
-        for item in &self.span_id {
-            encoder.write_byte(*item);
-        }
+        encoder.write_slice(&self.trace_id);
+        encoder.write_slice(&self.span_id);
         Ok(())
     }
 
@@ -4765,22 +5055,22 @@ impl MetricExemplarV2 {
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let ts_unix_nano = decoder.read_u64_be()?;
-        let number = MetricNumberV2::decode_with_decoder(decoder)?;
+        let ts_unix_nano_ = decoder.read_u64_be()?;
+        let number_ = MetricNumberV2::decode_with_decoder(decoder)?;
         let length = decoder.read_u16_be()? as usize;
-        let mut filtered_attrs = Vec::with_capacity(decoder.capacity_hint(length));
+        let mut filtered_attrs_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 3));
         for _ in 0..length {
             let item = LabelPair::decode_with_decoder(decoder)?;
-            filtered_attrs.push(item);
+            filtered_attrs_.push(item);
         }
-        let trace_id = decoder.read_bytes_vec(16)?;
-        let span_id = decoder.read_bytes_vec(8)?;
+        let trace_id_ = decoder.read_bytes_vec(16)?;
+        let span_id_ = decoder.read_bytes_vec(8)?;
         Ok(Self {
-            ts_unix_nano,
-            number,
-            filtered_attrs,
-            trace_id,
-            span_id,
+            ts_unix_nano: ts_unix_nano_,
+            number: number_,
+            filtered_attrs: filtered_attrs_,
+            trace_id: trace_id_,
+            span_id: span_id_,
         })
     }
 }

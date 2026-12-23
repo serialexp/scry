@@ -212,6 +212,10 @@ pub const QUERY_ERR_FLEET_UNAVAILABLE: u16 = 0x0006;
 /// `IssueListRequest` when `--errors-db` was not supplied to queryd.
 pub const QUERY_ERR_ISSUES_UNAVAILABLE: u16 = 0x0007;
 
+/// Conditional control-plane write or delete failed because the object changed
+/// concurrently (ETag mismatch or create-only collision).
+pub const QUERY_ERR_CONFLICT: u16 = 0x0008;
+
 /// Catch-all for any other server-side failure (catalog mutex
 /// poisoned, unexpected DataFusion error, postings sidecar fetch
 /// failure mid-query, …). Message field carries human-readable
@@ -229,6 +233,7 @@ pub fn query_err_name(code: u16) -> &'static str {
         QUERY_ERR_LIVE_UNAVAILABLE => "QUERY_ERR_LIVE_UNAVAILABLE",
         QUERY_ERR_FLEET_UNAVAILABLE => "QUERY_ERR_FLEET_UNAVAILABLE",
         QUERY_ERR_ISSUES_UNAVAILABLE => "QUERY_ERR_ISSUES_UNAVAILABLE",
+        QUERY_ERR_CONFLICT => "QUERY_ERR_CONFLICT",
         QUERY_ERR_INTERNAL => "QUERY_ERR_INTERNAL",
         _ => "QUERY_ERR_UNKNOWN",
     }

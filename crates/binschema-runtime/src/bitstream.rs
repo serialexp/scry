@@ -9,6 +9,7 @@
 // ABOUTME: Supports MSB-first and LSB-first bit ordering with byte-aligned operations
 
 use crate::{BinSchemaError, Result};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endianness {
@@ -28,6 +29,9 @@ pub struct BitStreamEncoder {
     current_byte: u8,
     bit_position: u8,
     bit_order: BitOrder,
+    /// Where the buffer goes in the output, for content that is encoded apart
+    /// from what precedes it.
+    base_offset: usize,
 }
 
 impl BitStreamEncoder {
@@ -38,6 +42,7 @@ impl BitStreamEncoder {
             current_byte: 0,
             bit_position: 0,
             bit_order,
+            base_offset: 0,
         }
     }
 
@@ -48,7 +53,41 @@ impl BitStreamEncoder {
             current_byte: 0,
             bit_position: 0,
             bit_order,
+            base_offset: 0,
         }
+    }
+
+    /// Start over with an empty buffer, keeping its allocation. `base_offset` is where
+    /// the content goes in the output, which `byte_offset` counts from.
+    #[inline]
+    pub fn restart_at(&mut self, base_offset: usize) {
+        self.clear();
+        self.base_offset = base_offset;
+    }
+
+    /// An empty encoder that goes on where this one is, also in the middle of a byte. For
+    /// finding out where values will go, by writing them there first.
+    pub fn continued(&self) -> Self {
+        Self {
+            buffer: Vec::new(),
+            current_byte: self.current_byte,
+            bit_position: self.bit_position,
+            bit_order: self.bit_order,
+            base_offset: self.byte_offset(),
+        }
+    }
+
+    /// Go on `bytes` further, without writing them.
+    #[inline]
+    pub fn skip(&mut self, bytes: usize) {
+        self.base_offset += bytes;
+    }
+
+    /// Drop the bytes written so far, when only the offset matters.
+    #[inline]
+    pub fn forget_written(&mut self) {
+        self.base_offset += self.buffer.len();
+        self.buffer.clear();
     }
 
     /// Reset the encoder for reuse without deallocating the internal buffer.
@@ -57,6 +96,7 @@ impl BitStreamEncoder {
         self.buffer.clear();
         self.current_byte = 0;
         self.bit_position = 0;
+        self.base_offset = 0;
     }
 
     /// Returns a reference to the encoded bytes so far.
@@ -65,10 +105,14 @@ impl BitStreamEncoder {
         &self.buffer
     }
 
+    /// Writes the low `num_bits` bits of `value`. Fails unless `num_bits` is 1 to 64.
     #[inline]
-    pub fn write_bits(&mut self, value: u64, num_bits: u8) {
+    pub fn write_bits(&mut self, value: u64, num_bits: u8) -> Result<()> {
         if num_bits == 0 || num_bits > 64 {
-            return;
+            return Err(BinSchemaError::InvalidValue(format!(
+                "Invalid bit size: {} (must be 1-64)",
+                num_bits
+            )));
         }
 
         let mask = if num_bits == 64 {
@@ -90,7 +134,7 @@ impl BitStreamEncoder {
                 if self.bit_position == 8 {
                     self.flush_byte();
                 }
-                return;
+                return Ok(());
             }
         }
 
@@ -103,6 +147,7 @@ impl BitStreamEncoder {
 
             self.write_single_bit(bit);
         }
+        Ok(())
     }
 
     #[inline]
@@ -128,6 +173,26 @@ impl BitStreamEncoder {
         self.buffer.push(self.current_byte);
         self.current_byte = 0;
         self.bit_position = 0;
+    }
+
+    /// Writes bytes that were encoded before.
+    #[inline]
+    pub fn write_slice(&mut self, bytes: &[u8]) {
+        if self.bit_position == 0 {
+            self.buffer.extend_from_slice(bytes);
+        } else {
+            for byte in bytes {
+                self.write_uint8(*byte);
+            }
+        }
+    }
+
+    /// Fills up a partly written last byte with zero bits.
+    #[inline]
+    pub fn pad_to_byte(&mut self) {
+        if self.bit_position > 0 {
+            self.flush_byte();
+        }
     }
 
     #[inline]
@@ -314,13 +379,54 @@ impl BitStreamEncoder {
         self.buffer.extend_from_slice(&value.to_be_bytes());
     }
 
+    /// Write a computed number in `num_bits` bits. Fails if it does not fit, where
+    /// `write_bits` would drop the high bits.
+    #[inline]
+    pub fn write_length_bits(&mut self, value: u64, num_bits: u8) -> Result<()> {
+        if num_bits < 64 && value >> num_bits != 0 {
+            return Err(BinSchemaError::InvalidValue(format!(
+                "length {} does not fit in {} bits",
+                value, num_bits
+            )));
+        }
+        self.write_bits(value, num_bits)
+    }
+
+    /// Write a length, count, size or position as an unsigned integer of
+    /// `width` bytes (1, 2, 4 or 8). Fails if the value does not fit: a
+    /// wrapped length would decode, without any error, to different data.
+    #[inline]
+    pub fn write_length(&mut self, value: u64, width: u8, endianness: Endianness) -> Result<()> {
+        if width < 8 && value >> (8 * width as u32) != 0 {
+            return Err(BinSchemaError::InvalidValue(format!(
+                "length {} does not fit in uint{}",
+                value,
+                8 * width as u32
+            )));
+        }
+        match width {
+            1 => self.write_uint8(value as u8),
+            2 => self.write_uint16(value as u16, endianness),
+            4 => self.write_uint32(value as u32, endianness),
+            8 => self.write_uint64(value, endianness),
+            _ => {
+                return Err(BinSchemaError::InvalidValue(format!(
+                    "invalid length width: {} bytes",
+                    width
+                )))
+            }
+        }
+        Ok(())
+    }
+
     /// Write variable-length integer with specified encoding
-    /// Supported encodings: "der", "leb128", "ebml", "vlq"
+    /// Supported encodings: "der", "leb128", "leb128_canonical", "ebml", "vlq"
     #[inline]
     pub fn write_varlength(&mut self, value: u64, encoding: &str) -> Result<()> {
         match encoding {
             "der" => self.write_varlength_der(value),
-            "leb128" => self.write_varlength_leb128(value),
+            // The encoder always writes minimal LEB128, which is the canonical form.
+            "leb128" | "leb128_canonical" => self.write_varlength_leb128(value),
             "ebml" => self.write_varlength_ebml(value),
             "vlq" => self.write_varlength_vlq(value),
             _ => Err(BinSchemaError::InvalidValue(format!(
@@ -428,7 +534,7 @@ impl BitStreamEncoder {
         }
 
         if value > max_val {
-            return Err(BinSchemaError::InvalidEncoding(format!(
+            return Err(BinSchemaError::InvalidValue(format!(
                 "EBML value {} too large for 8-byte encoding",
                 value
             )));
@@ -449,7 +555,7 @@ impl BitStreamEncoder {
     #[inline]
     fn write_varlength_vlq(&mut self, value: u64) -> Result<()> {
         if value > 0x0FFFFFFF {
-            return Err(BinSchemaError::InvalidEncoding(format!(
+            return Err(BinSchemaError::InvalidValue(format!(
                 "VLQ value {} exceeds maximum (0x0FFFFFFF)",
                 value
             )));
@@ -479,7 +585,20 @@ impl BitStreamEncoder {
     /// Get the current byte offset (number of complete bytes written)
     #[inline]
     pub fn byte_offset(&self) -> usize {
-        self.buffer.len()
+        self.base_offset + self.buffer.len()
+    }
+
+    /// The encoded length in bytes. Fails if the last byte is only partly
+    /// written: such content has no byte length to put in a length prefix.
+    #[inline]
+    pub fn whole_byte_length(&self) -> Result<usize> {
+        if self.bit_position > 0 {
+            return Err(BinSchemaError::AlignmentRequired(format!(
+                "length-prefixed content ends {} bits into a byte",
+                self.bit_position
+            )));
+        }
+        Ok(self.buffer.len())
     }
 
     #[inline]
@@ -491,23 +610,251 @@ impl BitStreamEncoder {
     }
 }
 
+/// Where a decoder stands and which bytes it may read, as taken by
+/// [`BitStreamDecoder::save`] and put back by [`BitStreamDecoder::restore`].
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeView<'a> {
+    bytes: &'a [u8],
+    in_frame: bool,
+    byte_offset: usize,
+    bit_offset: u8,
+}
+
+/// A run of bytes that has to be filled exactly by whole items. Made by
+/// [`BitStreamDecoder::enter_frame`].
+#[derive(Debug)]
+pub struct DecodeFrame<'a> {
+    outer_bytes: &'a [u8],
+    outer_in_frame: bool,
+    end: (usize, u8),
+    /// Cursor before the current item.
+    last: Option<(usize, u8)>,
+}
+
 /// Decoder for reading bit-level data from a byte stream
 pub struct BitStreamDecoder<'a> {
+    /// The bytes reads may touch: the whole input, or, inside a frame, the input
+    /// up to the frame's end. Offsets are the same either way.
     bytes: &'a [u8],
+    input: &'a [u8],
+    in_frame: bool,
     byte_offset: usize,
     bit_offset: u8,
     bit_order: BitOrder,
+    /// Array items decoded so far that took no input.
+    zero_width_items: usize,
+    /// What compressed regions so far declared they expand to.
+    decompressed_bytes: u64,
+    /// Values of recursive types being decoded right now.
+    nesting_depth: usize,
 }
+
+/// The limit that applies until [`set_max_nesting_depth`] is called.
+pub const DEFAULT_MAX_NESTING_DEPTH: usize = 128;
+
+static MAX_NESTING_DEPTH: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_NESTING_DEPTH);
+
+/// Set how many values of recursive types may be nested in each other in one
+/// decode. Applies to every decode from now on. Input that nests deeper fails
+/// with `InvalidValue`. Every level takes stack space, so a much higher limit
+/// needs threads with a larger stack.
+pub fn set_max_nesting_depth(levels: usize) {
+    MAX_NESTING_DEPTH.store(levels, Ordering::Relaxed);
+}
+
+/// How many array items that take no input one decode accepts. Their count is
+/// not limited by the input's size, so without a limit a few bytes could ask for
+/// billions of them.
+pub const MAX_ZERO_WIDTH_ITEMS: usize = 1 << 16;
 
 impl<'a> BitStreamDecoder<'a> {
     #[inline]
     pub fn new(bytes: &'a [u8], bit_order: BitOrder) -> Self {
         Self {
             bytes,
+            input: bytes,
+            in_frame: false,
             byte_offset: 0,
             bit_offset: 0,
             bit_order,
+            zero_width_items: 0,
+            decompressed_bytes: 0,
+            nesting_depth: 0,
         }
+    }
+
+    /// A decoder for part of the value whose bytes are all there: a decompressed
+    /// region, or a run of the input. As in a frame, running out of bytes inside
+    /// it means the data is malformed. It continues from what this decoder has
+    /// used of the limits that hold for a whole decode; `leave_region` hands the
+    /// result back, so that splitting up the input never gets it a fresh
+    /// allowance.
+    pub fn enter_region<'b>(&self, bytes: &'b [u8], bit_order: BitOrder) -> BitStreamDecoder<'b> {
+        BitStreamDecoder {
+            in_frame: true,
+            zero_width_items: self.zero_width_items,
+            decompressed_bytes: self.decompressed_bytes,
+            nesting_depth: self.nesting_depth,
+            ..BitStreamDecoder::new(bytes, bit_order)
+        }
+    }
+
+    /// Take over what the region's decoder has used of the limits.
+    pub fn leave_region(&mut self, region: &BitStreamDecoder<'_>) {
+        self.zero_width_items = region.zero_width_items;
+        self.decompressed_bytes = region.decompressed_bytes;
+    }
+
+    /// Decode a value of a recursive type with `decode`. The input decides how
+    /// deep those go, so without a limit it could exhaust the stack.
+    #[inline]
+    pub fn nested<T>(&mut self, decode: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.nested_within(MAX_NESTING_DEPTH.load(Ordering::Relaxed), decode)
+    }
+
+    #[inline]
+    fn nested_within<T>(
+        &mut self,
+        limit: usize,
+        decode: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.nesting_depth >= limit {
+            return Err(BinSchemaError::InvalidValue(format!(
+                "values are nested more than {} levels deep (see set_max_nesting_depth)",
+                limit
+            )));
+        }
+        self.nesting_depth += 1;
+        let result = decode(self);
+        self.nesting_depth -= 1;
+        result
+    }
+
+    /// Count a region that expands to `size` bytes towards the `limit` for the
+    /// whole decode. Called before decompressing it.
+    pub(crate) fn charge_decompressed(&mut self, size: u64, limit: u64) -> Result<()> {
+        match self.decompressed_bytes.checked_add(size) {
+            Some(total) if total <= limit => {
+                self.decompressed_bytes = total;
+                Ok(())
+            }
+            _ => Err(BinSchemaError::InvalidValue(format!(
+                "compressed regions expand to more than {} bytes (see set_max_decompressed_size)",
+                limit
+            ))),
+        }
+    }
+
+    /// The error for a read past the readable bytes. A frame's bytes were all
+    /// there when it was entered, so running out inside one means the data is
+    /// malformed; reported as `UnexpectedEof`, a streaming caller would keep
+    /// waiting for input that cannot help.
+    #[cold]
+    fn end_of_input(&self) -> BinSchemaError {
+        if self.in_frame {
+            BinSchemaError::InvalidValue("item runs past the declared byte length".to_string())
+        } else {
+            BinSchemaError::UnexpectedEof
+        }
+    }
+
+    /// Start decoding a run of `byte_length` bytes. Until
+    /// [`leave_frame`](Self::leave_frame), reads stop at the end of the run as
+    /// they would at the end of the input.
+    pub fn enter_frame(&mut self, byte_length: usize) -> Result<DecodeFrame<'a>> {
+        let partial = usize::from(self.bit_offset > 0);
+        if byte_length > self.remaining_bytes().saturating_sub(partial) {
+            return Err(self.end_of_input());
+        }
+        let end = self.byte_offset + byte_length;
+        let frame = DecodeFrame {
+            outer_bytes: self.bytes,
+            outer_in_frame: self.in_frame,
+            end: (end, self.bit_offset),
+            last: None,
+        };
+        let outer: &'a [u8] = self.bytes;
+        self.bytes = &outer[..end + partial];
+        self.in_frame = true;
+        Ok(frame)
+    }
+
+    /// Whether another item follows in the frame. Fails if the previous item
+    /// took no input: such items would repeat forever.
+    #[inline]
+    pub fn next_in_frame(&self, frame: &mut DecodeFrame<'a>) -> Result<bool> {
+        let cursor = (self.byte_offset, self.bit_offset);
+        if cursor >= frame.end {
+            return Ok(false);
+        }
+        if frame.last == Some(cursor) {
+            return Err(BinSchemaError::InvalidValue(
+                "item in a byte-length-prefixed array takes no input, so it can never fill the declared length".to_string(),
+            ));
+        }
+        frame.last = Some(cursor);
+        Ok(true)
+    }
+
+    /// End the frame. Fails unless its items filled it exactly.
+    pub fn leave_frame(&mut self, frame: DecodeFrame<'a>) -> Result<()> {
+        if (self.byte_offset, self.bit_offset) != frame.end {
+            return Err(BinSchemaError::InvalidValue(format!(
+                "items do not fill the declared byte length: ended at byte {} bit {}, frame ends at byte {} bit {}",
+                self.byte_offset, self.bit_offset, frame.end.0, frame.end.1
+            )));
+        }
+        self.bytes = frame.outer_bytes;
+        self.in_frame = frame.outer_in_frame;
+        Ok(())
+    }
+
+    /// Called before each item of an array whose items may take no input; `last`
+    /// starts as `None`. Fails once the decoder has seen more than
+    /// [`MAX_ZERO_WIDTH_ITEMS`] items that took none.
+    #[inline]
+    pub fn next_item(&mut self, last: &mut Option<(usize, u8)>) -> Result<()> {
+        let cursor = (self.byte_offset, self.bit_offset);
+        if *last == Some(cursor) {
+            self.zero_width_items += 1;
+            if self.zero_width_items > MAX_ZERO_WIDTH_ITEMS {
+                return Err(BinSchemaError::InvalidValue(
+                    "too many array items that take no input".to_string(),
+                ));
+            }
+        }
+        *last = Some(cursor);
+        Ok(())
+    }
+
+    /// The cursor and the readable bytes, for [`restore`](Self::restore).
+    #[inline]
+    pub fn save(&self) -> DecodeView<'a> {
+        DecodeView {
+            bytes: self.bytes,
+            in_frame: self.in_frame,
+            byte_offset: self.byte_offset,
+            bit_offset: self.bit_offset,
+        }
+    }
+
+    /// [`save`](Self::save), then make the whole input readable for a read at an
+    /// absolute position, which may lie outside the current frame.
+    #[inline]
+    pub fn view_input(&mut self) -> DecodeView<'a> {
+        let view = self.save();
+        self.bytes = self.input;
+        self.in_frame = false;
+        view
+    }
+
+    /// Go back to a saved cursor and its readable bytes.
+    #[inline]
+    pub fn restore(&mut self, view: DecodeView<'a>) {
+        self.bytes = view.bytes;
+        self.in_frame = view.in_frame;
+        self.byte_offset = view.byte_offset;
+        self.bit_offset = view.bit_offset;
     }
 
     #[inline]
@@ -521,7 +868,7 @@ impl<'a> BitStreamDecoder<'a> {
         // Fast path: MSB-first reads of <=8 bits
         if self.bit_order == BitOrder::MsbFirst && num_bits <= 8 {
             if self.byte_offset >= self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let bits_available = 8 - self.bit_offset;
             if num_bits <= bits_available {
@@ -539,7 +886,7 @@ impl<'a> BitStreamDecoder<'a> {
             }
             // Cross byte boundary — read from two bytes
             if self.byte_offset + 1 >= self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let bits_from_first = bits_available;
             let bits_from_second = num_bits - bits_from_first;
@@ -575,7 +922,7 @@ impl<'a> BitStreamDecoder<'a> {
     #[inline]
     fn read_single_bit(&mut self) -> Result<u8> {
         if self.byte_offset >= self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
 
         let bit_index = match self.bit_order {
@@ -599,19 +946,24 @@ impl<'a> BitStreamDecoder<'a> {
     /// Only valid when byte-aligned.
     #[inline]
     pub fn read_bytes_vec(&mut self, n: usize) -> Result<Vec<u8>> {
+        self.read_bytes_slice(n).map(<[u8]>::to_vec)
+    }
+
+    /// Read `n` bytes without copying them.
+    pub fn read_bytes_slice(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.bit_offset != 0 {
             return Err(BinSchemaError::AlignmentRequired(
-                "read_bytes_vec requires byte alignment".to_string(),
+                "reading a byte run requires byte alignment".to_string(),
             ));
         }
         // Compare against what is left rather than adding to the offset: `n`
         // often comes straight from the input and could overflow the sum.
         if n > self.remaining_bytes() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
-        let vec = self.bytes[self.byte_offset..self.byte_offset + n].to_vec();
+        let slice = &self.bytes[self.byte_offset..self.byte_offset + n];
         self.byte_offset += n;
-        Ok(vec)
+        Ok(slice)
     }
 
     #[inline]
@@ -619,7 +971,7 @@ impl<'a> BitStreamDecoder<'a> {
         if self.bit_offset == 0 {
             // Byte-aligned: read directly (same as TypeScript fast path)
             if self.byte_offset >= self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let value = self.bytes[self.byte_offset];
             self.byte_offset += 1;
@@ -641,7 +993,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_uint16(&mut self, endianness: Endianness) -> Result<u16> {
         if self.bit_offset == 0 {
             if self.byte_offset + 2 > self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let v = match endianness {
                 Endianness::BigEndian => u16::from_be_bytes([
@@ -675,7 +1027,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_uint32(&mut self, endianness: Endianness) -> Result<u32> {
         if self.bit_offset == 0 {
             if self.byte_offset + 4 > self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let bytes: [u8; 4] = [
                 self.bytes[self.byte_offset],
@@ -713,7 +1065,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_uint64(&mut self, endianness: Endianness) -> Result<u64> {
         if self.bit_offset == 0 {
             if self.byte_offset + 8 > self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let mut bytes = [0u8; 8];
             bytes.copy_from_slice(&self.bytes[self.byte_offset..self.byte_offset + 8]);
@@ -778,7 +1130,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_byte(&mut self) -> Result<u8> {
         debug_assert_eq!(self.bit_offset, 0, "read_byte called when not byte-aligned");
         if self.byte_offset >= self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let value = self.bytes[self.byte_offset];
         self.byte_offset += 1;
@@ -792,7 +1144,7 @@ impl<'a> BitStreamDecoder<'a> {
             "read_u16_le called when not byte-aligned"
         );
         if self.byte_offset + 2 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let v = u16::from_le_bytes([
             self.bytes[self.byte_offset],
@@ -809,7 +1161,7 @@ impl<'a> BitStreamDecoder<'a> {
             "read_u16_be called when not byte-aligned"
         );
         if self.byte_offset + 2 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let v = u16::from_be_bytes([
             self.bytes[self.byte_offset],
@@ -826,7 +1178,7 @@ impl<'a> BitStreamDecoder<'a> {
             "read_u32_le called when not byte-aligned"
         );
         if self.byte_offset + 4 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let bytes: [u8; 4] = [
             self.bytes[self.byte_offset],
@@ -845,7 +1197,7 @@ impl<'a> BitStreamDecoder<'a> {
             "read_u32_be called when not byte-aligned"
         );
         if self.byte_offset + 4 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let bytes: [u8; 4] = [
             self.bytes[self.byte_offset],
@@ -864,7 +1216,7 @@ impl<'a> BitStreamDecoder<'a> {
             "read_u64_le called when not byte-aligned"
         );
         if self.byte_offset + 8 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let mut bytes = [0u8; 8];
         bytes.copy_from_slice(&self.bytes[self.byte_offset..self.byte_offset + 8]);
@@ -879,7 +1231,7 @@ impl<'a> BitStreamDecoder<'a> {
             "read_u64_be called when not byte-aligned"
         );
         if self.byte_offset + 8 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let mut bytes = [0u8; 8];
         bytes.copy_from_slice(&self.bytes[self.byte_offset..self.byte_offset + 8]);
@@ -888,12 +1240,13 @@ impl<'a> BitStreamDecoder<'a> {
     }
 
     /// Reads a variable-length integer with specified encoding
-    /// Supported encodings: "der", "leb128", "ebml", "vlq"
+    /// Supported encodings: "der", "leb128", "leb128_canonical", "ebml", "vlq"
     #[inline]
     pub fn read_varlength(&mut self, encoding: &str) -> Result<u64> {
         match encoding {
             "der" => self.read_varlength_der(),
-            "leb128" => self.read_varlength_leb128(),
+            "leb128" => self.read_leb128(false),
+            "leb128_canonical" => self.read_leb128(true),
             "ebml" => self.read_varlength_ebml(),
             "vlq" => self.read_varlength_vlq(),
             _ => Err(BinSchemaError::InvalidValue(format!(
@@ -924,30 +1277,36 @@ impl<'a> BitStreamDecoder<'a> {
         Ok(((u >> 1) as i64) ^ -((u & 1) as i64))
     }
 
-    /// Signed LEB128 (SLEB128) decoding with sign extension.
+    /// Signed LEB128 (SLEB128) decoding limited to 64-bit signed range with sign extension.
     #[inline]
     fn read_varlength_sleb128(&mut self) -> Result<i64> {
-        let mut result: i64 = 0;
-        let mut shift: u32 = 0;
-        let mut byte: u8;
+        let mut result: u64 = 0;
+        let mut index: u32 = 0;
         loop {
-            byte = self.read_uint8()?;
-            result |= ((byte & 0x7F) as i64) << shift;
-            shift += 7;
+            let byte = self.read_uint8()?;
+            let payload = byte & 0x7F;
+            if index == 9 {
+                // Tenth byte carries only bit 63 (sign bit) + 6 sign-extension bits.
+                if (byte & 0x80) != 0 || (payload != 0x00 && payload != 0x7F) {
+                    return Err(BinSchemaError::InvalidEncoding(
+                        "SLEB128 value too large (exceeds 64 bits)".to_string(),
+                    ));
+                }
+                if payload == 0x7F {
+                    result |= 1u64 << 63;
+                }
+                return Ok(result as i64);
+            }
+            result |= (payload as u64) << (7 * index);
             if (byte & 0x80) == 0 {
-                break;
+                let shift = 7 * (index + 1);
+                if (byte & 0x40) != 0 {
+                    result |= !0u64 << shift;
+                }
+                return Ok(result as i64);
             }
-            if shift > 70 {
-                return Err(BinSchemaError::InvalidEncoding(
-                    "SLEB128 value too large".to_string(),
-                ));
-            }
+            index += 1;
         }
-        // Sign-extend if the sign bit (0x40) of the final byte is set.
-        if shift < 64 && (byte & 0x40) != 0 {
-            result |= -1i64 << shift;
-        }
-        Ok(result)
     }
 
     /// DER encoding: Short form (0-127) or long form (0x80+N followed by N bytes)
@@ -958,6 +1317,11 @@ impl<'a> BitStreamDecoder<'a> {
             Ok(first as u64)
         } else {
             let num_bytes = (first & 0x7F) as usize;
+            if num_bytes == 0 {
+                return Err(BinSchemaError::InvalidEncoding(
+                    "DER indefinite length (0x80) not supported".to_string(),
+                ));
+            }
             if num_bytes > 8 {
                 return Err(BinSchemaError::InvalidEncoding(
                     "DER variable length too large".to_string(),
@@ -967,6 +1331,11 @@ impl<'a> BitStreamDecoder<'a> {
             for _ in 0..num_bytes {
                 value = (value << 8) | self.read_uint8()? as u64;
             }
+            if value < 128 || value >> (8 * (num_bytes - 1)) == 0 {
+                return Err(BinSchemaError::InvalidEncoding(
+                    "DER length encoding is not minimal".to_string(),
+                ));
+            }
             Ok(value)
         }
     }
@@ -974,25 +1343,45 @@ impl<'a> BitStreamDecoder<'a> {
     /// LEB128 encoding: 7 bits per byte, continuation bit in MSB, little-endian
     #[inline]
     fn read_varlength_leb128(&mut self) -> Result<u64> {
+        self.read_leb128(false)
+    }
+
+    /// Unsigned LEB128 limited to 64 bits. The tenth byte may only carry bit 63;
+    /// later bytes may only pad (plain form). The canonical form also rejects
+    /// over-long encodings (a multi-byte encoding whose last byte is 0x00) and
+    /// any byte past the tenth, so each value has exactly one encoding.
+    #[inline]
+    fn read_leb128(&mut self, canonical: bool) -> Result<u64> {
         let mut result = 0u64;
-        let mut shift = 0u32;
+        let mut index = 0u32;
 
         loop {
             let byte = self.read_uint8()?;
-            result |= ((byte & 0x7F) as u64) << shift;
-            shift += 7;
-
-            if shift > 64 {
+            let payload = byte & 0x7F;
+            let allowed = match index {
+                0..=8 => 0x7F,
+                9 => 0x01,
+                _ => 0x00,
+            };
+            if payload & !allowed != 0 || (canonical && index == 9 && byte & 0x80 != 0) {
                 return Err(BinSchemaError::InvalidEncoding(
                     "LEB128 value too large".to_string(),
                 ));
             }
+            if index < 10 {
+                result |= (payload as u64) << (7 * index);
+            }
 
             if (byte & 0x80) == 0 {
-                break;
+                if canonical && byte == 0 && index > 0 {
+                    return Err(BinSchemaError::InvalidEncoding(
+                        "LEB128 encoding is not minimal (over-long form)".to_string(),
+                    ));
+                }
+                return Ok(result);
             }
+            index += 1;
         }
-        Ok(result)
     }
 
     /// EBML encoding: Leading zeros indicate width, self-synchronizing
@@ -1004,7 +1393,7 @@ impl<'a> BitStreamDecoder<'a> {
         let mut width = 1u8;
         let mut mask = 0x80u8;
 
-        while (first_byte & mask) == 0 && width < 8 {
+        while width <= 8 && (first_byte & mask) == 0 {
             width += 1;
             mask >>= 1;
         }
@@ -1084,6 +1473,16 @@ impl<'a> BitStreamDecoder<'a> {
         claimed.min(self.remaining_bytes())
     }
 
+    /// [`capacity_hint`](Self::capacity_hint) for items that each take at least
+    /// `min_item_bytes` encoded bytes: no more of them than the bytes left can
+    /// hold. An in-memory item can be far larger than its encoding, so capping by
+    /// the item count alone still lets a forged count reserve many times the
+    /// input's size.
+    #[inline]
+    pub fn capacity_hint_sized(&self, claimed: usize, min_item_bytes: usize) -> usize {
+        claimed.min(self.remaining_bytes() / min_item_bytes.max(1))
+    }
+
     /// Seeks to a specific byte position in the stream
     /// Note: This resets the bit offset to 0
     #[inline]
@@ -1103,7 +1502,7 @@ impl<'a> BitStreamDecoder<'a> {
     #[inline]
     pub fn peek_uint8(&self) -> Result<u8> {
         if self.byte_offset >= self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         // If we're in the middle of a byte, we can't peek properly
         if self.bit_offset != 0 {
@@ -1118,7 +1517,7 @@ impl<'a> BitStreamDecoder<'a> {
     #[inline]
     pub fn peek_uint16(&self, endianness: Endianness) -> Result<u16> {
         if self.byte_offset + 2 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         if self.bit_offset != 0 {
             return Err(BinSchemaError::AlignmentRequired(
@@ -1143,7 +1542,7 @@ impl<'a> BitStreamDecoder<'a> {
     #[inline]
     pub fn peek_uint32(&self, endianness: Endianness) -> Result<u32> {
         if self.byte_offset + 4 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         if self.bit_offset != 0 {
             return Err(BinSchemaError::AlignmentRequired(
@@ -1172,6 +1571,118 @@ impl<'a> BitStreamDecoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nesting_limit_covers_regions() {
+        fn descend(decoder: &mut BitStreamDecoder<'_>, levels: usize, limit: usize) -> Result<()> {
+            if levels == 0 {
+                return Ok(());
+            }
+            decoder.nested_within(limit, |decoder| {
+                let mut region = decoder.enter_region(&[1], BitOrder::MsbFirst);
+                descend(&mut region, levels - 1, limit)
+            })
+        }
+        let mut decoder = BitStreamDecoder::new(&[1], BitOrder::MsbFirst);
+        descend(&mut decoder, 3, 3).unwrap();
+        assert!(matches!(
+            descend(&mut decoder, 4, 3),
+            Err(BinSchemaError::InvalidValue(_))
+        ));
+        // A failure leaves no level behind.
+        descend(&mut decoder, 3, 3).unwrap();
+    }
+
+    fn read_leb(bytes: &[u8], encoding: &str) -> Result<u64> {
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
+        decoder.read_varlength(encoding)
+    }
+
+    const U64_MAX_LEB: [u8; 10] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+
+    #[test]
+    fn canonical_leb128_round_trips_minimal_forms() {
+        for value in [0u64, 127, 128, 16383, 16384, u64::MAX] {
+            let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+            encoder.write_varlength(value, "leb128_canonical").unwrap();
+            let bytes = encoder.finish();
+            assert_eq!(read_leb(&bytes, "leb128_canonical").unwrap(), value);
+        }
+        assert_eq!(
+            read_leb(&U64_MAX_LEB, "leb128_canonical").unwrap(),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn canonical_leb128_rejects_over_long_forms() {
+        let over_long: [&[u8]; 4] = [
+            &[0x80, 0x00],
+            &[0x81, 0x00],
+            &[0xff, 0x00],
+            &[0x80, 0x80, 0x00],
+        ];
+        for bytes in over_long {
+            assert!(
+                matches!(
+                    read_leb(bytes, "leb128_canonical"),
+                    Err(BinSchemaError::InvalidEncoding(_))
+                ),
+                "{bytes:02x?}"
+            );
+            // Plain LEB128 accepts the padded form.
+            assert!(read_leb(bytes, "leb128").is_ok(), "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn leb128_rejects_values_above_64_bits() {
+        let tenth_too_big = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02];
+        let padded_past_ten = [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01,
+        ];
+        let cases: [&[u8]; 2] = [&tenth_too_big, &padded_past_ten];
+        for bytes in cases {
+            for encoding in ["leb128", "leb128_canonical"] {
+                assert!(
+                    matches!(
+                        read_leb(bytes, encoding),
+                        Err(BinSchemaError::InvalidEncoding(_))
+                    ),
+                    "{encoding} {bytes:02x?}"
+                );
+            }
+        }
+        assert_eq!(read_leb(&U64_MAX_LEB, "leb128").unwrap(), u64::MAX);
+        // An eleventh byte is never canonical, even one that carries no bits.
+        let eleven_bytes = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x81, 0x00,
+        ];
+        assert!(matches!(
+            read_leb(&eleven_bytes, "leb128_canonical"),
+            Err(BinSchemaError::InvalidEncoding(_))
+        ));
+        assert_eq!(read_leb(&eleven_bytes, "leb128").unwrap(), u64::MAX);
+        // Padding past the tenth byte that carries no bits is still plain LEB128.
+        let padded_zero = [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+        ];
+        assert_eq!(read_leb(&padded_zero, "leb128").unwrap(), 0);
+    }
+
+    #[test]
+    fn capacity_hint_sized_is_capped_by_how_many_items_the_bytes_left_hold() {
+        let bytes = [0u8; 10];
+        let mut decoder = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+        assert_eq!(decoder.capacity_hint_sized(usize::MAX, 4), 2);
+        assert_eq!(decoder.capacity_hint_sized(1, 4), 1);
+        assert_eq!(decoder.capacity_hint_sized(usize::MAX, 11), 0);
+        // A zero minimum is treated as one byte, like capacity_hint.
+        assert_eq!(decoder.capacity_hint_sized(usize::MAX, 0), 10);
+
+        decoder.read_bytes_vec(3).unwrap();
+        assert_eq!(decoder.capacity_hint_sized(usize::MAX, 4), 1);
+    }
 
     #[test]
     fn capacity_hint_is_capped_by_the_bytes_left() {
@@ -1204,6 +1715,152 @@ mod tests {
         ));
         assert_eq!(decoder.read_bytes_vec(2).unwrap(), vec![2, 3]);
         assert_eq!(decoder.remaining_bytes(), 0);
+    }
+
+    #[test]
+    fn write_length_takes_every_value_the_width_holds() {
+        for (width, max) in [(1u8, 0xFFu64), (2, 0xFFFF), (4, 0xFFFF_FFFF), (8, u64::MAX)] {
+            let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+            encoder
+                .write_length(max, width, Endianness::LittleEndian)
+                .unwrap();
+            assert_eq!(encoder.finish(), vec![0xFF; width as usize]);
+        }
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        encoder
+            .write_length(0x0102, 2, Endianness::BigEndian)
+            .unwrap();
+        encoder
+            .write_length(0x0102, 2, Endianness::LittleEndian)
+            .unwrap();
+        assert_eq!(encoder.finish(), vec![1, 2, 2, 1]);
+    }
+
+    #[test]
+    fn write_length_rejects_overflow_without_writing() {
+        for (width, value) in [(1u8, 0x100u64), (2, 0x1_0000), (4, 0x1_0000_0000), (3, 1)] {
+            let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+            assert!(matches!(
+                encoder.write_length(value, width, Endianness::BigEndian),
+                Err(BinSchemaError::InvalidValue(_))
+            ));
+            assert!(encoder.finish().is_empty());
+        }
+    }
+
+    #[test]
+    fn frame_bounds_reads_and_has_to_be_filled() {
+        let bytes = [1u8, 2, 3, 4];
+        let mut decoder = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+        assert!(matches!(
+            decoder.enter_frame(usize::MAX),
+            Err(BinSchemaError::UnexpectedEof)
+        ));
+
+        let mut frame = decoder.enter_frame(3).unwrap();
+        assert!(decoder.next_in_frame(&mut frame).unwrap());
+        decoder.read_uint16(Endianness::BigEndian).unwrap();
+        assert!(decoder.next_in_frame(&mut frame).unwrap());
+        // One byte is left in the frame, though the input has two.
+        assert!(matches!(
+            decoder.read_uint16(Endianness::BigEndian),
+            Err(BinSchemaError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            decoder.enter_frame(2),
+            Err(BinSchemaError::InvalidValue(_))
+        ));
+        decoder.read_uint8().unwrap();
+        assert!(!decoder.next_in_frame(&mut frame).unwrap());
+        decoder.leave_frame(frame).unwrap();
+        assert_eq!(decoder.read_uint8().unwrap(), 4);
+        assert!(matches!(
+            decoder.read_uint8(),
+            Err(BinSchemaError::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn frame_rejects_unfilled_and_zero_width_items() {
+        let bytes = [1u8, 2];
+        let mut decoder = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+        let mut frame = decoder.enter_frame(2).unwrap();
+        assert!(decoder.next_in_frame(&mut frame).unwrap());
+        assert!(matches!(
+            decoder.next_in_frame(&mut frame),
+            Err(BinSchemaError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            decoder.leave_frame(frame),
+            Err(BinSchemaError::InvalidValue(_))
+        ));
+    }
+
+    #[test]
+    fn zero_width_items_share_one_budget_per_decoder() {
+        let bytes = [1u8, 2];
+        let mut decoder = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+        // The first item of a run, and items that took input, cost nothing.
+        for _ in 0..2 {
+            let mut last = None;
+            decoder.next_item(&mut last).unwrap();
+            for _ in 0..MAX_ZERO_WIDTH_ITEMS / 2 {
+                decoder.next_item(&mut last).unwrap();
+            }
+        }
+        let mut last = None;
+        decoder.next_item(&mut last).unwrap();
+        decoder.read_bits(1).unwrap();
+        decoder.next_item(&mut last).unwrap();
+        assert!(matches!(
+            decoder.next_item(&mut last),
+            Err(BinSchemaError::InvalidValue(_))
+        ));
+    }
+
+    #[test]
+    fn frame_keeps_an_unaligned_start() {
+        let bytes = [0xAB, 0xCD, 0xEF];
+        let mut decoder = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+        decoder.read_bits(4).unwrap();
+        assert!(decoder.enter_frame(3).is_err());
+        let mut frame = decoder.enter_frame(1).unwrap();
+        assert!(decoder.next_in_frame(&mut frame).unwrap());
+        assert_eq!(decoder.read_bits(8).unwrap(), 0xBC);
+        assert!(!decoder.next_in_frame(&mut frame).unwrap());
+        decoder.leave_frame(frame).unwrap();
+        assert_eq!(decoder.read_bits(4).unwrap(), 0xD);
+    }
+
+    #[test]
+    fn view_input_reads_outside_the_frame_and_restores_it() {
+        let bytes = [1u8, 2, 3, 4];
+        let mut decoder = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+        let frame = decoder.enter_frame(2).unwrap();
+        decoder.read_bits(3).unwrap();
+        let view = decoder.view_input();
+        decoder.seek(3).unwrap();
+        assert_eq!(decoder.read_uint8().unwrap(), 4);
+        decoder.restore(view);
+        decoder.read_bits(5).unwrap();
+        assert_eq!(decoder.read_uint8().unwrap(), 2);
+        assert!(matches!(
+            decoder.read_uint8(),
+            Err(BinSchemaError::InvalidValue(_))
+        ));
+        decoder.leave_frame(frame).unwrap();
+    }
+
+    #[test]
+    fn whole_byte_length_rejects_a_partial_byte() {
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        encoder.write_uint8(1);
+        assert_eq!(encoder.whole_byte_length().unwrap(), 1);
+        encoder.write_bits(1, 4).unwrap();
+        assert!(matches!(
+            encoder.whole_byte_length(),
+            Err(BinSchemaError::AlignmentRequired(_))
+        ));
     }
 
     #[test]
@@ -1337,5 +1994,45 @@ mod tests {
         enc_generic.write_uint64(0x0102030405060708, Endianness::LittleEndian);
 
         assert_eq!(enc_aligned.finish(), enc_generic.finish());
+    }
+
+    #[test]
+    fn sleb128_i64_extremes_and_overflow_do_not_panic() {
+        for value in [i64::MIN, i64::MAX, -1, 0] {
+            let mut enc = BitStreamEncoder::new(BitOrder::MsbFirst);
+            enc.write_varlength_signed(value, "leb128_signed").unwrap();
+            let bytes = enc.finish();
+            let mut dec = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+            assert_eq!(dec.read_varlength_signed("leb128_signed").unwrap(), value);
+        }
+        // 10th-byte overflow and 11-byte continuation must return InvalidEncoding, never panic.
+        for bad in [
+            vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
+            vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7e],
+            vec![
+                0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+            ],
+        ] {
+            let mut dec = BitStreamDecoder::new(&bad, BitOrder::MsbFirst);
+            assert!(matches!(
+                dec.read_varlength_signed("leb128_signed"),
+                Err(BinSchemaError::InvalidEncoding(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn der_rejects_indefinite_length_and_ebml_rejects_zero() {
+        let mut dec = BitStreamDecoder::new(&[0x80], BitOrder::MsbFirst);
+        assert!(matches!(
+            dec.read_varlength("der"),
+            Err(BinSchemaError::InvalidEncoding(_))
+        ));
+
+        let mut dec2 = BitStreamDecoder::new(&[0x00, 0, 0, 0, 0, 0, 0, 0], BitOrder::MsbFirst);
+        assert!(matches!(
+            dec2.read_varlength("ebml"),
+            Err(BinSchemaError::InvalidEncoding(_))
+        ));
     }
 }
