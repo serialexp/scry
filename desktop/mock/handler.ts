@@ -200,6 +200,30 @@ function parseIfMatch(req: IncomingMessage): string {
 function arrowQueryResponse(ipcBytes: Uint8Array, totalRows: bigint): Uint8Array {
   return concatBytes(
     queryFrame("SchemaMsg", { ipc_bytes: Array.from(ipcBytes) }),
+    queryFrame("QueryStats", {
+      server_total_us: 18_400n,
+      admission_wait_us: 120n,
+      catalog_us: 850n,
+      cache_lookup_us: 140n,
+      live_fetch_us: 1_900n,
+      register_us: 900n,
+      plan_us: 1_100n,
+      execute_us: 11_800n,
+      serialize_us: 720n,
+      write_us: 310n,
+      postings_fetch_us: 640n,
+      bloom_fetch_us: 0n,
+      df_opening_us: 3_200n,
+      df_scanning_us: 6_900n,
+      df_compute_us: 1_400n,
+      cache_hit: 0,
+      attempts: 1,
+      blocks_considered: 12,
+      blocks_scanned: 4,
+      bytes_scanned: 245_760n,
+      node_id: "queryd-mock-0",
+      live_nodes: [{ addr: "10.0.0.10:4000", elapsed_us: 1_900n, rows: totalRows, ok: 1 }],
+    }),
     queryFrame("EndOfStream", { total_rows: totalRows }),
   );
 }
