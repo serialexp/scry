@@ -38,12 +38,11 @@
 
 ## Compaction memory follow-ups (found 2026-12-23)
 
-- Merges still hold one whole compressed row group per input. That alone is
-  224-304 MiB for eight L1 blocks on gothab, above scry-server's 256 MiB
-  non-DataFusion budget, so L1 and larger merges are refused there (gothab keeps
-  the limit low on purpose, to expose this). Read a bounded run of pages per
-  input through the parquet offset index, for the main file and the postings,
-  and charge admission for that run.
+- Large metrics merges are slow for their size: in the `merge_memory` harness an
+  L1->L2 merge of 9.5 million rows takes about 35 s to write 25 MiB, with or
+  without page reads. Profile it before changing anything.
+- Decoded batches are now the largest item in a merge estimate: 64 MiB for eight
+  inputs, from a flat 4 MiB cap per batch, when real batches are far smaller.
 
 ## Agent scraping follow-ups (found 2026-12-22)
 

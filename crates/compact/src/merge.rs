@@ -26,6 +26,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use arrow::array::{Array, ListArray, StringArray, UInt64Array};
 use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_expr::{expressions::Column, LexOrdering, PhysicalSortExpr};
@@ -36,15 +37,18 @@ use datafusion::physical_plan::{
     ExecutionPlan,
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::buffered::BufWriter as ObjectStoreWriter;
 use object_store::{path::Path as ObjPath, ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-use parquet::arrow::async_reader::{
-    ParquetObjectReader, ParquetRecordBatchStream, ParquetRecordBatchStreamBuilder,
-};
+use parquet::arrow::async_reader::ParquetObjectReader;
 use parquet::arrow::AsyncArrowWriter;
-use parquet::file::metadata::{FooterTail, ParquetMetaDataReader};
+use parquet::basic::Type as PhysicalType;
+use parquet::file::metadata::{
+    ColumnChunkMetaData, FooterTail, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
+};
+use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use scry_block::postings::{postings_record_batch, postings_schema, PostingsEntry};
 use scry_block::{
     block_path, compacted_ancestor_closure, logs_physical_schema_v1, logs_physical_schema_v2,
@@ -53,15 +57,35 @@ use scry_block::{
 use scry_catalog::CatalogEntry;
 use uuid::Uuid;
 
+use crate::page_runs::{stream_runs, RunPlan};
+
 const SCAN_BATCH_ROWS: usize = 256;
 const MAX_FOOTER_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PARTITION_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 struct ParquetPartition {
-    reader: ParquetObjectReader,
+    store: Arc<dyn ObjectStore>,
+    path: ObjPath,
     metadata: ArrowReaderMetadata,
+    plan: RunPlan,
     batch_bytes: u64,
+}
+
+impl ParquetPartition {
+    fn stream(
+        &self,
+        batch_rows: usize,
+    ) -> BoxStream<'static, Result<RecordBatch, parquet::errors::ParquetError>> {
+        stream_runs(
+            self.store.clone(),
+            self.path.clone(),
+            self.metadata.clone(),
+            &self.plan,
+            batch_rows,
+        )
+        .boxed()
+    }
 }
 
 impl PartitionStream for ParquetPartition {
@@ -74,27 +98,18 @@ impl PartitionStream for ParquetPartition {
         context: Arc<datafusion::execution::TaskContext>,
     ) -> SendableRecordBatchStream {
         use datafusion::error::DataFusionError;
-        let reader = self.reader.clone();
-        let metadata = self.metadata.clone();
         let batch_bytes = self.batch_bytes;
         let rows = context.session_config().batch_size();
-        let stream = futures::stream::once(async move {
-            let batches = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata)
-                .with_batch_size(rows)
-                .build()
-                .map_err(DataFusionError::from)?;
-            Ok::<_, DataFusionError>(batches.map(move |batch| {
-                let batch = batch.map_err(DataFusionError::from)?;
-                let actual = batch.get_array_memory_size() as u64;
-                if actual > batch_bytes {
-                    return Err(DataFusionError::ResourcesExhausted(format!(
-                        "compaction input batch used {actual} bytes, above its {batch_bytes}-byte allowance"
-                    )));
-                }
-                Ok(batch)
-            }))
-        })
-        .try_flatten();
+        let stream = self.stream(rows).map(move |batch| {
+            let batch = batch.map_err(DataFusionError::from)?;
+            let actual = batch.get_array_memory_size() as u64;
+            if actual > batch_bytes {
+                return Err(DataFusionError::ResourcesExhausted(format!(
+                    "compaction input batch used {actual} bytes, above its {batch_bytes}-byte allowance"
+                )));
+            }
+            Ok(batch)
+        });
         Box::pin(RecordBatchStreamAdapter::new(self.schema().clone(), stream))
     }
 }
@@ -243,7 +258,7 @@ struct SignalSpec {
 }
 
 struct PostingsCursor {
-    stream: ParquetRecordBatchStream<ParquetObjectReader>,
+    stream: BoxStream<'static, Result<RecordBatch, parquet::errors::ParquetError>>,
     row_budget: u64,
 }
 
@@ -462,13 +477,24 @@ pub struct MergeEstimate {
     pub bloom: u64,
     /// Unioned `series_types` map.
     pub series_types: u64,
-    /// Per-input main parquet readers during the ordered merge.
-    pub main_read: u64,
+    /// Compressed page runs held by the main parquet readers.
+    pub main_runs: u64,
+    /// Decompressed pages held by the main parquet readers.
+    pub main_pages: u64,
+    /// Decoded batches waiting for the ordered merge.
+    pub main_batches: u64,
     /// Per-input postings cursors during the postings union.
     pub postings_merge: u64,
 }
 
 impl MergeEstimate {
+    /// Every input's main parquet reader during the ordered merge.
+    pub fn main_read(&self) -> u64 {
+        self.main_runs
+            .saturating_add(self.main_pages)
+            .saturating_add(self.main_batches)
+    }
+
     /// Bytes requested from admission.
     pub fn total(&self) -> u64 {
         self.fixed
@@ -477,7 +503,7 @@ impl MergeEstimate {
             .saturating_add(self.fingerprints)
             .saturating_add(self.bloom)
             .saturating_add(self.series_types)
-            .saturating_add(self.main_read.max(self.postings_merge))
+            .saturating_add(self.main_read().max(self.postings_merge))
     }
 }
 
@@ -489,7 +515,8 @@ impl std::fmt::Display for MergeEstimate {
             f,
             "estimate {:.1} MiB = fixed {:.1} + footers {:.1} + input metas {:.1} + \
              fingerprints {:.1} + bloom {:.1} + series types {:.1} + \
-             max(main read {:.1}, postings merge {:.1})",
+             max(main read {:.1} [runs {:.1} + pages {:.1} + batches {:.1}], \
+             postings merge {:.1})",
             mib(self.total()),
             mib(self.fixed),
             mib(self.footers),
@@ -497,7 +524,10 @@ impl std::fmt::Display for MergeEstimate {
             mib(self.fingerprints),
             mib(self.bloom),
             mib(self.series_types),
-            mib(self.main_read),
+            mib(self.main_read()),
+            mib(self.main_runs),
+            mib(self.main_pages),
+            mib(self.main_batches),
             mib(self.postings_merge),
         )
     }
@@ -550,7 +580,9 @@ async fn prepare_inputs(
     );
     let expected_schema = expected_main_schema(signal, inputs[0].meta.schema_version)?;
     let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::with_capacity(inputs.len());
-    let mut main_read_bytes = 0u64;
+    let mut main_runs = 0u64;
+    let mut main_pages = 0u64;
+    let mut main_batches = 0u64;
     let mut metadata_bytes = 0u64;
     let mut postings = Vec::new();
     let mut postings_cursor_bytes = 0u64;
@@ -565,16 +597,15 @@ async fn prepare_inputs(
                 input.meta.schema_version
             );
         }
-        let (row_groups, largest_decoded) = row_group_sizes(&main.metadata);
-        // Every scanner holds one group's compressed column chunks, one
-        // decoded page per column, and two decoded batches waiting for the
-        // merge.
+        let (decoded_pages, largest_decoded) = row_group_sizes(&main.metadata);
+        // Every scanner holds one run of compressed pages, one decoded page
+        // per column, and two decoded batches waiting for the merge.
         main.batch_bytes = largest_decoded
             .saturating_mul(2)
             .clamp(256 * 1024, MAX_PARTITION_BATCH_BYTES);
-        main_read_bytes = main_read_bytes
-            .saturating_add(row_groups)
-            .saturating_add(main.batch_bytes * 2);
+        main_runs = main_runs.saturating_add(main.plan.resident);
+        main_pages = main_pages.saturating_add(decoded_pages);
+        main_batches = main_batches.saturating_add(main.batch_bytes * 2);
         partitions.push(Arc::new(main) as Arc<dyn PartitionStream>);
 
         if spec.fp_col.is_some() && input.meta.has_postings {
@@ -585,28 +616,25 @@ async fn prepare_inputs(
                 "invalid postings schema for {}",
                 input.meta.uuid
             );
-            let (row_groups, largest_decoded) = row_group_sizes(&sidecar.metadata);
-            // The physical uncompressed size does not include expanded
-            // dictionary values or decoded LIST offsets and UInt64 buffers.
-            // One row can reference at most two dictionary strings and every
-            // level entry in the fingerprint column.
-            let largest_list = sidecar
-                .metadata
-                .metadata()
-                .row_groups()
-                .iter()
-                .map(|rg| (rg.column(2).num_values().max(0) as u64).saturating_mul(8))
-                .max()
-                .unwrap_or(0);
-            let row_bytes = largest_decoded
-                .saturating_add(largest_list)
+            let (decoded_pages, _) = row_group_sizes(&sidecar.metadata);
+            let (strings, list) =
+                largest_postings_row(&sidecar.metadata, input.meta.meta_json_size_bytes);
+            // Arrow grows the decoded list by doubling.
+            let row_bytes = strings
+                .saturating_add(list.saturating_mul(2))
                 .saturating_add(4096);
-            postings_row_bytes = postings_row_bytes.saturating_add(row_bytes);
-            // Parquet retains the fetched chunks and decoder state while Arrow
-            // and the owned current row are both live for this cursor.
+            postings_row_bytes = postings_row_bytes
+                .saturating_add(strings)
+                .saturating_add(list)
+                .saturating_add(4096);
+            // Each cursor holds a run of compressed pages, its decoder state,
+            // the decoded row, and the owned copy waiting in the heap.
             postings_cursor_bytes = postings_cursor_bytes
-                .saturating_add(row_groups)
-                .saturating_add(row_bytes.saturating_mul(2));
+                .saturating_add(sidecar.plan.resident)
+                .saturating_add(decoded_pages)
+                .saturating_add(row_bytes)
+                .saturating_add(strings)
+                .saturating_add(list);
             postings.push((sidecar, row_bytes));
         }
     }
@@ -617,7 +645,9 @@ async fn prepare_inputs(
         fingerprints: budgets.fingerprints,
         bloom: budgets.bloom,
         series_types: budgets.series_types,
-        main_read: main_read_bytes,
+        main_runs,
+        main_pages,
+        main_batches,
         postings_merge: postings_cursor_bytes.saturating_add(postings_row_bytes.saturating_mul(3)),
     };
     Ok(PreparedInputs {
@@ -1034,12 +1064,10 @@ async fn merge_postings_streaming(
 ) -> Result<u64> {
     let mut cursors = Vec::with_capacity(inputs.len());
     for (input, row_budget) in inputs {
-        let stream =
-            ParquetRecordBatchStreamBuilder::new_with_metadata(input.reader, input.metadata)
-                .with_batch_size(1)
-                .build()
-                .context("build input postings stream")?;
-        cursors.push(PostingsCursor { stream, row_budget });
+        cursors.push(PostingsCursor {
+            stream: input.stream(1),
+            row_budget,
+        });
     }
 
     let props = block_cfg.postings_writer_props()?;
@@ -1178,18 +1206,98 @@ async fn open_parquet(
         store.get_range(&path, offset..end).await?
     };
     let metadata = ParquetMetaDataReader::decode_metadata(&bytes)?;
+    let metadata = load_offset_index(store, &path, object.size, metadata).await?;
     *metadata_bytes = metadata_bytes.saturating_add(metadata.memory_size() as u64);
     use crate::resource::MAX_MERGE_METADATA_BYTES;
     if *metadata_bytes > MAX_MERGE_METADATA_BYTES {
         return Err(sidecar_limit("parquet metadata", MAX_MERGE_METADATA_BYTES));
     }
     let metadata = ArrowReaderMetadata::try_new(Arc::new(metadata), ArrowReaderOptions::new())?;
-    let reader = ParquetObjectReader::new(store.clone(), path).with_file_size(object.size);
+    let plan = RunPlan::new(metadata.metadata());
     Ok(ParquetPartition {
-        reader,
+        store: store.clone(),
+        path,
         metadata,
+        plan,
         batch_bytes: 0,
     })
+}
+
+/// Add the offset index, which locates every page, to a decoded footer. A file
+/// without one, or with an implausibly large one, is returned as it was and is
+/// then read by whole row groups.
+async fn load_offset_index(
+    store: &Arc<dyn ObjectStore>,
+    path: &ObjPath,
+    file_size: u64,
+    metadata: ParquetMetaData,
+) -> Result<ParquetMetaData> {
+    let mut index_bytes = 0u64;
+    for column in metadata
+        .row_groups()
+        .iter()
+        .flat_map(|group| group.columns())
+    {
+        let (Some(offset), Some(length)) =
+            (column.offset_index_offset(), column.offset_index_length())
+        else {
+            return Ok(metadata);
+        };
+        let (Ok(offset), Ok(length)) = (u64::try_from(offset), u64::try_from(length)) else {
+            return Ok(metadata);
+        };
+        if offset.saturating_add(length) > file_size {
+            return Ok(metadata);
+        }
+        index_bytes = index_bytes.saturating_add(length);
+    }
+    if index_bytes > MAX_FOOTER_BYTES {
+        return Ok(metadata);
+    }
+    let mut reader =
+        ParquetObjectReader::new(store.clone(), path.clone()).with_file_size(file_size);
+    let mut loader = ParquetMetaDataReader::new_with_metadata(metadata)
+        .with_column_index_policy(PageIndexPolicy::Skip)
+        .with_offset_index_policy(PageIndexPolicy::Optional);
+    loader
+        .load_page_index(&mut reader)
+        .await
+        .with_context(|| format!("read offset index of {path}"))?;
+    Ok(loader.finish()?)
+}
+
+/// Fewest JSON bytes one fingerprint takes in `meta.json`. A uniform u64 has
+/// 19 or 20 digits plus a comma; the margin covers rare shorter ones.
+const META_JSON_BYTES_PER_FINGERPRINT: u64 = 16;
+
+/// `(strings, list)` bytes of the largest possible row of a postings file: its
+/// label name and value, and its fingerprints as `u64`s.
+///
+/// The footer only gives each row group's row and fingerprint counts, which on
+/// their own allow one row to hold nearly all of them. A row lists each of the
+/// block's series at most once though, and the block's `meta.json` lists them
+/// all, so its size caps the row further. The cap never goes below the average
+/// row, so a footer that contradicts it still counts.
+fn largest_postings_row(
+    metadata: &ArrowReaderMetadata,
+    meta_json_bytes: Option<u64>,
+) -> (u64, u64) {
+    let series = meta_json_bytes.map_or(u64::MAX, |bytes| bytes / META_JSON_BYTES_PER_FINGERPRINT);
+    let mut strings = 0;
+    let mut list = 0;
+    for group in metadata.metadata().row_groups() {
+        let rows = group.num_rows().max(1) as u64;
+        let values = group.column(2).num_values().max(0) as u64;
+        let largest = values
+            .saturating_sub(rows - 1)
+            .min(series.max(values.div_ceil(rows)));
+        list = list.max(largest.saturating_mul(8));
+        // Neither string can exceed its largest page.
+        strings = strings.max(
+            decoded_page_bound(group.column(0)).saturating_add(decoded_page_bound(group.column(1))),
+        );
+    }
+    (strings, list)
 }
 
 /// Multiplier on a column chunk's mean encoded value size when bounding how
@@ -1206,7 +1314,7 @@ const PAGE_OVERSHOOT_SKEW: u64 = 8;
 /// it reaches the byte limit, checked after each mini-batch of
 /// [`scry_block::PARQUET_WRITE_BATCH_VALUES`] values, so a page is at most
 /// the limit plus one mini-batch. A page can never exceed its whole chunk.
-fn decoded_page_bound(column: &parquet::file::metadata::ColumnChunkMetaData) -> u64 {
+fn decoded_page_bound(column: &ColumnChunkMetaData) -> u64 {
     let uncompressed = column.uncompressed_size().max(0) as u64;
     let values = (column.num_values().max(1)) as u64;
     let mean_value = uncompressed.div_ceil(values);
@@ -1223,41 +1331,92 @@ fn decoded_page_bound(column: &parquet::file::metadata::ColumnChunkMetaData) -> 
     uncompressed.min(page.saturating_mul(pages))
 }
 
-/// `(resident, decoded)` for the input file's largest row group: `resident`
-/// is the reader's peak while streaming one group (its fetched compressed
-/// column chunks plus one decoded page per column), and `decoded` is the
-/// group's full uncompressed size, which sizes batch allowances.
-fn row_group_sizes(metadata: &ArrowReaderMetadata) -> (u64, u64) {
-    let mut resident = 0;
-    let mut decoded = 0;
-    for group in metadata.metadata().row_groups() {
-        let uncompressed = group.total_byte_size().max(0) as u64;
-        let compressed = group.compressed_size().max(0) as u64;
-        let pages = group
-            .columns()
-            .iter()
-            .map(decoded_page_bound)
-            .fold(0u64, u64::saturating_add);
-        // Object-store range coalescing can retain gaps between column chunks.
-        let start = group
-            .columns()
-            .iter()
-            .map(|c| c.byte_range().0)
-            .min()
-            .unwrap_or(0);
-        let end = group
-            .columns()
-            .iter()
-            .map(|c| {
-                let (offset, length) = c.byte_range();
-                offset.saturating_add(length)
-            })
-            .max()
-            .unwrap_or(0);
-        resident = resident.max(pages.saturating_add(compressed.max(end.saturating_sub(start))));
-        decoded = decoded.max(uncompressed);
+/// [`decoded_page_bound`] from the offset index, which gives each page's row
+/// count and string bytes. The writer also closes a page at a row limit, so
+/// pages of narrow columns stay far below the byte limit.
+///
+/// `None` if that does not determine the size: a repeated column (rows are not
+/// values), a dictionary column, or an index that contradicts the footer.
+fn indexed_page_bound(
+    column: &ColumnChunkMetaData,
+    index: &OffsetIndexMetaData,
+    group_rows: u64,
+) -> Option<u64> {
+    let descriptor = column.column_descr();
+    if descriptor.max_rep_level() > 0 || column.dictionary_page_offset().is_some() {
+        return None;
     }
-    (resident, decoded)
+    let (value_bytes, strings) = match column.column_type() {
+        PhysicalType::BOOLEAN => (1, None),
+        PhysicalType::INT32 | PhysicalType::FLOAT => (4, None),
+        PhysicalType::INT64 | PhysicalType::DOUBLE => (8, None),
+        PhysicalType::INT96 => (12, None),
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => (u64::try_from(descriptor.type_length()).ok()?, None),
+        // A length prefix per value, then its bytes.
+        PhysicalType::BYTE_ARRAY => (4, Some(index.unencoded_byte_array_data_bytes()?)),
+    };
+    let locations = index.page_locations();
+    if locations.first()?.first_row_index != 0
+        || strings.is_some_and(|strings| strings.len() != locations.len())
+    {
+        return None;
+    }
+    // Definition levels are run-length encoded, whose worst case is one header
+    // byte per eight levels.
+    let level_bits = u64::from(i16::BITS - descriptor.max_def_level().leading_zeros());
+    let mut largest = 0;
+    for (page, location) in locations.iter().enumerate() {
+        let end = match locations.get(page + 1) {
+            Some(next) => u64::try_from(next.first_row_index).ok()?,
+            None => group_rows,
+        };
+        let rows = end
+            .checked_sub(u64::try_from(location.first_row_index).ok()?)
+            .filter(|rows| *rows > 0)?;
+        let mut bytes = rows.saturating_mul(value_bytes);
+        if let Some(strings) = strings {
+            bytes = bytes.saturating_add(u64::try_from(strings[page]).ok()?);
+        }
+        if level_bits > 0 {
+            bytes = bytes.saturating_add(4 + rows.div_ceil(8).saturating_mul(level_bits + 1));
+        }
+        largest = largest.max(bytes);
+    }
+    Some(largest.min(column.uncompressed_size().max(0) as u64))
+}
+
+/// Sum over one row group's columns of one decoded page each.
+fn group_page_bound(metadata: &ParquetMetaData, row_group: usize) -> u64 {
+    let group = metadata.row_group(row_group);
+    let indexes = metadata
+        .offset_index()
+        .and_then(|index| index.get(row_group));
+    group
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(column, chunk)| {
+            indexes
+                .and_then(|indexes| indexes.get(column))
+                .and_then(|index| indexed_page_bound(chunk, index, group.num_rows().max(0) as u64))
+                .unwrap_or_else(|| decoded_page_bound(chunk))
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+/// `(pages, decoded)` for the input file's largest row group: `pages` is one
+/// decoded page per column, which is all a streaming reader keeps
+/// decompressed, and `decoded` is the group's full uncompressed size, which
+/// sizes batch allowances.
+fn row_group_sizes(metadata: &ArrowReaderMetadata) -> (u64, u64) {
+    let mut largest_pages = 0;
+    let mut decoded = 0;
+    let metadata = metadata.metadata();
+    for (index, group) in metadata.row_groups().iter().enumerate() {
+        largest_pages = largest_pages.max(group_page_bound(metadata, index));
+        decoded = decoded.max(group.total_byte_size().max(0) as u64);
+    }
+    (largest_pages, decoded)
 }
 
 async fn cleanup_paths(store: &Arc<dyn ObjectStore>, paths: &[ObjPath]) {
@@ -1309,7 +1468,7 @@ async fn fetch_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{ArrayRef, StringArray, UInt64Array};
+    use arrow::array::{ArrayRef, StringArray, UInt32Array, UInt64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use parquet::arrow::ArrowWriter;
@@ -1341,12 +1500,17 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![
             Field::new("n", DataType::UInt64, false),
             Field::new("s", DataType::Utf8, false),
+            Field::new("optional", DataType::UInt32, true),
         ]));
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![
                 Arc::new(UInt64Array::from_iter_values(0..ROWS as u64)) as ArrayRef,
                 Arc::new(StringArray::from(strings)) as ArrayRef,
+                // Runs of eight are the worst case for the null levels.
+                Arc::new(UInt32Array::from_iter(
+                    (0..ROWS as u32).map(|row| (row / 8 % 2 == 0).then_some(row)),
+                )),
             ],
         )
         .unwrap();
@@ -1395,19 +1559,54 @@ mod tests {
                 "{}: bound {bound} below decoded page peak {peak}",
                 column.column_path()
             );
+            let pages = column.uncompressed_size() / scry_block::PARQUET_DATA_PAGE_BYTES as i64;
             assert!(
-                !shrinks || bound < column.uncompressed_size() as u64 / 2,
+                !shrinks || pages < 4 || bound < column.uncompressed_size() as u64 / 2,
                 "{}: bound {bound} should stay far below the chunk's {} uncompressed bytes",
                 column.column_path(),
                 column.uncompressed_size()
             );
         }
-        let (resident, decoded) = row_group_sizes(&metadata);
+        let (pages, decoded) = row_group_sizes(&metadata);
         assert_eq!(decoded, group.total_byte_size() as u64);
         assert!(
-            !shrinks || resident < decoded / 4,
-            "reader residency {resident} must not scale with the {decoded}-byte uncompressed group"
+            !shrinks || pages < decoded / 4,
+            "decoded pages {pages} must not scale with the {decoded}-byte uncompressed group"
         );
+    }
+
+    /// The offset index must bound every page the block writer emits, and
+    /// closely: a metrics block has about twenty narrow columns, and charging
+    /// each the 1 MiB page limit refused every L1 merge on gothab.
+    #[test]
+    fn indexed_bound_covers_pages_closely() {
+        let file = encode(BlockBuilderConfig::default().main_writer_props().unwrap());
+        let metadata = ArrowReaderMetadata::load(
+            &file,
+            ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required),
+        )
+        .unwrap();
+        let metadata = metadata.metadata();
+        let group = metadata.row_group(0);
+        let indexes = &metadata.offset_index().unwrap()[0];
+        let mut total = 0;
+        for ((column, index), peak) in group
+            .columns()
+            .iter()
+            .zip(indexes)
+            .zip(decoded_page_peaks(&file))
+        {
+            let bound = indexed_page_bound(column, index, ROWS as u64).unwrap();
+            assert!(
+                bound >= peak && bound < peak * 2,
+                "{}: bound {bound} against decoded page peak {peak}",
+                column.column_path()
+            );
+            // An index that does not match the footer is not trusted.
+            assert_eq!(indexed_page_bound(column, index, 1), None);
+            total += bound;
+        }
+        assert_eq!(group_page_bound(metadata, 0), total);
     }
 
     /// The reader estimate covers every decoded page the block writer emits

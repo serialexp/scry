@@ -25,7 +25,9 @@
 //! `SIGNAL` `metrics` or `logs` (`metrics`), `ROWS` rows per L0 block (148000), `SERIES` distinct series per block
 //! (6000), `LABELS` resource labels per series (12), `INPUTS` fan-in (8),
 //! `LEVELS` how many merge levels to measure (2: L0->L1, then L1->L2 over
-//! `INPUTS` L1 blocks), `ENVELOPE_MIB` compaction envelope (8192).
+//! `INPUTS` L1 blocks), `ENVELOPE_MIB` compaction envelope (8192),
+//! `GET_LATENCY_MS` delay added to every read request (0; about 20 for a remote
+//! object store), which shows what a merge's number of requests costs.
 //!
 //! Peaks are jemalloc's `stats.allocated`, sampled every millisecond on a
 //! separate thread, above the level just before the merge started. A sampled
@@ -33,9 +35,15 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use object_store::{local::LocalFileSystem, ObjectStore};
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use object_store::{
+    local::LocalFileSystem, path::Path, CopyOptions, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, Result as StoreResult,
+};
 use scry_block::{BlockBuilder, BlockBuilderConfig, LogsBlockBuilder, MetricsBlockBuilder};
 use scry_catalog::Catalog;
 use scry_compact::{
@@ -68,6 +76,62 @@ fn env_or(name: &str, default: usize) -> usize {
 fn allocated() -> u64 {
     epoch::advance().expect("advance jemalloc epoch");
     stats::allocated::read().expect("read jemalloc allocated") as u64
+}
+
+/// Counts read requests, and delays each one like a remote object store would.
+#[derive(Debug)]
+struct RemoteReads {
+    inner: LocalFileSystem,
+    latency: Duration,
+    gets: AtomicU64,
+}
+
+impl std::fmt::Display for RemoteReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemoteReads")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for RemoteReads {
+    async fn put_opts(&self, p: &Path, v: PutPayload, o: PutOptions) -> StoreResult<PutResult> {
+        self.inner.put_opts(p, v, o).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        p: &Path,
+        o: PutMultipartOptions,
+    ) -> StoreResult<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+
+    async fn get_opts(&self, p: &Path, o: GetOptions) -> StoreResult<GetResult> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        if !self.latency.is_zero() {
+            tokio::time::sleep(self.latency).await;
+        }
+        self.inner.get_opts(p, o).await
+    }
+
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, StoreResult<Path>>,
+    ) -> BoxStream<'static, StoreResult<Path>> {
+        self.inner.delete_stream(paths)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, o: CopyOptions) -> StoreResult<()> {
+        self.inner.copy_opts(from, to, o).await
+    }
 }
 
 /// Samples jemalloc's live allocation every millisecond and keeps the max.
@@ -284,8 +348,12 @@ async fn merge_memory_against_estimate() {
 
     let tmp = TempDir::new().unwrap();
     std::fs::create_dir_all(tmp.path().join("bucket")).unwrap();
-    let store: Arc<dyn ObjectStore> =
-        Arc::new(LocalFileSystem::new_with_prefix(tmp.path().join("bucket")).unwrap());
+    let reads = Arc::new(RemoteReads {
+        inner: LocalFileSystem::new_with_prefix(tmp.path().join("bucket")).unwrap(),
+        latency: Duration::from_millis(env_or("GET_LATENCY_MS", 0) as u64),
+        gets: AtomicU64::new(0),
+    });
+    let store: Arc<dyn ObjectStore> = reads.clone();
     let catalog = Catalog::open(&tmp.path().join("catalog.sqlite"), BUCKET).unwrap();
     let writer = Uuid::now_v7();
 
@@ -318,8 +386,8 @@ async fn merge_memory_against_estimate() {
     };
 
     eprintln!(
-        "\n{:<7} {:>10} {:>10} {:>10} {:>7}  breakdown",
-        "merge", "estimate", "measured", "out MiB", "ratio"
+        "\n{:<7} {:>10} {:>10} {:>10} {:>7} {:>8} {:>6}  breakdown",
+        "merge", "estimate", "measured", "out MiB", "ratio", "seconds", "gets"
     );
     loop {
         let plans = plan_catalog(&catalog.lock().unwrap(), &policy)
@@ -339,6 +407,8 @@ async fn merge_memory_against_estimate() {
         .await
         .unwrap();
         let before = allocated();
+        let gets_before = reads.gets.load(Ordering::Relaxed);
+        let started = Instant::now();
         let sampler = PeakSampler::start();
         let outcome = compact_partition(
             &plan,
@@ -354,19 +424,22 @@ async fn merge_memory_against_estimate() {
         )
         .await
         .unwrap_or_else(|error| panic!("{error:#}"));
+        let elapsed = started.elapsed();
         let peak = sampler.finish().saturating_sub(before);
         let bytes_out = match outcome {
             PartitionOutcome::Merged { bytes_out, .. } => bytes_out,
             PartitionOutcome::Aborted => panic!("merge aborted"),
         };
         eprintln!(
-            "L{}->L{:<2} {:>9.1}M {:>9.1}M {:>10.2} {:>6.1}x  {estimate}",
+            "L{}->L{:<2} {:>9.1}M {:>9.1}M {:>10.2} {:>6.1}x {:>8.2} {:>6}  {estimate}",
             level,
             level + 1,
             estimate.total() as f64 / MIB,
             peak as f64 / MIB,
             bytes_out as f64 / MIB,
             estimate.total() as f64 / peak.max(1) as f64,
+            elapsed.as_secs_f64(),
+            reads.gets.load(Ordering::Relaxed) - gets_before,
         );
         if level + 1 >= levels as u32 {
             // Only one merge at the top measured level exists; stop there.
