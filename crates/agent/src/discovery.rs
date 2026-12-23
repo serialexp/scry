@@ -639,9 +639,22 @@ fn stamp_target(
     }
 }
 
-/// One target's scrape loop: GET on `interval`, push the result into `tx`.
-/// The first tick fires immediately so a target is scraped as soon as it's
-/// discovered.
+/// How long after its first scrape a target's repeating schedule starts: half
+/// an interval plus a stable point within one, picked by its URL. Targets are
+/// mostly discovered together, and on a shared schedule they would all answer
+/// at the same instant each interval, overrun the small outbound queue, and
+/// lose scrapes. The half keeps the second scrape from chasing the first.
+fn schedule_offset(url: &str, interval: Duration) -> Duration {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    let point = (hasher.finish() >> 11) as f64 / (1u64 << 53) as f64;
+    interval.mul_f64(0.5 + point)
+}
+
+/// One target's scrape loop: GET at once, so a target reports as soon as it's
+/// discovered, then on `interval` from its own [`schedule_offset`]. Results go
+/// into `tx`.
 fn spawn_scrape_task(
     target: ScrapeTarget,
     http: reqwest::Client,
@@ -650,12 +663,16 @@ fn spawn_scrape_task(
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
+        let start = tokio::time::Instant::now() + schedule_offset(&target.url, interval);
+        let mut ticker = tokio::time::interval_at(start, interval);
+        let mut discovered = true;
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 keep_going = async {
-                    ticker.tick().await;
+                    if !std::mem::take(&mut discovered) {
+                        ticker.tick().await;
+                    }
                     if tx.is_closed() {
                         return false;
                     }
@@ -693,6 +710,24 @@ mod tests {
     use super::*;
     use k8s_openapi::api::core::v1::{Container, ContainerStatus, PodSpec, PodStatus};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+    /// Targets discovered together must not all scrape together.
+    #[test]
+    fn repeating_schedules_spread_targets_across_the_interval() {
+        let interval = Duration::from_secs(15);
+        let mut per_second = [0usize; 15];
+        for pod in 0..32 {
+            let url = format!("http://10.42.0.{}:3000/metrics", 110 + pod);
+            let offset = schedule_offset(&url, interval);
+            assert_eq!(offset, schedule_offset(&url, interval), "stable per target");
+            assert!(offset >= interval / 2 && offset < interval * 3 / 2);
+            per_second[offset.as_secs() as usize % 15] += 1;
+        }
+        assert!(
+            per_second.iter().all(|&targets| targets <= 7),
+            "{per_second:?}"
+        );
+    }
 
     fn sel(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
