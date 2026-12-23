@@ -2,13 +2,14 @@
 //! normal query protocol. The web server remains a byte-pipe and Tauri gets the
 //! same feature through its native transport.
 
-import { For, Match, Show, Switch, createMemo, onCleanup, onMount, type Component } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createMemo, on, onCleanup, onMount, type Component } from "solid-js";
 import {
   fleetError,
   fleetInstances,
   fleetStatus,
   fleetUpdatedAt,
   refreshFleet,
+  state,
 } from "../store";
 import type { FleetInstance } from "../protocol/client";
 import { fleetFields } from "./fleetFields";
@@ -74,6 +75,13 @@ const Fleet: Component = () => {
     const timer = window.setInterval(() => void refreshFleet(), POLL_MS);
     onCleanup(() => window.clearInterval(timer));
   });
+  createEffect(
+    on(
+      () => [state.target, state.addr] as const,
+      () => void refreshFleet(),
+      { defer: true },
+    ),
+  );
 
   const grouped = createMemo(() => {
     const groups = new Map<string, FleetInstance[]>();

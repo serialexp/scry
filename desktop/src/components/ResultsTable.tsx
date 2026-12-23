@@ -256,21 +256,29 @@ const ResultsTable: Component = () => {
                         const s = selected();
                         return !!s && s.ts === r.ts && s.body === r.body;
                       };
+                      const selectRow = () =>
+                        setSelected({
+                          kind: "log",
+                          ts: r.ts,
+                          sev: r.sev,
+                          body: r.body,
+                          labels: r.labels,
+                          attrs: r.attrs,
+                        });
                       return (
-                        <button
-                          type="button"
+                        <div
+                          role="button"
+                          tabIndex={0}
                           class={`log-row ${sev.cls}`}
                           classList={{ selected: isSel() }}
-                          onClick={() =>
-                            setSelected({
-                              kind: "log",
-                              ts: r.ts,
-                              sev: r.sev,
-                              body: r.body,
-                              labels: r.labels,
-                              attrs: r.attrs,
-                            })
-                          }
+                          onClick={selectRow}
+                          onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              selectRow();
+                            }
+                          }}
                         >
                           <span class="lg-ts" title={ts.full}>
                             {ts.short}
@@ -295,7 +303,7 @@ const ResultsTable: Component = () => {
                               {trace.slice(0, 12)}
                             </button>
                           </Show>
-                        </button>
+                        </div>
                       );
                     }}
                   </For>

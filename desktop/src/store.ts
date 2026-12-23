@@ -1628,16 +1628,25 @@ export async function drillIntoFrame(traceIdHex: string): Promise<void> {
     setState({ status: "error", error: e instanceof Error ? e.message : String(e) });
     return;
   }
+  setSelected(null);
+  clearVolume();
+  clearMetricsChart();
   setState({ signal: "Traces", traceId: traceIdHex, sql: "" });
 
   let tsMin: bigint | undefined;
   let tsMax: bigint | undefined;
+  let limit: bigint | undefined;
   try {
     tsMin = parseBigIntOpt(state.tsMin);
     tsMax = parseBigIntOpt(state.tsMax);
   } catch {
     tsMin = undefined;
     tsMax = undefined;
+  }
+  try {
+    limit = parseBigIntOpt(state.limit);
+  } catch {
+    limit = undefined;
   }
 
   await runSpec(
@@ -1647,7 +1656,7 @@ export async function drillIntoFrame(traceIdHex: string): Promise<void> {
       tsMin,
       tsMax,
       traceId,
-      limit: parseBigIntOpt(state.limit),
+      limit,
     },
     "default",
   );

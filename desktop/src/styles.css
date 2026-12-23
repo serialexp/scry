@@ -225,6 +225,65 @@ body {
     flex-wrap: wrap;
     gap: 6px 8px;
   }
+
+  .adv-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .fields-overlay {
+    top: 4%;
+    width: min(880px, 96vw);
+    height: min(620px, 92vh);
+  }
+
+  .fo-head {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .fo-filter {
+    width: 100%;
+    margin-left: 0;
+    order: 3;
+  }
+
+  .fo-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+
+  .fo-list {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .explore {
+    overflow-y: auto;
+  }
+
+  .explore-results {
+    flex: 1 0 auto;
+  }
+
+  .explore-main {
+    min-height: 360px;
+    overflow: visible;
+  }
+
+  .logs-grid-head {
+    display: none;
+  }
+
+  .log-row {
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    gap: 4px 8px;
+    padding: 8px 10px;
+  }
+
+  .log-row .lg-msg {
+    grid-column: 1 / -1;
+  }
 }
 
 .app-loading {
@@ -1704,7 +1763,7 @@ textarea {
   top: calc(100% + 8px);
   right: 0;
   z-index: 40;
-  width: 380px;
+  width: min(380px, calc(100vw - 24px));
   padding: 10px;
   background: var(--panel-2);
   border: 1px solid var(--border-2);
@@ -2118,13 +2177,11 @@ textarea {
   margin-left: auto;
 }
 
-/* Value popover under a field chip. */
+/* Value popover under a field chip (portaled to body with fixed viewport coords). */
 .field-pop {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 30;
-  width: 260px;
+  position: fixed;
+  z-index: 60;
+  width: min(260px, calc(100vw - 16px));
   max-height: 320px;
   display: flex;
   flex-direction: column;

@@ -282,7 +282,10 @@ const QueryBar: Component = () => {
           class="run"
           disabled={isRunning()}
           onClick={() => {
-            if (!isRunning()) void runCurrentQuery();
+            if (!isRunning()) {
+              commitDraft();
+              void runCurrentQuery();
+            }
           }}
         >
           {isRunning() ? "Running…" : "Run"}

@@ -9,7 +9,7 @@ import { For, Show, type Component } from "solid-js";
 
 import { fmtTs } from "../../format";
 import { severity } from "../../severity";
-import { selected, setSelected, setField, state } from "../../store";
+import { selected, setSelected, drillIntoFrame, state } from "../../store";
 
 /** Pull a trace id out of the selected log's attributes, if present. */
 function traceIdOf(attrs: [string, string][]): string | null {
@@ -85,8 +85,7 @@ const InspectorRail: Component = () => {
                       class="insp-trace-link"
                       title="Open this trace in the Traces tab"
                       onClick={() => {
-                        setField("signal", "Traces");
-                        setField("traceId", tid());
+                        void drillIntoFrame(tid());
                       }}
                     >
                       Open trace {tid().slice(0, 8)}… →

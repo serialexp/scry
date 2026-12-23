@@ -27,6 +27,7 @@ import {
   state,
   setField,
   runCurrentQuery,
+  runMetricsChart,
   ensureLabelValues,
   labelValues,
   selectedMetric,
@@ -178,6 +179,9 @@ const MetricsPanelInner: Component = () => {
   });
 
   onMount(() => {
+    if (selectedMetric() !== "" && metricsChartStatus() === "idle") {
+      void runMetricsChart();
+    }
     ro = new ResizeObserver(() => plot?.setSize({ width: width(), height: 180 }));
     if (host) ro.observe(host);
   });
