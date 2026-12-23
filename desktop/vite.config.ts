@@ -1,8 +1,22 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import solid from "vite-plugin-solid";
+
+function mockApiPlugin(): Plugin {
+  return {
+    name: "scry-mock-api",
+    async configureServer(server) {
+      const { createMockApiMiddleware } = await import("./mock/handler");
+      server.middlewares.use(createMockApiMiddleware());
+    },
+    async configurePreviewServer(server) {
+      const { createMockApiMiddleware } = await import("./mock/handler");
+      server.middlewares.use(createMockApiMiddleware());
+    },
+  };
+}
 
 // Single source of truth for the displayed app version: src-tauri/tauri.conf.json,
 // which `scripts/stamp-version.mjs` rewrites from the workspace Cargo.toml
@@ -22,11 +36,18 @@ const tauriConf = JSON.parse(
 // Tauri expects a fixed dev port and surfaces Rust errors clearly, so we
 // disable Vite's screen-clearing and pin the port. `TAURI_*` env vars are
 // injected by the Tauri CLI during `tauri dev` / `tauri build`.
+const mockMode = process.env.SCRY_MOCK === "1";
+const port = Number(process.env.SCRY_PORT) || 1420;
+
 export default defineConfig({
-  plugins: [solid()],
+  plugins: mockMode ? [solid(), mockApiPlugin()] : [solid()],
   clearScreen: false,
   server: {
-    port: 1420,
+    port,
+    strictPort: true,
+  },
+  preview: {
+    port,
     strictPort: true,
   },
   envPrefix: ["VITE_", "TAURI_"],

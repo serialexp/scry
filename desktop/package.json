@@ -1,15 +1,17 @@
 {
   "name": "scry-desktop",
-  "version": "0.23.4",
+  "version": "0.25.0",
   "description": "scry desktop query app — a TypeScript client for the scry-queryd binschema wire protocol, wrapped in a Tauri window.",
   "type": "module",
   "private": true,
   "scripts": {
     "dev": "vite",
+    "dev:mock": "SCRY_MOCK=1 vite",
     "build": "bun ../scripts/stamp-version.mjs && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:e2e": "playwright test",
     "tauri": "tauri",
     "app:dev": "tauri dev",
     "app:build": "tauri build",
@@ -24,6 +26,7 @@
     "uplot": "^1.6.32"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.0",
     "@tauri-apps/cli": "^2.9.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.7",
