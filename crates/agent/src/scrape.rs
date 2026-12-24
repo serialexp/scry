@@ -1,10 +1,11 @@
 //! Scrape one Prometheus `/metrics` endpoint and turn it into scry wire series.
 //!
-//! [`scrape_once`] does the impure work (HTTP GET, optional bearer auth, timing)
-//! and delegates the format → wire mapping to the pure, unit-tested
-//! [`scrape_to_series`]. Each scrape also synthesizes the standard `up` and
-//! `scrape_duration_seconds` gauges, exactly like Prometheus, so a target going
-//! down is observable rather than just absent.
+//! [`scrape_once`] does the impure work (HTTP GET, optional bearer auth, timing).
+//! [`ScrapeResult::samples`] then maps the page to wire series one sample at a
+//! time, so the page itself is the only full copy of a scrape ever held and
+//! [`MAX_SCRAPE_BODY_BYTES`] is the only size limit. Each scrape also synthesizes
+//! the standard `up` and `scrape_duration_seconds` gauges, exactly like
+//! Prometheus, so a target going down is observable rather than just absent.
 //!
 //! Label handling mirrors Prometheus: the target's identifying labels
 //! (`job`, `instance`, and the k8s `namespace`/`pod`/… set) are authoritative —
@@ -15,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -27,10 +28,11 @@ use scry_proto::{
 };
 use tracing::warn;
 
-use crate::promparse::{self, Scrape};
+use crate::promparse::{Page, ScrapedMetric};
 
-const MAX_SCRAPE_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_SCRAPE_STATE_BYTES: usize = 16 * 1024 * 1024;
+/// Largest metrics page accepted, counted as the text the target serves so that
+/// anyone can check a page against it.
+pub const MAX_SCRAPE_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// A resolved scrape target: where to fetch, the identifying labels every series
 /// from it carries, an optional bearer token, the TLS posture, and an optional
@@ -46,7 +48,7 @@ pub struct ScrapeTarget {
     /// `Default` profile verifies certs (plain HTTP targets ignore it).
     pub tls: TlsProfile,
     /// Exposed-label key → renamed key, applied before the `exported_<key>`
-    /// collision check in [`scrape_to_series`]. Empty ⇒ no relabeling.
+    /// collision check in [`Samples`]. Empty ⇒ no relabeling.
     pub label_map: HashMap<String, String>,
 }
 
@@ -139,87 +141,63 @@ pub fn now_unix_nano() -> u64 {
         .unwrap_or(0)
 }
 
-/// The series + samples produced by one scrape (already including `up` and
-/// `scrape_duration_seconds`).
-#[derive(Debug, Default)]
+/// One finished scrape: the page as served, not yet parsed.
+#[derive(Debug)]
 pub struct ScrapeResult {
-    pub series: Vec<SeriesDictEntry>,
-    pub samples: Vec<MetricSample>,
+    pub target: Arc<ScrapeTarget>,
+    /// `None` when the target could not be scraped.
+    page: Option<Box<str>>,
+    scraped_at_ns: u64,
+    elapsed_secs: f64,
 }
 
-/// Fetch and convert one target. Never fails: on any HTTP/parse error it emits
-/// `up=0` (plus the duration gauge) so the failure is recorded as data.
+impl ScrapeResult {
+    #[cfg(test)]
+    pub fn from_page(target: ScrapeTarget, page: Option<&str>, now_ns: u64) -> Self {
+        ScrapeResult {
+            target: Arc::new(target),
+            page: page.map(Into::into),
+            scraped_at_ns: now_ns,
+            elapsed_secs: 0.01,
+        }
+    }
+
+    /// Every sample on the page with its series, then the synthesized `up` and
+    /// `scrape_duration_seconds`.
+    pub fn samples(&self) -> Samples<'_> {
+        let up = if self.page.is_some() { 1.0 } else { 0.0 };
+        Samples {
+            page: Page::new(self.page.as_deref().unwrap_or_default()),
+            gauges: [("up", up), ("scrape_duration_seconds", self.elapsed_secs)].into_iter(),
+            target: &self.target,
+            now_ns: self.scraped_at_ns,
+        }
+    }
+}
+
+/// Fetch one target. Never fails: on any HTTP error the result carries no page
+/// and reports `up=0`, so the failure is recorded as data.
 pub async fn scrape_once(
     http: &reqwest::Client,
-    target: &ScrapeTarget,
+    target: &Arc<ScrapeTarget>,
     now_ns: u64,
 ) -> ScrapeResult {
     let start = Instant::now();
     let response = fetch(http, target).await;
     let elapsed_secs = start.elapsed().as_secs_f64();
-    let outcome = response.and_then(|body| {
-        let mut scrape = promparse::parse_bounded(&body, MAX_SCRAPE_STATE_BYTES)
-            .context("parsed scrape exceeds memory limit")?;
-        // Charge each sample as a new series. This bounds both the mapped
-        // result and its peak when target labels are copied into many series.
-        let target_bytes = label_bytes(&target.labels);
-        let mut mapped = 0usize;
-        for metric in &scrape.metrics {
-            let renamed_keys = metric
-                .labels
-                .iter()
-                .filter_map(|pair| target.label_map.get(&pair.key))
-                .map(String::len)
-                .sum::<usize>();
-            mapped = mapped.saturating_add(
-                target_bytes + label_bytes(&metric.labels) + metric.name.len() + renamed_keys + 256,
-            );
-            anyhow::ensure!(
-                mapped <= MAX_SCRAPE_STATE_BYTES,
-                "mapped scrape exceeds memory limit"
-            );
-        }
-        relabel_scrape(&mut scrape, &target.label_map);
-        Ok(scrape)
-    });
-
-    let mut result = ScrapeResult::default();
-    let up = match outcome {
-        Ok(scrape) => {
-            if scrape.skipped > 0 {
-                warn!(target = %target.url, skipped = scrape.skipped, "skipped malformed metric lines");
-            }
-            // Rename exposed labels (config metrics.label_map) before the
-            // exported_<key> collision check inside scrape_to_series.
-            let (series, samples) = scrape_to_series(&scrape, &target.labels, now_ns);
-            result.series = series;
-            result.samples = samples;
-            1.0
-        }
+    let page = match response {
+        Ok(body) => Some(body.into_boxed_str()),
         Err(e) => {
             warn!(target = %target.url, error = %e, "scrape failed");
-            0.0
+            None
         }
     };
-
-    // Synthesized gauges carry only the target labels (+ __name__), like Prometheus.
-    push_synth(&mut result, "up", up, &target.labels, now_ns);
-    push_synth(
-        &mut result,
-        "scrape_duration_seconds",
+    ScrapeResult {
+        target: Arc::clone(target),
+        page,
+        scraped_at_ns: now_ns,
         elapsed_secs,
-        &target.labels,
-        now_ns,
-    );
-    result
-}
-
-fn label_bytes(labels: &[LabelPair]) -> usize {
-    // Include a potential exported_ prefix on each exposed label.
-    labels
-        .iter()
-        .map(|pair| pair.key.len() + pair.value.len() + std::mem::size_of::<LabelPair>() + 9)
-        .sum()
+    }
 }
 
 /// HTTP GET the target body. Errors on a non-2xx status or transport failure.
@@ -236,130 +214,105 @@ async fn fetch(http: &reqwest::Client, target: &ScrapeTarget) -> anyhow::Result<
     anyhow::ensure!(
         resp.content_length()
             .is_none_or(|n| n <= MAX_SCRAPE_BODY_BYTES as u64),
-        "scrape response exceeds byte limit",
+        "metrics page is larger than the {MAX_SCRAPE_BODY_BYTES}-byte limit",
     );
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
         anyhow::ensure!(
             body.len() + chunk.len() <= MAX_SCRAPE_BODY_BYTES,
-            "scrape response exceeds byte limit"
+            "metrics page is larger than the {MAX_SCRAPE_BODY_BYTES}-byte limit"
         );
         body.extend_from_slice(&chunk);
     }
     String::from_utf8(body).context("scrape response is not UTF-8")
 }
 
-/// Rename exposed metric label keys in place, per the metrics `label_map`
-/// (e.g. `container_name` → `container`). Runs *before* [`scrape_to_series`]'s
-/// `exported_<key>` collision handling, so a renamed key that then collides with
-/// a target label is still demoted to `exported_<renamed>`. A no-op when the map
-/// is empty (the common case), so the non-relabeling hot path is untouched.
-pub fn relabel_scrape(scrape: &mut Scrape, label_map: &HashMap<String, String>) {
-    if label_map.is_empty() {
-        return;
-    }
-    for m in &mut scrape.metrics {
-        for l in &mut m.labels {
-            if let Some(renamed) = label_map.get(&l.key) {
-                l.key = renamed.clone();
-            }
-        }
-    }
+/// Maps a page's samples to wire series, one at a time.
+///
+/// A series is repeated for every sample that has it; the batcher deduplicates
+/// by fingerprint. A sample with no explicit timestamp uses the scrape time; an
+/// explicit exposition timestamp is in milliseconds and converted to ns.
+pub struct Samples<'a> {
+    page: Page<'a>,
+    gauges: std::array::IntoIter<(&'static str, f64), 2>,
+    target: &'a ScrapeTarget,
+    now_ns: u64,
 }
 
-/// Pure mapping: a parsed [`Scrape`] + the target's identifying labels → wire
-/// series and samples.
-///
-/// Series are deduplicated by fingerprint. A sample with no explicit timestamp
-/// uses `now_ns` (the scrape time); an explicit exposition timestamp is in
-/// milliseconds and converted to ns.
-pub fn scrape_to_series(
-    scrape: &Scrape,
-    target_labels: &[LabelPair],
-    now_ns: u64,
-) -> (Vec<SeriesDictEntry>, Vec<MetricSample>) {
-    let target_keys: std::collections::HashSet<&str> =
-        target_labels.iter().map(|l| l.key.as_str()).collect();
+impl Samples<'_> {
+    /// Malformed sample lines skipped so far.
+    pub fn skipped(&self) -> u64 {
+        self.page.skipped()
+    }
 
-    let mut index: HashMap<u64, usize> = HashMap::new();
-    let mut series: Vec<SeriesDictEntry> = Vec::new();
-    let mut samples: Vec<MetricSample> = Vec::new();
-
-    for m in &scrape.metrics {
-        // labels = target labels (authoritative) + __name__ + exposed labels
-        // (collisions renamed exported_<key>).
-        let mut labels: Vec<LabelPair> =
-            Vec::with_capacity(target_labels.len() + m.labels.len() + 1);
-        labels.extend_from_slice(target_labels);
+    /// Labels = target labels (authoritative) + `__name__` + exposed labels.
+    ///
+    /// Exposed keys are renamed per the metrics `label_map` first (e.g.
+    /// `container_name` → `container`), so a renamed key that then collides with
+    /// a target label is still demoted to `exported_<renamed>`.
+    fn to_wire(&self, metric: ScrapedMetric, metric_type: u8) -> (SeriesDictEntry, MetricSample) {
+        let target = self.target;
+        let mut labels = Vec::with_capacity(target.labels.len() + metric.labels.len() + 1);
+        labels.extend_from_slice(&target.labels);
         labels.push(LabelPair {
             key: "__name__".into(),
-            value: m.name.clone(),
+            value: metric.name,
         });
-        for l in &m.labels {
-            let key = if target_keys.contains(l.key.as_str()) || l.key == "__name__" {
-                format!("exported_{}", l.key)
-            } else {
-                l.key.clone()
-            };
-            labels.push(LabelPair {
-                key,
-                value: l.value.clone(),
-            });
+        for mut label in metric.labels {
+            if let Some(renamed) = target.label_map.get(&label.key) {
+                label.key.clone_from(renamed);
+            }
+            if label.key == "__name__" || target.labels.iter().any(|t| t.key == label.key) {
+                label.key.insert_str(0, "exported_");
+            }
+            labels.push(label);
         }
 
-        let fp = fingerprint(&labels);
-        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(fp) {
-            slot.insert(series.len());
-            series.push(SeriesDictEntry {
-                fingerprint: fp,
-                metric_type: scrape.metric_type(&m.name),
-                labels,
-            });
-        }
-        let ts = match m.timestamp_ms {
+        let fingerprint = fingerprint(&labels);
+        let ts_unix_nano = match metric.timestamp_ms {
             Some(ms) => (ms.max(0) as u64).saturating_mul(1_000_000),
-            None => now_ns,
+            None => self.now_ns,
         };
-        samples.push(MetricSample {
-            fingerprint: fp,
-            ts_unix_nano: ts,
-            value: m.value,
-        });
+        (
+            SeriesDictEntry {
+                fingerprint,
+                metric_type,
+                labels,
+            },
+            MetricSample {
+                fingerprint,
+                ts_unix_nano,
+                value: metric.value,
+            },
+        )
     }
-
-    (series, samples)
 }
 
-/// Append one synthesized single-sample gauge series (`up`, `scrape_duration_seconds`).
-fn push_synth(
-    result: &mut ScrapeResult,
-    name: &str,
-    value: f64,
-    target_labels: &[LabelPair],
-    now_ns: u64,
-) {
-    let mut labels: Vec<LabelPair> = Vec::with_capacity(target_labels.len() + 1);
-    labels.extend_from_slice(target_labels);
-    labels.push(LabelPair {
-        key: "__name__".into(),
-        value: name.into(),
-    });
-    let fp = fingerprint(&labels);
-    result.series.push(SeriesDictEntry {
-        fingerprint: fp,
-        metric_type: METRIC_TYPE_GAUGE,
-        labels,
-    });
-    result.samples.push(MetricSample {
-        fingerprint: fp,
-        ts_unix_nano: now_ns,
-        value,
-    });
+impl Iterator for Samples<'_> {
+    type Item = (SeriesDictEntry, MetricSample);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(metric) = self.page.next() {
+            let metric_type = self.page.metric_type(&metric.name);
+            return Some(self.to_wire(metric, metric_type));
+        }
+        // Synthesized gauges carry only the target labels (+ __name__), like
+        // Prometheus.
+        let (name, value) = self.gauges.next()?;
+        let gauge = ScrapedMetric {
+            name: name.into(),
+            labels: Vec::new(),
+            value,
+            timestamp_ms: None,
+        };
+        Some(self.to_wire(gauge, METRIC_TYPE_GAUGE))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scry_proto::constants::METRIC_TYPE_COUNTER;
 
     fn tlabels() -> Vec<LabelPair> {
         vec![
@@ -374,149 +327,182 @@ mod tests {
         ]
     }
 
+    /// The page's own samples, without the two synthesized gauges.
+    fn exposed(
+        page: &str,
+        labels: Vec<LabelPair>,
+        label_map: &[(&str, &str)],
+        now_ns: u64,
+    ) -> Vec<(SeriesDictEntry, MetricSample)> {
+        let target = ScrapeTarget {
+            labels,
+            label_map: label_map
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..ScrapeTarget::default()
+        };
+        let mut all: Vec<_> = ScrapeResult::from_page(target, Some(page), now_ns)
+            .samples()
+            .collect();
+        all.truncate(all.len() - 2);
+        all
+    }
+
+    fn label<'a>(series: &'a SeriesDictEntry, key: &str) -> Option<&'a str> {
+        series
+            .labels
+            .iter()
+            .find(|l| l.key == key)
+            .map(|l| l.value.as_str())
+    }
+
     #[test]
     fn maps_series_with_target_and_name_labels() {
-        let scrape = promparse::parse(
+        let now = 1_700_000_000_000_000_000u64;
+        let got = exposed(
             "# TYPE http_requests_total counter\n\
              http_requests_total{method=\"get\"} 5\n\
              http_requests_total{method=\"post\"} 7\n",
+            tlabels(),
+            &[],
+            now,
         );
-        let now = 1_700_000_000_000_000_000u64;
-        let (series, samples) = scrape_to_series(&scrape, &tlabels(), now);
-
-        assert_eq!(series.len(), 2);
-        assert_eq!(samples.len(), 2);
+        assert_eq!(got.len(), 2);
 
         // Each series carries job, instance, __name__, and its own method label.
-        let s0 = &series[0];
-        let get = |k: &str| {
-            s0.labels
-                .iter()
-                .find(|l| l.key == k)
-                .map(|l| l.value.as_str())
-        };
-        assert_eq!(get("job"), Some("node"));
-        assert_eq!(get("instance"), Some("10.0.0.1:9100"));
-        assert_eq!(get("__name__"), Some("http_requests_total"));
-        assert!(get("method").is_some());
+        let (series, sample) = &got[0];
+        assert_eq!(label(series, "job"), Some("node"));
+        assert_eq!(label(series, "instance"), Some("10.0.0.1:9100"));
+        assert_eq!(label(series, "__name__"), Some("http_requests_total"));
+        assert_eq!(label(series, "method"), Some("get"));
+        assert_eq!(series.metric_type, METRIC_TYPE_COUNTER);
 
         // Fingerprint is over the full label set.
-        assert_eq!(s0.fingerprint, fingerprint(&s0.labels));
+        assert_eq!(series.fingerprint, fingerprint(&series.labels));
+        assert_eq!(sample.fingerprint, series.fingerprint);
         // No explicit timestamp → scrape time.
-        assert_eq!(samples[0].ts_unix_nano, now);
+        assert_eq!(sample.ts_unix_nano, now);
+    }
+
+    #[test]
+    fn a_type_declared_after_its_samples_still_applies() {
+        let got = exposed("m 1\n# TYPE m counter\n", vec![], &[], 0);
+        assert_eq!(got[0].0.metric_type, METRIC_TYPE_COUNTER);
     }
 
     #[test]
     fn explicit_timestamp_is_ms_to_ns() {
-        let scrape = promparse::parse("g 2 1500\n");
-        let (_, samples) = scrape_to_series(&scrape, &[], 999);
-        assert_eq!(samples[0].ts_unix_nano, 1500 * 1_000_000);
+        let got = exposed("g 2 1500\n", vec![], &[], 999);
+        assert_eq!(got[0].1.ts_unix_nano, 1500 * 1_000_000);
     }
 
     #[test]
     fn colliding_exposed_label_is_renamed_exported() {
         // The exporter exposes its own `job` label; the target's wins, the
         // exposed one becomes exported_job.
-        let scrape = promparse::parse("m{job=\"self\"} 1\n");
-        let (series, _) = scrape_to_series(&scrape, &tlabels(), 0);
-        let s = &series[0];
-        assert_eq!(
-            s.labels
-                .iter()
-                .find(|l| l.key == "job")
-                .map(|l| l.value.as_str()),
-            Some("node")
-        );
-        assert_eq!(
-            s.labels
-                .iter()
-                .find(|l| l.key == "exported_job")
-                .map(|l| l.value.as_str()),
-            Some("self")
-        );
+        let got = exposed("m{job=\"self\"} 1\n", tlabels(), &[], 0);
+        assert_eq!(label(&got[0].0, "job"), Some("node"));
+        assert_eq!(label(&got[0].0, "exported_job"), Some("self"));
     }
 
     #[test]
     fn synthesized_up_and_duration() {
-        let mut result = ScrapeResult::default();
-        push_synth(&mut result, "up", 1.0, &tlabels(), 42);
-        push_synth(&mut result, "scrape_duration_seconds", 0.01, &tlabels(), 42);
-        assert_eq!(result.series.len(), 2);
-        assert_eq!(result.series[0].metric_type, METRIC_TYPE_GAUGE);
-        let up = &result.series[0];
-        assert_eq!(
-            up.labels
-                .iter()
-                .find(|l| l.key == "__name__")
-                .map(|l| l.value.as_str()),
-            Some("up")
-        );
-        assert_eq!(result.samples[0].value, 1.0);
-        // up and duration have distinct fingerprints.
-        assert_ne!(result.series[0].fingerprint, result.series[1].fingerprint);
+        for (page, up) in [(Some(""), 1.0), (None, 0.0)] {
+            let target = ScrapeTarget {
+                labels: tlabels(),
+                ..ScrapeTarget::default()
+            };
+            let got: Vec<_> = ScrapeResult::from_page(target, page, 42)
+                .samples()
+                .collect();
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[0].0.metric_type, METRIC_TYPE_GAUGE);
+            assert_eq!(label(&got[0].0, "__name__"), Some("up"));
+            assert_eq!(label(&got[0].0, "job"), Some("node"));
+            assert_eq!((got[0].1.value, got[0].1.ts_unix_nano), (up, 42));
+            assert_eq!(
+                label(&got[1].0, "__name__"),
+                Some("scrape_duration_seconds")
+            );
+            assert_eq!(got[1].1.value, 0.01);
+            // up and duration have distinct fingerprints.
+            assert_ne!(got[0].0.fingerprint, got[1].0.fingerprint);
+        }
     }
 
     #[test]
     fn relabel_renames_exposed_keys() {
-        let mut scrape = promparse::parse("m{container_name=\"c1\",method=\"get\"} 1\n");
-        let mut map = HashMap::new();
-        map.insert("container_name".to_string(), "container".to_string());
-        relabel_scrape(&mut scrape, &map);
-        let labels = &scrape.metrics[0].labels;
-        assert!(labels
-            .iter()
-            .any(|l| l.key == "container" && l.value == "c1"));
-        assert!(!labels.iter().any(|l| l.key == "container_name"));
+        let got = exposed(
+            "m{container_name=\"c1\",method=\"get\"} 1\n",
+            vec![],
+            &[("container_name", "container")],
+            0,
+        );
+        assert_eq!(label(&got[0].0, "container"), Some("c1"));
+        assert_eq!(label(&got[0].0, "container_name"), None);
         // Unmapped labels are untouched.
-        assert!(labels.iter().any(|l| l.key == "method" && l.value == "get"));
+        assert_eq!(label(&got[0].0, "method"), Some("get"));
     }
 
     #[test]
     fn relabel_then_collision_is_exported() {
         // Exposed `container_name` is renamed to `container`, which collides with
         // a target `container` label → the renamed one is demoted exported_container.
-        let mut scrape = promparse::parse("m{container_name=\"exposed\"} 1\n");
-        let mut map = HashMap::new();
-        map.insert("container_name".to_string(), "container".to_string());
-        relabel_scrape(&mut scrape, &map);
-        let target = vec![LabelPair {
-            key: "container".into(),
-            value: "authoritative".into(),
-        }];
-        let (series, _) = scrape_to_series(&scrape, &target, 0);
-        let s = &series[0];
-        assert_eq!(
-            s.labels
-                .iter()
-                .find(|l| l.key == "container")
-                .map(|l| l.value.as_str()),
-            Some("authoritative")
+        let got = exposed(
+            "m{container_name=\"exposed\"} 1\n",
+            vec![LabelPair {
+                key: "container".into(),
+                value: "authoritative".into(),
+            }],
+            &[("container_name", "container")],
+            0,
         );
-        assert_eq!(
-            s.labels
-                .iter()
-                .find(|l| l.key == "exported_container")
-                .map(|l| l.value.as_str()),
-            Some("exposed")
-        );
+        assert_eq!(label(&got[0].0, "container"), Some("authoritative"));
+        assert_eq!(label(&got[0].0, "exported_container"), Some("exposed"));
     }
 
-    #[test]
-    fn relabel_empty_map_is_noop() {
-        let mut scrape = promparse::parse("m{a=\"1\"} 1\n");
-        let before = scrape.metrics.clone();
-        relabel_scrape(&mut scrape, &HashMap::new());
-        assert_eq!(scrape.metrics, before);
+    /// Serve `page` to one request and scrape it.
+    async fn scrape_page(page: String) -> ScrapeResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/metrics", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = sock.read(&mut request).await.unwrap();
+            // No Content-Length: the limit must hold for the bytes received. The
+            // scraper hangs up on a page over the limit, so writes may fail.
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = sock.write_all(page.as_bytes()).await;
+        });
+        let target = Arc::new(ScrapeTarget {
+            url,
+            labels: tlabels(),
+            ..ScrapeTarget::default()
+        });
+        let result = scrape_once(&reqwest::Client::new(), &target, 1).await;
+        server.await.unwrap();
+        result
     }
 
-    #[test]
-    fn dedups_repeated_series_into_one_entry() {
-        // Same labels twice (two samples) → one series, two samples.
-        let scrape = promparse::parse("g 1\ng 2\n");
-        let (series, samples) = scrape_to_series(&scrape, &[], 7);
-        assert_eq!(series.len(), 1);
-        assert_eq!(samples.len(), 2);
-        assert_eq!(samples[0].fingerprint, samples[1].fingerprint);
+    /// Only the size of the page as served counts, however many samples it has.
+    #[tokio::test]
+    async fn the_page_size_is_the_only_limit() {
+        let line = "m{a=\"b\"} 1\n";
+        let samples = MAX_SCRAPE_BODY_BYTES / line.len();
+        let mut page = line.repeat(samples);
+        page.push_str(&"\n".repeat(MAX_SCRAPE_BODY_BYTES - page.len()));
+        let result = scrape_page(page.clone()).await;
+        assert_eq!(result.samples().count(), samples + 2);
+
+        page.push('\n');
+        let got: Vec<_> = scrape_page(page).await.samples().collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!(label(&got[0].0, "__name__"), Some("up"));
+        assert_eq!(got[0].1.value, 0.0);
     }
 
     #[test]

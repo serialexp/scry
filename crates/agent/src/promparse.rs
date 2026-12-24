@@ -17,8 +17,11 @@
 //!   `\n`).
 //!
 //! It is **lenient**: a malformed sample line is skipped and counted (see
-//! [`Scrape::skipped`]) rather than failing the whole scrape, so one truncated
+//! [`Page::skipped`]) rather than failing the whole scrape, so one truncated
 //! line never discards an otherwise good body.
+//!
+//! It is also **streaming**: [`Page`] yields one sample at a time and owns none
+//! of the body, so reading a page takes little memory beyond the page itself.
 //!
 //! Out of scope (v1): OpenMetrics framing (`# EOF`, `_created`, exemplars), and
 //! native (sparse) histograms — neither has a representation in scry's wire.
@@ -77,17 +80,36 @@ pub struct ScrapedMetric {
     pub timestamp_ms: Option<i64>,
 }
 
-/// The result of parsing one scrape body.
-#[derive(Debug, Clone, Default)]
-pub struct Scrape {
-    pub metrics: Vec<ScrapedMetric>,
+/// One scrape body, read as an iterator over its sample lines.
+pub struct Page<'a> {
+    lines: std::str::Lines<'a>,
     /// Family name → declared kind (from `# TYPE`).
-    pub types: HashMap<String, Kind>,
-    /// Count of sample lines that failed to parse and were skipped.
-    pub skipped: u64,
+    types: HashMap<&'a str, Kind>,
+    skipped: u64,
 }
 
-impl Scrape {
+impl<'a> Page<'a> {
+    /// Collects the declared types up front, so a sample resolves to its type
+    /// wherever on the page the declaration is.
+    pub fn new(body: &'a str) -> Self {
+        let mut types = HashMap::new();
+        for line in body.lines() {
+            if let Some(rest) = line.trim().strip_prefix('#') {
+                parse_comment(rest.trim_start(), &mut types);
+            }
+        }
+        Page {
+            lines: body.lines(),
+            types,
+            skipped: 0,
+        }
+    }
+
+    /// Sample lines read so far that failed to parse and were skipped.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
     /// Resolve a series name to a `METRIC_TYPE_*` byte. Tries the name directly,
     /// then strips histogram/summary component suffixes to find the family type.
     pub fn metric_type(&self, name: &str) -> u8 {
@@ -112,60 +134,28 @@ impl Scrape {
     }
 }
 
-/// Parse a Prometheus text exposition body.
-pub fn parse_bounded(body: &str, budget: usize) -> Option<Scrape> {
-    let mut scrape = Scrape::default();
-    let mut used = 0usize;
-    for raw in body.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('#') {
-            if rest.trim_start().starts_with("TYPE") {
-                // Include the hash table slot and generously account for its
-                // growth. Charging duplicate declarations is conservative.
-                used = used.checked_add(rest.len().saturating_add(128))?;
-                if used > budget {
-                    return None;
-                }
-            }
-            parse_comment(rest.trim_start(), &mut scrape.types);
-            continue;
-        }
-        if line.len() > crate::cri::MAX_LOG_BYTES {
-            scrape.skipped += 1;
-            continue;
-        }
-        match parse_sample_line(line) {
-            Some(m) => {
-                used = used.checked_add(
-                    2 * std::mem::size_of::<ScrapedMetric>()
-                        + m.name.capacity()
-                        + m.labels.capacity() * std::mem::size_of::<LabelPair>()
-                        + m.labels
-                            .iter()
-                            .map(|pair| pair.key.capacity() + pair.value.capacity())
-                            .sum::<usize>(),
-                )?;
-                if used > budget {
-                    return None;
-                }
-                scrape.metrics.push(m);
-            }
-            None => scrape.skipped += 1,
-        }
-    }
-    Some(scrape)
-}
+impl Iterator for Page<'_> {
+    type Item = ScrapedMetric;
 
-#[cfg(test)]
-pub fn parse(body: &str) -> Scrape {
-    parse_bounded(body, usize::MAX).unwrap()
+    fn next(&mut self) -> Option<ScrapedMetric> {
+        for raw in self.lines.by_ref() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.len() <= crate::cri::MAX_LOG_BYTES {
+                if let Some(metric) = parse_sample_line(line) {
+                    return Some(metric);
+                }
+            }
+            self.skipped += 1;
+        }
+        None
+    }
 }
 
 /// Handle the content of a `#`-prefixed line (already stripped of `#`).
-fn parse_comment(rest: &str, types: &mut HashMap<String, Kind>) {
+fn parse_comment<'a>(rest: &'a str, types: &mut HashMap<&'a str, Kind>) {
     // Only `TYPE` carries information we keep; `HELP` and anything else is noise.
     let mut it = rest
         .splitn(3, char::is_whitespace)
@@ -180,7 +170,7 @@ fn parse_comment(rest: &str, types: &mut HashMap<String, Kind>) {
         return;
     };
     if let Some(k) = Kind::parse(kind) {
-        types.insert(name.to_string(), k);
+        types.insert(name, k);
     }
 }
 
@@ -353,6 +343,29 @@ fn is_name_byte(b: u8, first: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A whole page, read to the end.
+    struct Parsed<'a> {
+        metrics: Vec<ScrapedMetric>,
+        skipped: u64,
+        page: Page<'a>,
+    }
+
+    impl Parsed<'_> {
+        fn metric_type(&self, name: &str) -> u8 {
+            self.page.metric_type(name)
+        }
+    }
+
+    fn parse(body: &str) -> Parsed<'_> {
+        let mut page = Page::new(body);
+        let metrics = page.by_ref().collect();
+        Parsed {
+            metrics,
+            skipped: page.skipped(),
+            page,
+        }
+    }
 
     fn lbl(pairs: &[(&str, &str)]) -> Vec<LabelPair> {
         pairs

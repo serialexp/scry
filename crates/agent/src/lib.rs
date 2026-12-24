@@ -47,9 +47,8 @@ const LOG_QUEUE_CAPACITY: usize = 256;
 const FILTER_CACHE_CAPACITY: usize = 4096;
 const MAX_ENRICH_CACHE_ENTRY_BYTES: usize = 4096;
 const INGEST_IO_TIMEOUT: Duration = Duration::from_secs(10);
-// Scrape results can contain tens of thousands of owned series and samples. Keep
-// only a few waiting behind the batcher so upstream trouble cannot retain a huge
-// number of complete scrapes in memory.
+// A waiting scrape holds its whole page, up to `scrape::MAX_SCRAPE_BODY_BYTES`.
+// Keep only a few behind the batcher so upstream trouble cannot pile them up.
 const METRICS_QUEUE_CAPACITY: usize = 2;
 const PROFILE_QUEUE_CAPACITY: usize = 2;
 const METRIC_SAMPLE_WIRE_BYTES: usize = 24;
@@ -607,6 +606,26 @@ struct MetricsPending {
 }
 
 impl MetricsPending {
+    /// Add one sample, and its series unless this batch already has it.
+    fn push(&mut self, series: SeriesDictEntry, series_bytes: usize, sample: MetricSample) {
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            self.series.entry(sample.fingerprint)
+        {
+            slot.insert(series);
+            self.approx_bytes = self.approx_bytes.saturating_add(series_bytes);
+        }
+        if self.record_count == 0 {
+            self.ts_min = sample.ts_unix_nano;
+            self.ts_max = sample.ts_unix_nano;
+        } else {
+            self.ts_min = self.ts_min.min(sample.ts_unix_nano);
+            self.ts_max = self.ts_max.max(sample.ts_unix_nano);
+        }
+        self.approx_bytes = self.approx_bytes.saturating_add(METRIC_SAMPLE_WIRE_BYTES);
+        self.record_count += 1;
+        self.samples.push(sample);
+    }
+
     fn reset(&mut self) {
         self.series.clear();
         self.samples.clear();
@@ -765,9 +784,10 @@ fn cached_keep(
 /// Fold one scrape result into bounded metrics batches.
 ///
 /// A single kubelet/cAdvisor scrape can be much larger than the configured batch
-/// limit. Check the limit before every sample and flush between samples, repeating
-/// the referenced series entry in each wire batch as required. Series whose labels
-/// don't pass the keep-only allow-list are dropped before batch state is touched.
+/// limit. Its page is parsed one sample at a time and batches flush in between,
+/// so only the page and one batch are ever in memory. Each batch repeats the
+/// series entries it references. Series whose labels don't pass the keep-only
+/// allow-list are dropped before batch state is touched.
 #[allow(clippy::too_many_arguments)]
 async fn ingest_metrics(
     conn: &mut Client,
@@ -782,26 +802,11 @@ async fn ingest_metrics(
     runtime_stats: &mut AgentRuntimeStats,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut kept = HashMap::with_capacity(result.series.len());
-    for series in result.series {
-        let keep = keep_filter.is_empty()
-            || cached_keep(keep_cache, keep_filter, series.fingerprint, &series.labels);
-        if keep {
-            kept.insert(series.fingerprint, (series, 0_usize));
-        }
-    }
-
-    for sample in &result.samples {
-        if let Some((_, remaining)) = kept.get_mut(&sample.fingerprint) {
-            *remaining += 1;
-        }
-    }
-
-    for sample in result.samples {
-        let Some(series_bytes) = kept
-            .get(&sample.fingerprint)
-            .map(|(series, _)| approx_series_bytes(series))
-        else {
+    let mut samples = result.samples();
+    for (series, sample) in samples.by_ref() {
+        if !keep_filter.is_empty()
+            && !cached_keep(keep_cache, keep_filter, series.fingerprint, &series.labels)
+        {
             *dropped += 1;
             if dropped.is_multiple_of(100_000) {
                 info!(
@@ -810,8 +815,9 @@ async fn ingest_metrics(
                 );
             }
             continue;
-        };
+        }
 
+        let series_bytes = approx_series_bytes(&series);
         let next_bytes = if pending.series.contains_key(&sample.fingerprint) {
             METRIC_SAMPLE_WIRE_BYTES
         } else {
@@ -820,40 +826,10 @@ async fn ingest_metrics(
         if metrics_batch_would_overflow(pending, next_bytes, max_records, max_bytes) {
             flush_metrics(conn, pending, batch_id, runtime_stats, shutdown).await?;
         }
-
-        let uses_left = &mut kept
-            .get_mut(&sample.fingerprint)
-            .expect("kept sample has a remaining-use count")
-            .1;
-        *uses_left -= 1;
-
-        // A flush empties the dictionary, so re-check before accounting/inserting.
-        if !pending.series.contains_key(&sample.fingerprint) {
-            pending.approx_bytes = pending.approx_bytes.saturating_add(series_bytes);
-            let series = if *uses_left == 0 {
-                kept.remove(&sample.fingerprint)
-                    .expect("kept series remains until its final sample")
-                    .0
-            } else {
-                kept.get(&sample.fingerprint)
-                    .expect("kept series remains until its final sample")
-                    .0
-                    .clone()
-            };
-            pending.series.insert(sample.fingerprint, series);
-        }
-        if pending.record_count == 0 {
-            pending.ts_min = sample.ts_unix_nano;
-            pending.ts_max = sample.ts_unix_nano;
-        } else {
-            pending.ts_min = pending.ts_min.min(sample.ts_unix_nano);
-            pending.ts_max = pending.ts_max.max(sample.ts_unix_nano);
-        }
-        pending.approx_bytes = pending
-            .approx_bytes
-            .saturating_add(METRIC_SAMPLE_WIRE_BYTES);
-        pending.record_count += 1;
-        pending.samples.push(sample);
+        pending.push(series, series_bytes, sample);
+    }
+    if samples.skipped() > 0 {
+        warn!(target = %result.target.url, skipped = samples.skipped(), "skipped malformed metric lines");
     }
     Ok(())
 }
@@ -1578,6 +1554,187 @@ mod tests {
             other => panic!("expected literal bearer, got {other:?}"),
         }
         assert!(resolve_bearer(None).unwrap().is_none());
+    }
+
+    /// An ingest server that accepts every batch and returns the decoded metrics
+    /// batches once the agent disconnects.
+    async fn accept_metrics(listener: tokio::net::TcpListener) -> Vec<MetricsBatch> {
+        use scry_proto::constants::PROTOCOL_VERSION_V0;
+        use scry_proto::framing::{read_frame, write_frame};
+        use scry_proto::generated::{Frame, FrameMsg};
+        use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+
+        let (sock, _) = listener.accept().await.unwrap();
+        let (rd, wr) = sock.into_split();
+        let (mut rd, mut wr) = (BufReader::new(rd), BufWriter::new(wr));
+        let mut batches = Vec::new();
+        while let Ok(frame) = read_frame::<Frame, _>(&mut rd).await {
+            let reply = match frame.msg {
+                FrameMsg::Hello(_) => build::hello_ack(build::HelloAckArgs {
+                    protocol_version: PROTOCOL_VERSION_V0,
+                    writer_id: "test-writer",
+                    session_id: 77,
+                    capabilities: 0,
+                    suggested_batch_bytes: 1024 * 1024,
+                    max_batch_bytes: 4 * 1024 * 1024,
+                    max_inflight_batches: 16,
+                }),
+                FrameMsg::Batch(batch) => {
+                    let payload = zstd::decode_all(batch.payload.as_slice()).unwrap();
+                    batches.push(MetricsBatch::decode(&payload).unwrap());
+                    build::batch_ack(77, batch.batch_id, ACK_ACCEPTED, 0, 0, "")
+                }
+                _ => continue,
+            };
+            write_frame(&mut wr, &reply).await.unwrap();
+            wr.flush().await.unwrap();
+        }
+        batches
+    }
+
+    /// Send one page through the batcher, with the default batch limits.
+    async fn ship_page(page: &str, keep: &[String]) -> (Vec<MetricsBatch>, u64) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(accept_metrics(listener));
+        let mut conn = Client::connect(&addr, [1; 16], "host", SIGNAL_BIT_METRICS, vec![])
+            .await
+            .unwrap();
+        let (_tx, mut shutdown) = watch::channel(false);
+        let mut pending = MetricsPending::default();
+        let mut stats = AgentRuntimeStats::default();
+        let (mut dropped, mut batch_id) = (0, 0);
+        ingest_metrics(
+            &mut conn,
+            &mut pending,
+            scrape::ScrapeResult::from_page(scrape::ScrapeTarget::default(), Some(page), 7),
+            &scry_match::LabelFilter::parse(keep).unwrap(),
+            &mut HashMap::new(),
+            &mut dropped,
+            5000,
+            1024 * 1024,
+            &mut batch_id,
+            &mut stats,
+            &mut shutdown,
+        )
+        .await
+        .unwrap();
+        flush_metrics(
+            &mut conn,
+            &mut pending,
+            &mut batch_id,
+            &mut stats,
+            &mut shutdown,
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        (server.await.unwrap(), dropped)
+    }
+
+    /// `series` histogram buckets with labels as long as an API server's.
+    fn histogram_page(series: usize) -> String {
+        use std::fmt::Write;
+        let mut page = String::from("# TYPE apiserver_request_duration_seconds histogram\n");
+        for i in 0..series {
+            writeln!(
+                page,
+                "apiserver_request_duration_seconds_bucket{{component=\"apiserver\",\
+                 dry_run=\"\",group=\"discovery.k8s.io\",resource=\"resource-{}\",\
+                 scope=\"namespace\",subresource=\"\",verb=\"LIST\",version=\"v1\",\
+                 le=\"{}\"}} {i}",
+                i / 24,
+                i % 24,
+            )
+            .unwrap();
+        }
+        page
+    }
+
+    #[tokio::test]
+    async fn a_large_page_ships_every_sample_once_in_bounded_batches() {
+        let page = histogram_page(35_000);
+        let (batches, dropped) = ship_page(&page, &[]).await;
+        assert_eq!(dropped, 0);
+
+        let mut values = Vec::new();
+        for batch in &batches {
+            let known: std::collections::HashSet<u64> =
+                batch.series.iter().map(|s| s.fingerprint).collect();
+            assert_eq!(known.len(), batch.series.len(), "series repeat in a batch");
+            assert!(batch.samples.len() <= 5000);
+            assert!(batch.encode().unwrap().len() <= 1024 * 1024 + 1024);
+            for sample in &batch.samples {
+                assert!(known.contains(&sample.fingerprint));
+                values.push(sample.value);
+            }
+        }
+        // The page, then `up` and `scrape_duration_seconds`.
+        let expected: Vec<f64> = (0..35_000).map(f64::from).chain([1.0, 0.01]).collect();
+        assert_eq!(values, expected);
+    }
+
+    #[tokio::test]
+    async fn a_series_with_several_samples_is_listed_once() {
+        let (batches, _) = ship_page("g 1 1000\ng 2 2000\nbroken\n", &[]).await;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].series.len(), 3);
+        assert_eq!(batches[0].samples.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn the_keep_filter_drops_samples_while_the_page_is_read() {
+        let page = histogram_page(6_000) + "wanted 5\n";
+        let (batches, dropped) = ship_page(&page, &["__name__=~\"wanted|up\"".into()]).await;
+        assert_eq!(dropped, 6_001);
+        let values: Vec<f64> = batches
+            .iter()
+            .flat_map(|b| b.samples.iter().map(|s| s.value))
+            .collect();
+        assert_eq!(values, [5.0, 1.0]);
+    }
+
+    /// Time and peak memory for the largest page accepted, or for the page saved
+    /// at `SCRAPE_PAGE`:
+    /// `cargo test --release -p scry-agent largest_page -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "measurement, run in release"]
+    async fn largest_page_cost() {
+        let rss = || {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .filter(|l| l.starts_with("VmHWM") || l.starts_with("VmRSS"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let page = match std::env::var("SCRAPE_PAGE") {
+            Ok(path) => std::fs::read_to_string(path).unwrap(),
+            Err(_) => {
+                let mut page = histogram_page(60_000);
+                page.truncate(scrape::MAX_SCRAPE_BODY_BYTES);
+                page
+            }
+        };
+        let result =
+            scrape::ScrapeResult::from_page(scrape::ScrapeTarget::default(), Some(&page), 7);
+        println!("page of {} bytes; {:?}", page.len(), rss());
+        let started = Instant::now();
+        let samples = result.samples().count();
+        println!(
+            "read {samples} samples in {:?}; {:?}",
+            started.elapsed(),
+            rss()
+        );
+        drop(result);
+        let started = Instant::now();
+        let (batches, _) = ship_page(&page, &[]).await;
+        println!(
+            "shipped {} batches in {:?}; {:?} (including the test server's decoded copy)",
+            batches.len(),
+            started.elapsed(),
+            rss()
+        );
     }
 
     #[tokio::test]

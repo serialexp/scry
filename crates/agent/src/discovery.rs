@@ -585,7 +585,7 @@ pub fn spawn_scrape_scheduler(
                     };
                     info!(url = %url, "scraping new target");
                     let h = spawn_scrape_task(
-                        target,
+                        Arc::new(target),
                         client,
                         interval,
                         metrics_tx.clone(),
@@ -656,7 +656,7 @@ fn schedule_offset(url: &str, interval: Duration) -> Duration {
 /// discovered, then on `interval` from its own [`schedule_offset`]. Results go
 /// into `tx`.
 fn spawn_scrape_task(
-    target: ScrapeTarget,
+    target: Arc<ScrapeTarget>,
     http: reqwest::Client,
     interval: Duration,
     tx: mpsc::Sender<ScrapeResult>,
