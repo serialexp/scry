@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.28.0 (2026-12-24)
+
+### Performance Improvements
+
+- cache footers and fetch each row group in one round
+
 ## 0.25.0 (2026-12-22)
 
 ### Refactoring

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.28.0 (2026-12-24)
+
+### Features
+
+- show each agent's failing and skipped scrapes
+
+### Bug Fixes
+
+- limit a scrape only by the size of its page
+
 ## 0.27.0 (2026-12-24)
 
 ### Bug Fixes

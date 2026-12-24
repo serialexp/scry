@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.28.0 (2026-12-24)
+
+### Bug Fixes
+
+- do not count sorted groups many times over
+
+### Performance Improvements
+
+- read the label indexes of many blocks at once
+- cache footers and fetch each row group in one round
+
 ## 0.26.0 (2026-12-23)
 
 ### Features

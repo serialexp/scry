@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.28.0 (2026-12-24)
+
+### Performance Improvements
+
+- read the label indexes of many blocks at once
+
 ## 0.26.0 (2026-12-23)
 
 ### Features

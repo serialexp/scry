@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.28.0 (2026-12-24)
+
+### Features
+
+- add a survey of query times against a running daemon
+
+### Bug Fixes
+
+- do not count sorted groups many times over
+
+### Performance Improvements
+
+- read the label indexes of many blocks at once
+- read only the needed columns when labels are joined
+- answer "is this a structured point" without reading points
+- cache footers and fetch each row group in one round
+- report peak memory in the scan benchmark
+
 ## 0.24.3 (2026-12-21)
 
 ### Bug Fixes
