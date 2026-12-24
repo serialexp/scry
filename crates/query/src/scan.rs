@@ -11,8 +11,11 @@
 //! - Row groups and pages are chosen while planning, using the exact set of
 //!   wanted fingerprints. (DataFusion prunes only by lists of up to 20 values.)
 //!   Blocks with nothing to read are left out of the plan.
-//! - [`BlockReader`] then knows everything that will be read, and gets the
+//! - [`BlockReader`] then knows everything that may be read, and gets the
 //!   columns of a row group, and those of small row groups after it, at once.
+//!   Columns that no filter uses are a guess: they are not needed if no row
+//!   passes the filters. A scan that finds most of them unused, such as one for
+//!   a single trace, goes on to read them only when they are needed ([`Guesses`]).
 //!
 //! What it holds is bounded: [`MAX_OPEN`] blocks at a time, each with at most
 //! [`WINDOW_BYTES`] more than the row group being decoded needs.
@@ -20,6 +23,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -76,6 +80,9 @@ const MAX_OPEN: usize = 16;
 /// groups before their turn, only up to this much.
 const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 
+/// How much a scan must have guessed before it judges its guesses.
+const GUESSES_TO_JUDGE: u64 = 1024 * 1024;
+
 /// What to read from one block.
 pub(crate) struct BlockScan<'a> {
     pub meta: &'a BlockMeta,
@@ -108,6 +115,7 @@ pub(crate) async fn scan_blocks(
         memory: state.runtime_env().memory_pool.clone(),
         batch_size: state.config().batch_size(),
         limited: limit.is_some(),
+        guesses: Guesses::default(),
     });
     let store = state.runtime_env().object_store(url)?;
     let blocks = blocks
@@ -160,6 +168,29 @@ struct Shared {
     batch_size: usize,
     /// Whether the query may stop early.
     limited: bool,
+    guesses: Guesses,
+}
+
+/// How much of the data that a scan read before knowing whether any row passes
+/// the filters turned out to be needed, in bytes. Counts what is done with.
+#[derive(Default)]
+struct Guesses {
+    read: AtomicU64,
+    used: AtomicU64,
+}
+
+impl Guesses {
+    fn settle(&self, read: u64, used: u64) {
+        self.used.fetch_add(used, Ordering::Relaxed);
+        self.read.fetch_add(read, Ordering::Relaxed);
+    }
+
+    /// Whether to go on guessing. It saves a round of requests for each row
+    /// group with wanted rows, so it is worth reading up to twice as much.
+    fn pay_off(&self) -> bool {
+        let read = self.read.load(Ordering::Relaxed);
+        read < GUESSES_TO_JUDGE || self.used.load(Ordering::Relaxed) >= read / 2
+    }
 }
 
 /// A [`BlockScan`] with its filters compiled.
@@ -599,17 +630,32 @@ struct Window {
     /// Positions in [`BlockReader::row_groups`].
     row_groups: Range<usize>,
     /// By start.
-    data: Vec<(Range<u64>, Bytes)>,
+    data: Vec<Fetched>,
+}
+
+struct Fetched {
+    range: Range<u64>,
+    bytes: Bytes,
+    /// Whether it was a guess that this is needed, and how much of it was.
+    guess: bool,
+    used: u64,
 }
 
 impl Window {
-    fn get(&self, range: &Range<u64>) -> Option<Bytes> {
-        let after = self.data.partition_point(|(r, _)| r.start <= range.start);
-        let (held, bytes) = &self.data[after.checked_sub(1)?];
-        (range.end <= held.end).then(|| {
-            let start = (range.start - held.start) as usize;
-            bytes.slice(start..start + (range.end - range.start) as usize)
-        })
+    /// The position in `data` of the part that has all of `range`.
+    fn find(&self, range: &Range<u64>) -> Option<usize> {
+        let after = self.data.partition_point(|f| f.range.start <= range.start);
+        let position = after.checked_sub(1)?;
+        (range.end <= self.data[position].range.end).then_some(position)
+    }
+
+    fn take(&mut self, range: &Range<u64>) -> Option<Bytes> {
+        let position = self.find(range)?;
+        let held = &mut self.data[position];
+        let length = range.end - range.start;
+        held.used += length;
+        let start = (range.start - held.range.start) as usize;
+        Some(held.bytes.slice(start..start + length as usize))
     }
 }
 
@@ -628,54 +674,74 @@ impl BlockReader {
         }
         let missing: Vec<_> = ranges
             .iter()
-            .filter(|range| self.window.get(range).is_none())
+            .filter(|range| self.window.find(range).is_none())
             .cloned()
             .collect();
         let mut fetched = self.fetch(&missing).await?.into_iter();
         ranges
             .iter()
-            .map(|range| self.window.get(range).or_else(|| fetched.next()))
+            .map(|range| self.window.take(range).or_else(|| fetched.next()))
             .collect::<Option<_>>()
             .ok_or_else(|| ParquetError::General("the store returned too little data".into()))
     }
 
     /// Replace the window by one that starts at `position`.
     async fn fill_window(&mut self, position: usize) -> ParquetResult<()> {
-        self.window = Window::default();
-        self.ahead.free();
-        let mut ranges = Vec::new();
+        self.close_window();
+        // Without filters, everything is needed.
+        let certain = self.selection.filter_columns.is_empty();
+        let all_columns = certain || self.shared.guesses.pay_off();
+        let mut parts = Vec::new();
         let mut total = 0;
         let mut end = position;
         for &row_group in self.row_groups.iter().skip(position).take(self.max_window) {
             let filtered = self.ranges(row_group, &self.selection.filter_columns, true);
-            let other = self.ranges(row_group, &self.selection.other_columns, false);
+            let other = match all_columns {
+                true => self.ranges(row_group, &self.selection.other_columns, false),
+                false => Vec::new(),
+            };
             let size = length(&filtered) + length(&other);
             let fits = total + size <= WINDOW_BYTES;
-            if end == position {
-                // Needed now. Whether the other columns are depends on what
-                // the filters find, so get those only if that costs little.
-                ranges.extend(filtered);
-                if fits {
-                    ranges.extend(other);
-                }
-            } else {
-                if !fits || self.ahead.try_grow(size as usize).is_err() {
-                    break;
-                }
-                ranges.extend(filtered);
-                ranges.extend(other);
+            if end > position && (!fits || self.ahead.try_grow(size as usize).is_err()) {
+                break;
+            }
+            // What the filters use is needed now. Whether the other columns
+            // are depends on what the filters find, so get those only if that
+            // costs little.
+            parts.extend(filtered.into_iter().map(|range| (range, false)));
+            if fits {
+                parts.extend(other.into_iter().map(|range| (range, !certain)));
             }
             total += size;
             end += 1;
         }
         self.max_window = self.max_window.saturating_mul(2);
-        ranges.sort_unstable_by_key(|range| range.start);
+        parts.sort_unstable_by_key(|(range, _)| range.start);
+        let ranges: Vec<_> = parts.iter().map(|(range, _)| range.clone()).collect();
         let data = self.fetch(&ranges).await?;
+        let fetched = |((range, guess), bytes)| Fetched {
+            range,
+            bytes,
+            guess,
+            used: 0,
+        };
         self.window = Window {
             row_groups: position..end,
-            data: ranges.into_iter().zip(data).collect(),
+            data: parts.into_iter().zip(data).map(fetched).collect(),
         };
         Ok(())
+    }
+
+    /// Drop the window, and let the scan learn from it.
+    fn close_window(&mut self) {
+        let window = std::mem::take(&mut self.window);
+        let guesses = window.data.iter().filter(|fetched| fetched.guess);
+        let (read, used) = guesses.fold((0, 0), |(read, used), fetched| {
+            let length = fetched.range.end - fetched.range.start;
+            (read + length, used + fetched.used)
+        });
+        self.shared.guesses.settle(read, used);
+        self.ahead.free();
     }
 
     async fn fetch(&self, ranges: &[Range<u64>]) -> ParquetResult<Vec<Bytes>> {
@@ -713,6 +779,12 @@ impl BlockReader {
             ranges.extend(selected.scan_ranges(pages));
         }
         ranges
+    }
+}
+
+impl Drop for BlockReader {
+    fn drop(&mut self) {
+        self.close_window();
     }
 }
 

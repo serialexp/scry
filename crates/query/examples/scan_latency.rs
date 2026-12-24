@@ -1,7 +1,7 @@
 //! How long queries take when every object-store request is slow.
 //!
-//! Builds metrics blocks with many row groups in memory, then runs the web
-//! UI's kinds of query against them through a store that delays each GET, and
+//! Builds metrics blocks with many row groups, and many small traces blocks, in
+//! memory, then runs the web UI's kinds of query against them through a store that delays each GET, and
 //! prints time, requests and bytes per query: once with nothing cached, and
 //! once more with whatever the first run left behind. Then how much memory the
 //! process used for both at its peak, on top of what it had before.
@@ -27,13 +27,13 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OsResult,
 };
-use scry_block::{BlockBuilder, BlockBuilderConfig, MetricsBlockBuilder};
+use scry_block::{BlockBuilder, BlockBuilderConfig, MetricsBlockBuilder, TracesBlockBuilder};
 use scry_catalog::Catalog;
 use scry_objstore::PooledStore;
-use scry_proto::streaming::MetricsAppender;
+use scry_proto::streaming::{DecodedSpan, MetricsAppender, TracesAppender};
 use scry_query::{
-    list_metrics_candidates, register_metrics_table_from_candidates, FooterCache, PostingsCache,
-    Query,
+    list_metrics_candidates, list_traces_candidates, register_metrics_table_from_candidates,
+    register_traces_table_from_candidates, FooterCache, PostingsCache, Query,
 };
 use uuid::Uuid;
 
@@ -54,6 +54,11 @@ struct Args {
     points: u64,
     #[arg(long, default_value_t = 50_000)]
     row_group_rows: usize,
+    #[arg(long, default_value_t = 60)]
+    trace_blocks: u64,
+    /// Spans in each traces block.
+    #[arg(long, default_value_t = 20_000)]
+    spans: u64,
     /// CPUs the queries may use, as in production.
     #[arg(long, default_value_t = 2)]
     partitions: usize,
@@ -153,6 +158,51 @@ fn block(args: &Args, index: u64) -> MetricsBlockBuilder {
     block
 }
 
+/// Spans in traces of ten, one in fifty of the service `rare`, and the id of
+/// the last trace.
+fn trace_block(args: &Args, index: u64) -> (TracesBlockBuilder, [u8; 16]) {
+    let config = BlockBuilderConfig {
+        max_rows: u64::MAX,
+        target_bytes: u64::MAX,
+        ..BlockBuilderConfig::default()
+    };
+    let mut block = TracesBlockBuilder::new(Uuid::now_v7(), config);
+    let mut noise = (index + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut next = || {
+        noise ^= noise << 13;
+        noise ^= noise >> 7;
+        noise ^= noise << 17;
+        noise
+    };
+    let label = |k: &str, v: &str| (k.as_bytes().to_vec(), v.as_bytes().to_vec());
+    let resources = ["common", "rare"].map(|name| [label("service.name", name)]);
+    let mut id = [0; 16];
+    for span in 0..args.spans {
+        if span % 10 == 0 {
+            id = (u128::from(next()) << 64 | u128::from(next())).to_be_bytes();
+        }
+        let start = START + span * 1_000_000;
+        block.append_span(&DecodedSpan {
+            trace_id: &id,
+            span_id: &next().to_be_bytes(),
+            parent_span_id: None,
+            resource_labels: &resources[usize::from(next() % 50 == 0)],
+            scope_name: b"",
+            scope_version: b"",
+            name: b"operation",
+            kind: 1,
+            start_unix_nano: start,
+            end_unix_nano: start + next() % 1_000_000_000,
+            status_code: 0,
+            status_message: b"",
+            attributes: &[label("request", &format!("{:x}{:x}", next(), next()))],
+            events: &[],
+            links: &[],
+        });
+    }
+    (block, id)
+}
+
 /// Resident memory now and at its peak since the last call, in MiB.
 fn memory() -> Result<(u64, u64)> {
     let status = std::fs::read_to_string("/proc/self/status")?;
@@ -187,11 +237,27 @@ async fn main() -> Result<()> {
         stored += meta.byte_size;
         catalog.insert_block(&meta)?;
     }
+    let mut stored_traces = 0;
+    let mut trace = None;
+    for index in 0..args.trace_blocks {
+        let (block, id) = trace_block(&args, index);
+        let meta = block
+            .finish_and_upload(&slow.inner)
+            .await?
+            .context("empty block")?;
+        stored_traces += meta.byte_size;
+        catalog.insert_block(&meta)?;
+        trace = Some(id);
+    }
     println!(
-        "{} blocks of {} rows, {} MiB in all; {} ms per GET",
+        "{} metrics blocks of {} rows, {} MiB in all; {} traces blocks of {} spans, {} MiB in \
+         all; {} ms per GET",
         args.blocks,
         args.series * args.points,
         stored >> 20,
+        args.trace_blocks,
+        args.spans,
+        stored_traces >> 20,
         args.latency_ms
     );
 
@@ -200,6 +266,9 @@ async fn main() -> Result<()> {
                  WHERE point IS NULL GROUP BY fp, b ORDER BY b";
     let legend = "SELECT labels['series'] AS s, count(*) FROM metrics GROUP BY s";
     let count = "SELECT count(*) FROM metrics";
+    let spans = "SELECT * FROM traces";
+    let slowest = "SELECT trace_id, MAX(end_unix_nano) - MIN(start_unix_nano) AS duration \
+                   FROM traces GROUP BY trace_id ORDER BY duration DESC LIMIT 100";
     let end = START + args.blocks * args.points * STEP;
     let recent = Some(end - args.points * STEP / 4);
     println!(
@@ -238,7 +307,17 @@ async fn main() -> Result<()> {
         ),
         ("everything, recent", None, recent, false, chart),
         ("count everything", None, None, false, count),
+        ("traces: one by id", None, None, false, spans),
+        (
+            "traces: slowest, rare service",
+            Some(("service.name", "rare")),
+            None,
+            false,
+            slowest,
+        ),
+        ("traces: slowest", None, None, false, slowest),
     ] {
+        let traces = name.starts_with("traces");
         let query = Query {
             matchers: matcher
                 .iter()
@@ -246,6 +325,7 @@ async fn main() -> Result<()> {
                 .collect(),
             ts_min,
             with_labels,
+            trace_id: trace.filter(|_| sql == spans),
             ..Query::default()
         };
         let postings = PostingsCache::with_budget_bytes(256 << 20);
@@ -260,14 +340,21 @@ async fn main() -> Result<()> {
             slow.bytes.store(0, Ordering::Relaxed);
             let started = Instant::now();
             let ctx = SessionContext::new_with_config(config.clone());
-            register_metrics_table_from_candidates(
-                &ctx,
-                list_metrics_candidates(&catalog, &query)?,
-                Arc::new(PooledStore::new(slow.clone())),
-                Some(&postings),
-                &query,
-            )
-            .await?;
+            let store = Arc::new(PooledStore::new(slow.clone()));
+            if traces {
+                let blocks = list_traces_candidates(&catalog, &query)?;
+                register_traces_table_from_candidates(&ctx, blocks, store, None, &query).await?;
+            } else {
+                let blocks = list_metrics_candidates(&catalog, &query)?;
+                register_metrics_table_from_candidates(
+                    &ctx,
+                    blocks,
+                    store,
+                    Some(&postings),
+                    &query,
+                )
+                .await?;
+            }
             let batches = ctx.sql(sql).await?.collect().await?;
             answers.push(batches.iter().map(|b| b.num_rows()).sum::<usize>());
             line += &format!(

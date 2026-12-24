@@ -38,6 +38,7 @@ use uuid::Uuid;
 struct CountingStore {
     inner: InMemory,
     reads: Mutex<Vec<Path>>,
+    bytes: AtomicUsize,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
 }
@@ -79,7 +80,10 @@ impl ObjectStore for CountingStore {
             }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
-        self.inner.get_opts(l, o).await
+        let result = self.inner.get_opts(l, o).await?;
+        let length = (result.range.end - result.range.start) as usize;
+        self.bytes.fetch_add(length, Ordering::SeqCst);
+        Ok(result)
     }
 
     fn delete_stream(
@@ -504,4 +508,152 @@ async fn rows_without_a_value_do_not_match_it() {
 | 1000            | api |
 +-----------------+-----+"
     );
+}
+
+/// One block per call, of `spans` spans with traces of their own and a long
+/// attribute that does not compress. Every tenth is of the service `rare`.
+fn trace_block(noise: &mut Noise, spans: u64) -> (TracesBlockBuilder, [u8; 16]) {
+    let mut block = TracesBlockBuilder::new(Uuid::now_v7(), BlockBuilderConfig::default());
+    let mut id = [0; 16];
+    for span in 0..spans {
+        let half = |noise: &mut Noise| noise.below(u64::MAX).to_be_bytes();
+        id = [half(noise), half(noise)].concat().try_into().unwrap();
+        let text: String = (0..16)
+            .map(|_| format!("{:016x}", noise.below(u64::MAX)))
+            .collect();
+        let service = if span % 10 == 0 { "rare" } else { "common" };
+        block.append_span(&DecodedSpan {
+            trace_id: &id,
+            span_id: &half(noise),
+            parent_span_id: None,
+            resource_labels: &labels(&[("service.name", service)]),
+            scope_name: b"",
+            scope_version: b"",
+            name: b"op",
+            kind: 1,
+            start_unix_nano: 1_000 + span,
+            end_unix_nano: 2_000 + span,
+            status_code: 0,
+            status_message: b"",
+            attributes: &labels(&[("text", &text)]),
+            events: &[],
+            links: &[],
+        });
+    }
+    (block, id)
+}
+
+/// Nearly every block may hold a trace, going by its statistics, but only one
+/// does. Reading all columns of all blocks for that would be a waste, while
+/// for a query that needs them all it saves requests.
+#[tokio::test]
+async fn columns_are_read_early_only_while_that_pays_off() {
+    let blocks = 60;
+    let store = Arc::new(CountingStore::default());
+    let tmp = TempDir::new().unwrap();
+    let catalog = Catalog::open(&tmp.path().join("cat.sqlite"), "test").unwrap();
+    let mut noise = Noise(5);
+    let mut stored = 0;
+    let mut wanted = [0; 16];
+    for _ in 0..blocks {
+        let (block, id) = trace_block(&mut noise, 1_000);
+        let meta = block
+            .finish_and_upload(&store.inner)
+            .await
+            .unwrap()
+            .unwrap();
+        stored += meta.byte_size as usize;
+        catalog.insert_block(&meta).unwrap();
+        wanted = id;
+    }
+
+    let config = SessionConfig::new()
+        .with_target_partitions(2)
+        .with_extension(Arc::new(FooterCache::default()));
+    let run = async |query: Query| {
+        let mut last = (0, 0, 0);
+        // The second time, the footers are cached.
+        for _ in 0..2 {
+            store.take_reads();
+            store.bytes.store(0, Ordering::SeqCst);
+            let ctx = SessionContext::new_with_config(config.clone());
+            let candidates = list_traces_candidates(&catalog, &query).unwrap();
+            register_traces_table_from_candidates(&ctx, candidates, store.clone(), None, &query)
+                .await
+                .unwrap();
+            let rows = ctx.sql("SELECT * FROM traces").await.unwrap();
+            let rows = rows.collect().await.unwrap();
+            last = (
+                rows.iter().map(|batch| batch.num_rows()).sum(),
+                store.take_reads(),
+                store.bytes.load(Ordering::SeqCst),
+            );
+        }
+        last
+    };
+
+    let (rows, reads, bytes) = run(Query {
+        trace_id: Some(wanted),
+        ..Query::default()
+    })
+    .await;
+    assert_eq!(rows, 1);
+    // The block with the trace may take a second round, of several requests.
+    assert!(reads <= blocks + 10, "{reads}");
+    assert!(bytes < stored / 2, "{bytes} of {stored}");
+
+    let (rows, reads, _) = run(Query {
+        ts_min: Some(1_500),
+        ..Query::default()
+    })
+    .await;
+    assert_eq!(rows, blocks * 500);
+    assert!(reads <= blocks, "{reads}");
+}
+
+/// Every row group may have a wanted row, but one in ten does.
+#[tokio::test]
+async fn rows_are_right_after_guessing_wrong() {
+    let blocks = 20;
+    let store = Arc::new(CountingStore::default());
+    let tmp = TempDir::new().unwrap();
+    let catalog = Catalog::open(&tmp.path().join("cat.sqlite"), "test").unwrap();
+    let mut noise = Noise(3);
+    let mut stored = 0;
+    for _ in 0..blocks {
+        let (block, _) = trace_block(&mut noise, 4_000);
+        let mut meta = block
+            .finish_and_upload(&store.inner)
+            .await
+            .unwrap()
+            .unwrap();
+        recut(&store.inner, &mut meta, 400, 100).await;
+        stored += meta.byte_size as usize;
+        catalog.insert_block(&meta).unwrap();
+    }
+    let config = SessionConfig::new()
+        .with_target_partitions(2)
+        .with_extension(Arc::new(FooterCache::default()));
+    let ctx = SessionContext::new_with_config(config);
+    let query = Query::default();
+    let candidates = list_traces_candidates(&catalog, &query).unwrap();
+    register_traces_table_from_candidates(&ctx, candidates, store.clone(), None, &query)
+        .await
+        .unwrap();
+    let run = async |table: &str| {
+        store.bytes.store(0, Ordering::SeqCst);
+        let sql = format!("SELECT * FROM {table} WHERE start_unix_nano = 1007 ORDER BY span_id");
+        let rows = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(
+            rows.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            blocks
+        );
+        let bytes = store.bytes.load(Ordering::SeqCst);
+        (pretty_format_batches(&rows).unwrap().to_string(), bytes)
+    };
+    // The limit keeps the filter from the scan, which then reads all there is.
+    let (expected, _) = run("(SELECT * FROM traces LIMIT 1000000)").await;
+    let (found, bytes) = run("traces").await;
+    assert_eq!(found, expected);
+    assert!(bytes < stored * 3 / 4, "{bytes} of {stored}");
 }
