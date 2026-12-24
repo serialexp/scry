@@ -511,16 +511,16 @@ if [[ "$SIGNAL" != "dummy" ]]; then
 fi
 
 # ── Metrics label join: opt-in `--with-labels` (fingerprint → labels) ─
-# Metrics rows are `(series_fingerprint, ts_unix_nano, value)`; the
-# fingerprint is a one-way xxh3-64 of the sorted labels, so a consumer
+# Metrics rows are `(series_fingerprint, ts_unix_nano, value,
+# descriptor_id, descriptor, point)`; the fingerprint is a one-way xxh3-64 of the sorted labels, so a consumer
 # can't name a series without the labels. `--with-labels` appends a
 # synthesised `labels` Map<Utf8,Utf8> column (inverted from the postings
 # sidecars, reusing the logs LabelEnrichExec) so each series can be named
 # by its `{label: value}` set. Prove three things on a real bucket:
 #   (1) with the flag + `SELECT *`, a `labels` column is materialised and
 #       carries real labels (contains `__name__` at least);
-#   (2) WITHOUT the flag, the same `SELECT *` returns exactly the 3
-#       original columns and no `labels` (opt-in is truly off by default);
+#   (2) WITHOUT the flag, the same `SELECT *` returns exactly the 6
+#       stored columns and no `labels` (opt-in is truly off by default);
 #   (3) with the flag but a `count(*)` projection that never selects
 #       `labels`, the column is NOT materialised (projection-gated — the
 #       flag doesn't force per-row enrichment) and the count is unchanged.
@@ -557,8 +557,8 @@ if [[ "$SIGNAL" == "metrics" || "$SIGNAL" == "both" || "$SIGNAL" == "all" ]]; th
         cat "$SMOKE_DIR/query.metrics-labels.txt"
         failed=1
     fi
-    if [[ "${wl_cols:-0}" -ne 4 ]]; then
-        echo "[smoke] FAIL: --with-labels SELECT * has ${wl_cols:-?} columns, expected 4 (series_fingerprint, ts_unix_nano, value, labels)"
+    if [[ "${wl_cols:-0}" -ne 7 ]]; then
+        echo "[smoke] FAIL: --with-labels SELECT * has ${wl_cols:-?} columns, expected 7 (the 6 stored ones and labels)"
         cat "$SMOKE_DIR/query.metrics-labels.txt"
         failed=1
     fi
@@ -570,7 +570,7 @@ if [[ "$SIGNAL" == "metrics" || "$SIGNAL" == "both" || "$SIGNAL" == "all" ]]; th
         failed=1
     fi
 
-    # (2) Without the flag: exactly the 3 base columns, no `labels`.
+    # (2) Without the flag: exactly the 6 stored columns, no `labels`.
     ./target/release/scry get \
         --catalog "$SMOKE_DIR/recon.sqlite" \
         --signal metrics --show \
@@ -584,8 +584,8 @@ if [[ "$SIGNAL" == "metrics" || "$SIGNAL" == "both" || "$SIGNAL" == "all" ]]; th
         cat "$SMOKE_DIR/query.metrics-nolabels.txt"
         failed=1
     fi
-    if [[ "${nl_cols:-0}" -ne 3 ]]; then
-        echo "[smoke] FAIL: default SELECT * has ${nl_cols:-?} columns, expected 3 (series_fingerprint, ts_unix_nano, value)"
+    if [[ "${nl_cols:-0}" -ne 6 ]]; then
+        echo "[smoke] FAIL: default SELECT * has ${nl_cols:-?} columns, expected 6 (series_fingerprint, ts_unix_nano, value, descriptor_id, descriptor, point)"
         cat "$SMOKE_DIR/query.metrics-nolabels.txt"
         failed=1
     fi
