@@ -3,7 +3,8 @@
 //! Builds metrics blocks with many row groups in memory, then runs the web
 //! UI's kinds of query against them through a store that delays each GET, and
 //! prints time, requests and bytes per query: once with nothing cached, and
-//! once more with whatever the first run left behind.
+//! once more with whatever the first run left behind. Then how much memory the
+//! process used for both at its peak, on top of what it had before.
 //!
 //! ```text
 //! cargo run --release -p scry-query --example scan_latency -- [--latency-ms 100] [--blocks 6]
@@ -152,6 +153,19 @@ fn block(args: &Args, index: u64) -> MetricsBlockBuilder {
     block
 }
 
+/// Resident memory now and at its peak since the last call, in MiB.
+fn memory() -> Result<(u64, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let field = |name: &str| -> Result<u64> {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        let kib = line.and_then(|line| line.split_whitespace().next());
+        Ok(kib.context("no such field")?.parse::<u64>()? >> 10)
+    };
+    let memory = (field("VmRSS:")?, field("VmHWM:")?);
+    std::fs::write("/proc/self/clear_refs", "5")?;
+    Ok(memory)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -189,8 +203,8 @@ async fn main() -> Result<()> {
     let end = START + args.blocks * args.points * STEP;
     let recent = Some(end - args.points * STEP / 4);
     println!(
-        "{:<34} {:>8} {:>6} {:>8}   {:>8} {:>6} {:>8}",
-        "query", "cold ms", "GETs", "KiB", "warm ms", "GETs", "KiB"
+        "{:<34} {:>8} {:>6} {:>8}   {:>8} {:>6} {:>8}   {:>8}",
+        "query", "cold ms", "GETs", "KiB", "warm ms", "GETs", "KiB", "peak MiB"
     );
     for (name, matcher, ts_min, with_labels, sql) in [
         ("one series", Some(("series", "123")), None, false, chart),
@@ -240,6 +254,7 @@ async fn main() -> Result<()> {
             .with_extension(Arc::new(FooterCache::default()));
         let mut line = format!("{name:<34}");
         let mut answers = Vec::new();
+        let (before, _) = memory()?;
         for _ in 0..2 {
             slow.gets.store(0, Ordering::Relaxed);
             slow.bytes.store(0, Ordering::Relaxed);
@@ -263,7 +278,12 @@ async fn main() -> Result<()> {
             );
         }
         anyhow::ensure!(answers[0] == answers[1], "answers differ between runs");
-        println!("{line} ({} rows)", answers[0]);
+        let (_, peak) = memory()?;
+        println!(
+            "{line} {:>8}   ({} rows)",
+            peak.saturating_sub(before),
+            answers[0]
+        );
     }
     Ok(())
 }

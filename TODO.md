@@ -178,6 +178,11 @@ work is tracked below.
 - [x] "Slowest traces" over 6 h or more was refused in production: `TopK`
       charged the whole aggregate output again for every slice of it that it
       kept. Slices are now copied first (`crates/query/src/own_slices.rs`).
+- [ ] Read less for one metric. Rows are sorted by fingerprint, a hash, so the
+      series of a metric are spread over a block, and pages have 20,000 rows. In
+      `scan_latency -- --blocks 100 --series 4000 --points 250`, a chart of 40
+      series out of 4000 reads 8.2 MiB of each 9.7 MiB block. Try smaller pages,
+      or sorting by metric name first; both only help blocks written afterwards.
 - [ ] Keep `PostingsCache` and `BloomCache` in the generic `ByteLru` that the
       footer cache uses, instead of three versions of the same LRU.
 - [ ] Count the row groups of blocks that planning leaves out as pruned. They
