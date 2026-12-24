@@ -59,7 +59,9 @@ use datafusion::physical_plan::ExecutionPlan;
 use scry_block::{block_path, BlockMeta, MetricsBlockBuilder};
 use scry_catalog::CatalogEntry;
 
-use crate::label_enrich::{expr_references_labels, labels_field, FpLabels, LabelEnrichExec};
+use crate::label_enrich::{
+    expr_references_labels, join_labels, labels_field, scan_columns, FpLabels,
+};
 use crate::metrics_normalize::{physical_schema as metrics_physical_schema, MetricsNormalizeExec};
 
 /// The Arrow schema of a metrics block's main parquet, as written by
@@ -69,6 +71,9 @@ use crate::metrics_normalize::{physical_schema as metrics_physical_schema, Metri
 fn metrics_schema() -> SchemaRef {
     MetricsBlockBuilder::main_schema()
 }
+
+/// Index of `series_fingerprint` in [`metrics_schema`].
+const SERIES_FINGERPRINT: usize = 0;
 
 /// The metrics *table* schema exposed to queries when the opt-in
 /// fingerprint→label join is on: the physical [`metrics_schema`] columns
@@ -130,7 +135,7 @@ pub struct MetricsTable {
     /// `fingerprint → labels` for every series across the candidate blocks,
     /// inverted from their postings sidecars. `Some` iff the query opted into
     /// the label join (`Query::with_labels`); drives the synthesised `labels`
-    /// column via [`LabelEnrichExec`]. `None` = fingerprint-only results, the
+    /// column via [`crate::LabelEnrichExec`]. `None` = fingerprint-only results, the
     /// pre-existing byte-for-byte behaviour.
     fp_labels: Option<Arc<FpLabels>>,
 }
@@ -253,7 +258,7 @@ impl TableProvider for MetricsTable {
         // result that needs to keep the schema for downstream
         // operators (e.g. `SELECT count(*) FROM metrics` returns 0).
         // The parquet files carry only the *physical* schema; `labels` (when
-        // requested) is synthesised on top by [`LabelEnrichExec`]. So the
+        // requested) is synthesised on top by `LabelEnrichExec`. So the
         // predicate and the `ParquetSource` use `physical_schema`, while
         // `projection` (which indexes into the *table* schema, `labels` last)
         // is translated below. Mirrors `LogsTable::scan`.
@@ -261,25 +266,12 @@ impl TableProvider for MetricsTable {
         let table_schema = self.schema();
         let labels_idx = physical_schema.fields().len();
 
-        // Is the synthesised `labels` column both available (the query opted
-        // in) and actually requested (`None` projection = all columns = yes)?
-        // When it isn't we take the exact pre-existing code path: the parquet
-        // scan produces the requested physical columns and no enrichment plan
-        // is added — `SELECT count(*)` / label-free SQL stay byte-for-byte as
-        // before, and a label-less query never even builds `fp_labels`.
-        let want_labels =
-            self.fp_labels.is_some() && projection.is_none_or(|p| p.contains(&labels_idx));
-
-        // Physical projection pushed into the parquet scan. When labels are
-        // wanted we read the full physical schema (so `series_fingerprint` is
-        // present for the join) and let the enrich + a final projection shape
-        // the output; otherwise the requested indices are already physical
-        // and map 1:1.
-        let phys_projection: Option<Vec<usize>> = if want_labels {
-            None
-        } else {
-            projection.cloned()
-        };
+        // The physical columns to read: the requested ones, plus the
+        // fingerprint when `labels` is requested (and available, i.e. the query
+        // opted in). Without it no enrichment plan is added at all.
+        let (phys_projection, labels_requested) =
+            scan_columns(projection, labels_idx, SERIES_FINGERPRINT);
+        let want_labels = labels_requested && self.fp_labels.is_some();
 
         let make_branch = |fp_set: Option<&Arc<Vec<u64>>>,
                            file_path: String,
@@ -351,7 +343,7 @@ impl TableProvider for MetricsTable {
                 // push column projection straight into the Parquet reader and
                 // avoid decoding unused nested `descriptor`/`point` columns.
                 let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
-                    .with_projection_indices(phys_projection.clone())?
+                    .with_projection_indices(Some(phys_projection.clone()))?
                     .with_limit(limit)
                     .with_file(PartitionedFile::new(file_path, file_size));
                 return Ok(DataSourceExec::from_data_source(builder.build()));
@@ -366,21 +358,17 @@ impl TableProvider for MetricsTable {
             // blocks whose column positions differ from v3.
             let normalized: Arc<dyn ExecutionPlan> =
                 Arc::new(MetricsNormalizeExec::new(scan, schema_version));
-            if let Some(proj) = &phys_projection {
-                let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = proj
-                    .iter()
-                    .map(|&i| {
-                        let f = physical_schema.field(i);
-                        (
-                            Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
-                            f.name().clone(),
-                        )
-                    })
-                    .collect();
-                Ok(Arc::new(ProjectionExec::try_new(exprs, normalized)?) as Arc<dyn ExecutionPlan>)
-            } else {
-                Ok(normalized)
-            }
+            let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = phys_projection
+                .iter()
+                .map(|&i| {
+                    let f = physical_schema.field(i);
+                    (
+                        Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
+                        f.name().clone(),
+                    )
+                })
+                .collect();
+            Ok(Arc::new(ProjectionExec::try_new(exprs, normalized)?) as Arc<dyn ExecutionPlan>)
         };
 
         // Build the physical scan plan (the parquet union), producing the
@@ -394,7 +382,7 @@ impl TableProvider for MetricsTable {
             let source =
                 Arc::new(ParquetSource::new(physical_schema.clone()).with_pushdown_filters(true));
             let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
-                .with_projection_indices(phys_projection.clone())?
+                .with_projection_indices(Some(phys_projection.clone()))?
                 .with_limit(limit);
             DataSourceExec::from_data_source(builder.build())
         } else {
@@ -425,41 +413,16 @@ impl TableProvider for MetricsTable {
         // ── Label-join tail (opt-in, mirrors `LogsTable::scan`) ───────────
         //
         // When labels aren't wanted the physical scan IS the answer — no
-        // enrichment plan, zero added cost. When they are, wrap the scan with
-        // a `LabelEnrichExec` that appends the `labels` `Map<Utf8,Utf8>`
-        // column (joined from `series_fingerprint`), then project down to the
-        // exact requested column set/order. A `None` projection means "all
-        // columns" → the enriched plan is already exactly that.
-        if !want_labels {
-            return Ok(scan_plan);
-        }
-
-        let fp_labels = self
-            .fp_labels
-            .clone()
-            .expect("want_labels implies fp_labels is Some");
-        let enriched: Arc<dyn ExecutionPlan> = Arc::new(LabelEnrichExec::try_new(
-            scan_plan,
-            table_schema.clone(),
-            fp_labels,
-            "series_fingerprint",
-        )?);
-
-        match projection {
-            None => Ok(enriched),
-            Some(proj) => {
-                let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = proj
-                    .iter()
-                    .map(|&i| {
-                        let f = table_schema.field(i);
-                        (
-                            Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
-                            f.name().to_string(),
-                        )
-                    })
-                    .collect();
-                Ok(Arc::new(ProjectionExec::try_new(exprs, enriched)?))
-            }
+        // enrichment plan, zero added cost.
+        match &self.fp_labels {
+            Some(fp_labels) if want_labels => join_labels(
+                scan_plan,
+                &table_schema,
+                projection,
+                fp_labels.clone(),
+                "series_fingerprint",
+            ),
+            _ => Ok(scan_plan),
         }
     }
 

@@ -17,12 +17,14 @@ use std::sync::Arc;
 use datafusion::arrow::array::{
     Array, ArrayRef, MapBuilder, MapFieldNames, StringBuilder, UInt64Array,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Fields, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result as DfResult};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Expr;
-use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -156,6 +158,61 @@ pub fn expr_references_labels(expr: &Expr) -> bool {
     expr.column_refs().iter().any(|c| c.name == "labels")
 }
 
+/// The physical columns a scan must produce to answer `projection`, sorted.
+///
+/// `projection` indexes a table schema that is the physical columns followed by
+/// `labels` at `labels_idx`; `None` asks for all of them. When `labels` is
+/// wanted, the fingerprint at `fp_idx` is needed to join it. Returned with
+/// whether `labels` is wanted.
+pub(crate) fn scan_columns(
+    projection: Option<&Vec<usize>>,
+    labels_idx: usize,
+    fp_idx: usize,
+) -> (Vec<usize>, bool) {
+    let Some(projection) = projection else {
+        return ((0..labels_idx).collect(), true);
+    };
+    if !projection.contains(&labels_idx) {
+        return (projection.clone(), false);
+    }
+    let mut columns: Vec<usize> = projection
+        .iter()
+        .copied()
+        .filter(|i| *i != labels_idx)
+        .chain([fp_idx])
+        .collect();
+    columns.sort_unstable();
+    columns.dedup();
+    (columns, true)
+}
+
+/// Join `labels` onto `scan`, which produces the columns [`scan_columns`]
+/// chose, and shape the result to `projection` of `table_schema`.
+pub(crate) fn join_labels(
+    scan: Arc<dyn ExecutionPlan>,
+    table_schema: &SchemaRef,
+    projection: Option<&Vec<usize>>,
+    fp_labels: Arc<FpLabels>,
+    fp_col: &'static str,
+) -> DfResult<Arc<dyn ExecutionPlan>> {
+    let enriched = LabelEnrichExec::try_new(scan, fp_labels, fp_col)?;
+    let Some(projection) = projection else {
+        return Ok(Arc::new(enriched));
+    };
+    let exprs = projection
+        .iter()
+        .map(|&i| {
+            let name = table_schema.field(i).name();
+            let column = Column::new_with_schema(name, &enriched.schema)?;
+            Ok((Arc::new(column) as Arc<dyn PhysicalExpr>, name.clone()))
+        })
+        .collect::<DfResult<Vec<_>>>()?;
+    Ok(Arc::new(ProjectionExec::try_new(
+        exprs,
+        Arc::new(enriched),
+    )?))
+}
+
 // ── Label-enrich execution plan ───────────────────────────────────
 
 /// Appends a synthesised `labels` `Map<Utf8,Utf8>` column to its child's
@@ -178,7 +235,6 @@ pub struct LabelEnrichExec {
 impl LabelEnrichExec {
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
-        schema: SchemaRef,
         fp_labels: Arc<FpLabels>,
         fp_col: &'static str,
     ) -> DfResult<Self> {
@@ -187,6 +243,9 @@ impl LabelEnrichExec {
                 "LabelEnrichExec child is missing the {fp_col} column"
             ))
         })?;
+        let mut fields: Vec<_> = input.schema().fields().iter().cloned().collect();
+        fields.push(Arc::new(labels_field()));
+        let schema = Arc::new(Schema::new(fields));
         let child = input.properties();
         let props = PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
@@ -252,7 +311,6 @@ impl ExecutionPlan for LabelEnrichExec {
         })?;
         Ok(Arc::new(LabelEnrichExec::try_new(
             child,
-            self.schema.clone(),
             self.fp_labels.clone(),
             self.fp_col,
         )?))

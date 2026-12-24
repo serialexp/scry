@@ -46,9 +46,7 @@ use datafusion::execution::context::SessionContext;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
-use datafusion::physical_expr::expressions::{lit as physical_lit, Column};
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_expr::expressions::lit as physical_lit;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::ExecutionPlan;
 use object_store::ObjectStore;
@@ -57,8 +55,8 @@ use scry_catalog::{Catalog, CatalogEntry};
 
 use crate::bloom_cache::BloomCache;
 use crate::label_enrich::{
-    expr_references_labels, labels_field, labels_map_field_names, FpLabels, LabelCollector,
-    LabelEnrichExec,
+    expr_references_labels, join_labels, labels_field, labels_map_field_names, scan_columns,
+    FpLabels, LabelCollector,
 };
 use crate::logs_normalize::{physical_schema as logs_physical_schema, LogsNormalizeExec};
 use crate::postings_cache::PostingsCache;
@@ -70,6 +68,9 @@ use crate::Query;
 /// `SessionContext`. The CLI and the query daemon agree on this so
 /// users can write `SELECT … FROM logs …` without thinking about it.
 pub const LOGS_TABLE_NAME: &str = "logs";
+
+/// Index of `stream_fingerprint` in [`logs_schema`].
+const STREAM_FINGERPRINT: usize = 0;
 
 /// Stable normalized logs schema. Physical files are read with their exact
 /// version-specific schema and normalized to this v3 shape.
@@ -120,7 +121,7 @@ pub struct LogsTable {
     body_contains: Option<String>,
     /// `fingerprint → labels` for every stream across the candidate
     /// blocks, inverted from their postings sidecars. Drives the
-    /// synthesised `labels` column (see [`LabelEnrichExec`]).
+    /// synthesised `labels` column (see [`crate::LabelEnrichExec`]).
     fp_labels: Arc<FpLabels>,
 }
 
@@ -212,7 +213,7 @@ impl TableProvider for LogsTable {
         // metrics' `series_fingerprint`).
         //
         // The parquet files carry only the *physical* schema; `labels` is
-        // synthesised on top by [`LabelEnrichExec`]. So the predicate and
+        // synthesised on top by `LabelEnrichExec`. So the predicate and
         // the `ParquetSource` use `physical_schema`, while `projection`
         // (which indexes into the *table* schema, `labels` last) is
         // translated below.
@@ -220,31 +221,11 @@ impl TableProvider for LogsTable {
         let table_schema = self.schema();
         let labels_idx = physical_schema.fields().len();
 
-        // Is the synthesised `labels` column actually requested? `None`
-        // projection = "all columns" = yes. When it isn't, we take the
-        // exact pre-existing code path: every requested index is a physical
-        // column (< `labels_idx`), so `projection` passes straight through
-        // to the parquet scan and no enrichment plan is added (keeps e.g.
-        // `SELECT count(*)` and label-free SQL byte-for-byte as before).
-        let want_labels = projection.is_none_or(|p| p.contains(&labels_idx));
-
-        // Physical projection pushed into the parquet scan. When labels are
-        // wanted we read the full physical schema (so `stream_fingerprint`
-        // is present for the join) and let the enrich + a final projection
-        // shape the output; otherwise the requested indices are already
-        // physical and map 1:1.
-        // Label enrichment needs the fingerprint even when the caller did not
-        // project it. Otherwise preserve the caller's normalized projection.
-        let normalized_projection: Vec<usize> = if want_labels {
-            // LabelEnrichExec currently appends to the stable full physical
-            // schema, and needs the fingerprint. Projection pruning remains
-            // exact on the overwhelmingly common label-free path.
-            (0..labels_idx).collect()
-        } else {
-            projection
-                .cloned()
-                .unwrap_or_else(|| (0..labels_idx).collect())
-        };
+        // The physical columns to read: the requested ones, plus the
+        // fingerprint when `labels` is requested. Reading more would mean
+        // downloading and decoding every log body for a count per label.
+        let (normalized_projection, want_labels) =
+            scan_columns(projection, labels_idx, STREAM_FINGERPRINT);
 
         let make_branch = |fp_set: Option<&Arc<Vec<u64>>>,
                            file_path: String,
@@ -296,7 +277,7 @@ impl TableProvider for LogsTable {
                 ));
             }
 
-            let predicate = conjunction(block_filters.clone())
+            let predicate = conjunction(block_filters)
                 .map(|p| state.create_physical_expr(p, &branch_df_schema))
                 .transpose()?
                 .unwrap_or_else(|| physical_lit(true));
@@ -308,23 +289,13 @@ impl TableProvider for LogsTable {
             );
             // Only request normalized columns that physically exist in this
             // version. V1 fidelity fields are appended as typed NULL arrays.
-            let mut input_projection: Vec<usize> = normalized_projection
+            // Predicate columns need not be listed: ParquetSource reads those
+            // itself.
+            let input_projection: Vec<usize> = normalized_projection
                 .iter()
                 .copied()
                 .filter(|idx| *idx < branch_schema.fields().len())
                 .collect();
-            // Predicate columns must remain available to ParquetSource even
-            // when absent from the user's output projection.
-            for filter in &block_filters {
-                for column in filter.column_refs() {
-                    if let Ok(idx) = branch_schema.index_of(&column.name) {
-                        if !input_projection.contains(&idx) {
-                            input_projection.push(idx);
-                        }
-                    }
-                }
-            }
-            input_projection.sort_unstable();
             let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
                 .with_projection_indices(Some(input_projection.clone()))?
                 .with_limit(limit)
@@ -379,33 +350,13 @@ impl TableProvider for LogsTable {
             return Ok(scan_plan);
         }
 
-        // Otherwise the scan produces the full physical schema; append
-        // `labels` (a `Map<Utf8,Utf8>` joined from `stream_fingerprint`),
-        // then project to the exact requested column set/order. `None`
-        // projection means "all columns" → the enriched plan is already it.
-        let enriched: Arc<dyn ExecutionPlan> = Arc::new(LabelEnrichExec::try_new(
+        join_labels(
             scan_plan,
-            table_schema.clone(),
+            &table_schema,
+            projection,
             self.fp_labels.clone(),
             "stream_fingerprint",
-        )?);
-
-        match projection {
-            None => Ok(enriched),
-            Some(proj) => {
-                let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = proj
-                    .iter()
-                    .map(|&i| {
-                        let f = table_schema.field(i);
-                        (
-                            Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
-                            f.name().to_string(),
-                        )
-                    })
-                    .collect();
-                Ok(Arc::new(ProjectionExec::try_new(exprs, enriched)?))
-            }
-        }
+        )
     }
 
     fn supports_filters_pushdown(
