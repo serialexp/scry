@@ -156,6 +156,18 @@ impl Default for TargetedRepairLimits {
 
 type RepairPartition = (String, String);
 
+/// Identifies one version of an object: location, size, e-tag and version.
+type ObjectToken = (String, u64, Option<String>, Option<String>);
+
+fn object_token(object: &ObjectMeta) -> ObjectToken {
+    (
+        object.location.to_string(),
+        object.size,
+        object.e_tag.clone(),
+        object.version.clone(),
+    )
+}
+
 #[derive(Debug)]
 struct PartitionRepair {
     loaded_at: Instant,
@@ -1468,26 +1480,16 @@ impl QueryService {
         Ok(objects)
     }
 
-    fn partition_token(
-        objects: &[ObjectMeta],
-    ) -> Vec<(String, u64, Option<String>, Option<String>)> {
-        objects
-            .iter()
-            .map(|object| {
-                (
-                    object.location.to_string(),
-                    object.size,
-                    object.e_tag.clone(),
-                    object.version.clone(),
-                )
-            })
-            .collect()
+    fn partition_token(objects: &[ObjectMeta]) -> Vec<ObjectToken> {
+        objects.iter().map(object_token).collect()
     }
 
+    /// Fetches metadata objects from a listing. `None` for one that has been
+    /// deleted since.
     async fn fetch_partition_metas(
         &self,
         objects: Vec<ObjectMeta>,
-    ) -> std::result::Result<Vec<BlockMeta>, String> {
+    ) -> std::result::Result<Vec<(ObjectToken, Option<BlockMeta>)>, String> {
         let store = self.store.clone();
         let permits = self.targeted_repair_get_permits.clone();
         let concurrency = self.targeted_repair_limits.get_concurrency;
@@ -1499,16 +1501,19 @@ impl QueryService {
                     .acquire_owned()
                     .await
                     .map_err(|_| "targeted repair GET semaphore closed".to_string())?;
-                let result = store
-                    .get(&object.location)
-                    .await
-                    .map_err(|e| format!("targeted fetch {}: {e}", object.location))?;
+                let token = object_token(&object);
+                let result = match store.get(&object.location).await {
+                    Ok(result) => result,
+                    Err(object_store::Error::NotFound { .. }) => return Ok((token, None)),
+                    Err(e) => return Err(format!("targeted fetch {}: {e}", object.location)),
+                };
                 let bytes = result
                     .bytes()
                     .await
                     .map_err(|e| format!("targeted fetch {}: {e}", object.location))?;
-                serde_json::from_slice::<BlockMeta>(&bytes)
-                    .map_err(|e| format!("targeted parse {}: {e}", object.location))
+                let meta = serde_json::from_slice::<BlockMeta>(&bytes)
+                    .map_err(|e| format!("targeted parse {}: {e}", object.location))?;
+                Ok((token, Some(meta)))
             }
         }))
         .buffer_unordered(concurrency);
@@ -1517,25 +1522,45 @@ impl QueryService {
         while let Some(meta) = fetched.next().await {
             metas.push(meta?);
         }
-        metas.sort_by_key(|meta| meta.uuid);
         Ok(metas)
     }
 
+    /// Reads the metadata of a partition between two equal listings of it.
+    ///
+    /// Compaction may commit and delete blocks meanwhile. Each further attempt
+    /// starts from the listing that ended the last one and fetches only what
+    /// is new in it, so it takes far less time than the first and is likely to
+    /// see no change.
     async fn load_stable_partition(
         &self,
         partition: &RepairPartition,
     ) -> std::result::Result<Arc<PartitionRepair>, String> {
+        let mut metas: HashMap<ObjectToken, BlockMeta> = HashMap::new();
+        let mut before = self.list_partition_meta_objects(partition).await?;
         for attempt in 0..self.targeted_repair_limits.stable_attempts {
-            let before = self.list_partition_meta_objects(partition).await?;
             let before_token = Self::partition_token(&before);
-            let metas = self.fetch_partition_metas(before).await?;
+            before.retain(|object| !metas.contains_key(&object_token(object)));
+            for (token, meta) in self.fetch_partition_metas(before).await? {
+                if let Some(meta) = meta {
+                    metas.insert(token, meta);
+                }
+            }
             let after = self.list_partition_meta_objects(partition).await?;
-            if before_token == Self::partition_token(&after) {
+            // An object can be gone when fetched and still be in both
+            // listings, if those lag behind.
+            let complete = before_token.iter().all(|token| metas.contains_key(token));
+            if complete && before_token == Self::partition_token(&after) {
+                let mut listed: Vec<BlockMeta> = before_token
+                    .iter()
+                    .filter_map(|token| metas.remove(token))
+                    .collect();
+                listed.sort_by_key(|meta| meta.uuid);
                 return Ok(Arc::new(PartitionRepair {
                     loaded_at: Instant::now(),
-                    metas: metas.into(),
+                    metas: listed.into(),
                 }));
             }
+            before = after;
             if attempt + 1 < self.targeted_repair_limits.stable_attempts {
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.record_repair_stability_retry();
@@ -4060,6 +4085,9 @@ mod tests {
         active_gets: AtomicUsize,
         max_active_gets: AtomicUsize,
         get_delay: Duration,
+        /// Compactions that finish while metadata is read: a GET of the first
+        /// object deletes it and writes the second, in this order.
+        compactions: Mutex<Vec<(Path, Path, Vec<u8>)>>,
     }
 
     impl std::fmt::Display for CountingStore {
@@ -4077,6 +4105,7 @@ mod tests {
                 active_gets: AtomicUsize::new(0),
                 max_active_gets: AtomicUsize::new(0),
                 get_delay,
+                compactions: Mutex::new(Vec::new()),
             }
         }
 
@@ -4104,6 +4133,15 @@ mod tests {
             let active = self.active_gets.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_active_gets.fetch_max(active, Ordering::SeqCst);
             tokio::time::sleep(self.get_delay).await;
+            let compaction = {
+                let mut pending = self.compactions.lock().unwrap();
+                let at = pending.iter().position(|(input, _, _)| input == p);
+                at.map(|at| pending.remove(at))
+            };
+            if let Some((input, output, bytes)) = compaction {
+                self.inner.put(&output, bytes.into()).await?;
+                self.inner.delete(&input).await?;
+            }
             let result = self.inner.get_opts(p, o).await;
             self.active_gets.fetch_sub(1, Ordering::SeqCst);
             result
@@ -4246,6 +4284,74 @@ mod tests {
         service.get_or_load_partition(partition).await.unwrap();
         assert_eq!(store.lists.load(Ordering::SeqCst), 2, "TTL cache hit");
         assert_eq!(store.gets.load(Ordering::SeqCst), 1, "TTL cache hit");
+    }
+
+    /// Five blocks in one partition, of which `compacted` are each replaced
+    /// by a new block when the repair fetches them, one after another.
+    async fn compacting_partition(compacted: usize) -> (Arc<CountingStore>, Vec<Uuid>) {
+        let store = Arc::new(CountingStore::new(Duration::ZERO));
+        let writer = Uuid::now_v7();
+        let path = |uuid: Uuid| Path::from(format!("logs/2026/08/23/{writer}/{uuid}.meta.json"));
+        let mut live = Vec::new();
+        for _ in 0..5 {
+            let meta = repair_meta(Uuid::now_v7(), writer);
+            store
+                .seed(path(meta.uuid), serde_json::to_vec(&meta).unwrap())
+                .await;
+            live.push(meta.uuid);
+        }
+        for _ in 0..compacted {
+            // The last block is always the newest one, so that every further
+            // compaction happens in a further attempt.
+            let input = live.pop().unwrap();
+            let mut output = repair_meta(Uuid::now_v7(), writer);
+            output.compacted_from = vec![input];
+            store.compactions.lock().unwrap().push((
+                path(input),
+                path(output.uuid),
+                serde_json::to_vec(&output).unwrap(),
+            ));
+            live.push(output.uuid);
+        }
+        (store, live)
+    }
+
+    fn one_at_a_time() -> TargetedRepairLimits {
+        TargetedRepairLimits {
+            get_concurrency: 1,
+            stable_attempts: 3,
+            ..TargetedRepairLimits::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn targeted_repair_survives_blocks_compacted_after_the_listing() {
+        let (store, live) = compacting_partition(2).await;
+        let service = repair_service(store.clone(), one_at_a_time());
+
+        let loaded = service
+            .get_or_load_partition(("logs".into(), "2026-08-23".into()))
+            .await
+            .unwrap();
+
+        let found: Vec<Uuid> = loaded.metas.iter().map(|meta| meta.uuid).collect();
+        assert_eq!(found, live);
+        // Every attempt after the first fetches only the new block.
+        assert_eq!(store.gets.load(Ordering::SeqCst), 5 + 1 + 1);
+        assert_eq!(store.lists.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn targeted_repair_gives_up_on_a_partition_that_keeps_changing() {
+        let (store, _) = compacting_partition(3).await;
+        let service = repair_service(store.clone(), one_at_a_time());
+
+        let error = service
+            .get_or_load_partition(("logs".into(), "2026-08-23".into()))
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("remained unstable"), "{error}");
     }
 
     #[tokio::test]
