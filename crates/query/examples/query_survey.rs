@@ -18,8 +18,12 @@
 //! cargo run --release -p scry-query --example query_survey -- \
 //!     --remote 127.0.0.1:4100 --out target/query-survey.tsv
 //! ```
+//!
+//! Random draws depend on the data, so two surveys ask different questions. To
+//! compare two versions, repeat the first survey's queries with
+//! `--replay before.tsv --replay-shift <hours since then>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -62,6 +66,13 @@ struct Args {
     /// The same seed draws the same random numbers.
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    /// Instead of drawing queries, repeat those of this survey's output file.
+    #[arg(long)]
+    replay: Option<std::path::PathBuf>,
+    /// How many hours ago the replayed survey ran, so that its ranges in the
+    /// past cover the same data.
+    #[arg(long, default_value_t = 0.0, requires = "replay")]
+    replay_shift: f64,
     /// Seconds before a query counts as failed.
     #[arg(long, default_value_t = 60)]
     timeout: u64,
@@ -276,21 +287,10 @@ impl Survey {
         None
     }
 
-    /// One random query of this shape, and what it asks for.
-    async fn draw(
-        &mut self,
-        shape: Shape,
-        end: u64,
-        window: u64,
-    ) -> Result<(QueryRequest, String)> {
-        let mut query = Query {
-            ts_min: Some(end - window),
-            ts_max: Some(end),
-            ..Query::default()
-        };
-        let mut limit = None;
-        let bucket = bucket(window);
-        let (signal, sql) = match shape {
+    /// Random dimensions for a query of this shape.
+    async fn draw(&mut self, shape: Shape, end: u64) -> Result<Dimensions> {
+        let mut drawn = Dimensions::default();
+        match shape {
             Shape::MetricChart
             | Shape::MetricChartOneLabel
             | Shape::MetricChartOneSeries
@@ -300,37 +300,15 @@ impl Survey {
             | Shape::MetricLabelOnly => {
                 let (name, labels) = self.series(end).await?;
                 if shape != Shape::MetricLabelOnly {
-                    query.matchers.push(("__name__".to_string(), name));
+                    drawn.matchers.push(("__name__".to_string(), name));
                 }
                 match shape {
-                    Shape::MetricChartOneSeries => query.matchers.extend(labels),
+                    Shape::MetricChartOneSeries => drawn.matchers.extend(labels),
                     Shape::MetricChartOneLabel | Shape::MetricLabelOnly => {
-                        query.matchers.extend(self.rng.pick(&labels).cloned());
+                        drawn.matchers.extend(self.rng.pick(&labels).cloned());
                     }
                     _ => {}
                 }
-                let sql = match shape {
-                    Shape::MetricRaw => {
-                        limit = Some(1_000);
-                        None
-                    }
-                    Shape::MetricSeriesNames => {
-                        query.with_labels = true;
-                        Some(
-                            "SELECT series_fingerprint AS fp, labels FROM metrics LIMIT 20000"
-                                .to_string(),
-                        )
-                    }
-                    Shape::MetricChartPerSeries => Some(format!(
-                        "SELECT {bucket}, series_fingerprint AS fp, avg(value) AS v FROM metrics \
-                         WHERE point IS NULL GROUP BY fp, bucket_ns ORDER BY bucket_ns"
-                    )),
-                    _ => Some(format!(
-                        "SELECT {bucket}, avg(value) AS v FROM metrics \
-                         WHERE point IS NULL GROUP BY bucket_ns ORDER BY bucket_ns"
-                    )),
-                };
-                (Signal::Metrics, sql)
             }
             Shape::LogRaw
             | Shape::LogVolume
@@ -339,84 +317,272 @@ impl Survey {
             | Shape::LogLabelCounts => {
                 let (labels, body) = self.log_line(end).await?;
                 let label = self.rng.pick(&labels).cloned();
-                let sql = match shape {
-                    Shape::LogRaw => {
-                        query.matchers.extend(label);
-                        limit = Some(1_000);
-                        None
-                    }
+                match shape {
+                    Shape::LogRaw | Shape::LogVolume => drawn.matchers.extend(label),
                     Shape::LogGrep => {
                         let words: Vec<&str> = body
                             .split(|c: char| !c.is_ascii_alphanumeric())
                             .filter(|w| w.len() >= 5)
                             .collect();
                         let word = self.rng.pick(&words).context("a body without words")?;
-                        query.body_contains = Some((*word).to_string());
-                        limit = Some(1_000);
-                        None
+                        drawn.word = Some((*word).to_string());
                     }
                     Shape::LogLabelCounts => {
-                        let (name, _) = label.context("a log line without labels")?;
-                        Some(format!(
-                            "SELECT labels['{}'] AS v, count(*) AS c \
-                             FROM logs GROUP BY v ORDER BY c DESC",
-                            name.replace('\'', "''")
-                        ))
+                        drawn.label = Some(label.context("a log line without labels")?.0);
                     }
-                    _ => {
-                        if shape == Shape::LogVolume {
-                            query.matchers.extend(label);
-                        }
-                        Some(format!(
-                            "SELECT {bucket}, severity, count(*) AS n FROM logs \
-                             GROUP BY bucket_ns, severity ORDER BY bucket_ns"
-                        ))
-                    }
-                };
-                (Signal::Logs, sql)
-            }
-            Shape::TraceFrames | Shape::TraceFramesAll | Shape::TraceSpanStats => {
-                if shape != Shape::TraceFramesAll {
-                    let service = self.rng.pick(&self.services).context("no services")?;
-                    query
-                        .matchers
-                        .push(("service.name".to_string(), service.clone()));
+                    _ => {}
                 }
-                let sql = if shape == Shape::TraceSpanStats {
+            }
+            Shape::TraceFrames | Shape::TraceSpanStats => {
+                let service = self.rng.pick(&self.services).context("no services")?;
+                drawn
+                    .matchers
+                    .push(("service.name".to_string(), service.clone()));
+            }
+            Shape::TraceFramesAll => {}
+            Shape::TraceById => drawn.trace_id = Some(self.trace_id(end).await?),
+        }
+        Ok(drawn)
+    }
+
+    /// Runs a query three times and writes a line for each run. False if it
+    /// failed, which also skips the runs after that.
+    async fn measure(
+        &self,
+        case: &Case,
+        mut request: QueryRequest,
+        out: &mut impl Write,
+        cells: &mut BTreeMap<(usize, u64, usize), Cell>,
+    ) -> Result<bool> {
+        let name = SHAPES[case.shape].1;
+        let hours = case.hours;
+        let what = &case.what;
+        for (r, run) in ["first", "moved", "same"].into_iter().enumerate() {
+            if run == "moved" {
+                for bound in [&mut request.query.ts_min, &mut request.query.ts_max] {
+                    *bound = bound.map(|t| t - SECOND / 1_000);
+                }
+            }
+            let started = Instant::now();
+            let result = self
+                .client
+                .query_streaming(request.clone(), |_| Ok(()))
+                .await;
+            let wall = started.elapsed().as_secs_f64() * 1e3;
+            let cell = cells.entry((case.shape, nanos(hours), r)).or_default();
+            let (columns, error) = match result {
+                Ok(summary) => {
+                    let stats = summary.stats.context("no timings from the daemon")?;
+                    cell.0.push(wall);
+                    cell.1.push(ms(stats.server_total_us));
+                    (stat_columns(&stats, summary.total_rows), String::new())
+                }
+                Err(e) => {
+                    cell.2 += 1;
+                    ("\t".repeat(13), e.to_string().replace(['\t', '\n'], " "))
+                }
+            };
+            writeln!(
+                out,
+                "{name}\t{hours}\t{:.1}\t{run}\t{wall:.0}\t{columns}\t{error}\t{what}",
+                case.age as f64 / HOUR as f64,
+            )?;
+            out.flush()?;
+            if !error.is_empty() {
+                println!("{name}, {hours} h: {error} ({what})");
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Server and wall times of the runs that answered, and the number that didn't.
+type Cell = (Vec<f64>, Vec<f64>, usize);
+
+/// A query to measure: its shape, range and dimensions.
+struct Case {
+    /// Index into [`SHAPES`].
+    shape: usize,
+    hours: f64,
+    /// Nanoseconds between the end of the range and now.
+    age: u64,
+    /// The dimensions, as [`Dimensions::to_string`] writes them.
+    what: String,
+}
+
+/// What a query asks for, next to its shape and range.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Dimensions {
+    matchers: Labels,
+    /// A word that log bodies must contain.
+    word: Option<String>,
+    /// The label that log lines are counted by.
+    label: Option<String>,
+    trace_id: Option<[u8; 16]>,
+}
+
+impl std::fmt::Display for Dimensions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts: Vec<String> = Vec::new();
+        parts.extend(self.matchers.iter().map(|(k, v)| format!("{k}={v}")));
+        parts.extend(self.word.iter().map(|w| format!("contains {w}")));
+        parts.extend(self.label.iter().map(|l| format!("by {l}")));
+        parts.extend(self.trace_id.iter().map(|id| {
+            let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            format!("trace {hex}")
+        }));
+        f.write_str(&parts.join(", "))
+    }
+}
+
+impl Dimensions {
+    /// Reads what `Display` wrote. A label value may itself contain `, `.
+    fn parse(text: &str) -> Result<Self> {
+        let mut read = Self::default();
+        for part in text.split(", ").filter(|p| !p.is_empty()) {
+            // Files from before 0.28 have the SQL here.
+            let old_label = part
+                .strip_prefix("SELECT labels['")
+                .and_then(|p| p.split_once("']"));
+            if let Some((label, _)) = old_label {
+                read.label = Some(label.to_string());
+                break;
+            } else if let Some(word) = part.strip_prefix("contains ") {
+                read.word = Some(word.to_string());
+            } else if let Some(label) = part.strip_prefix("by ") {
+                read.label = Some(label.to_string());
+            } else if let Some(hex) = part.strip_prefix("trace ") {
+                read.trace_id = Some(u128::from_str_radix(hex, 16)?.to_be_bytes());
+            } else if let Some((name, value)) = part.split_once('=') {
+                read.matchers.push((name.to_string(), value.to_string()));
+            } else {
+                let (_, value) = read.matchers.last_mut().context("not a dimension")?;
+                value.push_str(", ");
+                value.push_str(part);
+            }
+        }
+        Ok(read)
+    }
+
+    /// The request the web UI sends for this shape and range.
+    fn request(self, shape: Shape, end: u64, window: u64) -> QueryRequest {
+        let bucket = bucket(window);
+        let mut limit = None;
+        let (signal, sql) = match shape {
+            Shape::MetricRaw => {
+                limit = Some(1_000);
+                (Signal::Metrics, None)
+            }
+            Shape::MetricSeriesNames => (
+                Signal::Metrics,
+                Some("SELECT series_fingerprint AS fp, labels FROM metrics LIMIT 20000".into()),
+            ),
+            Shape::MetricChartPerSeries => (
+                Signal::Metrics,
+                Some(format!(
+                    "SELECT {bucket}, series_fingerprint AS fp, avg(value) AS v FROM metrics \
+                     WHERE point IS NULL GROUP BY fp, bucket_ns ORDER BY bucket_ns"
+                )),
+            ),
+            Shape::MetricChart
+            | Shape::MetricChartOneLabel
+            | Shape::MetricChartOneSeries
+            | Shape::MetricLabelOnly => (
+                Signal::Metrics,
+                Some(format!(
+                    "SELECT {bucket}, avg(value) AS v FROM metrics \
+                     WHERE point IS NULL GROUP BY bucket_ns ORDER BY bucket_ns"
+                )),
+            ),
+            Shape::LogRaw | Shape::LogGrep => {
+                limit = Some(1_000);
+                (Signal::Logs, None)
+            }
+            Shape::LogLabelCounts => (
+                Signal::Logs,
+                Some(format!(
+                    "SELECT labels['{}'] AS v, count(*) AS c \
+                     FROM logs GROUP BY v ORDER BY c DESC",
+                    self.label.unwrap_or_default().replace('\'', "''")
+                )),
+            ),
+            Shape::LogVolume | Shape::LogVolumeAll => (
+                Signal::Logs,
+                Some(format!(
+                    "SELECT {bucket}, severity, count(*) AS n FROM logs \
+                     GROUP BY bucket_ns, severity ORDER BY bucket_ns"
+                )),
+            ),
+            Shape::TraceSpanStats => (
+                Signal::Traces,
+                Some(
                     "SELECT name, count(*) AS n, avg(end_unix_nano - start_unix_nano) AS dur, \
                      max(end_unix_nano - start_unix_nano) AS worst \
                      FROM traces GROUP BY name ORDER BY n DESC LIMIT 100"
-                } else {
+                        .into(),
+                ),
+            ),
+            Shape::TraceFrames | Shape::TraceFramesAll => (
+                Signal::Traces,
+                Some(
                     "SELECT trace_id, MIN(start_unix_nano) AS t0, MAX(end_unix_nano) AS t1, \
                      MAX(end_unix_nano) - MIN(start_unix_nano) AS dur_ns, COUNT(*) AS spans \
                      FROM traces GROUP BY trace_id ORDER BY dur_ns DESC LIMIT 5000"
-                };
-                (Signal::Traces, Some(sql.to_string()))
-            }
-            Shape::TraceById => {
-                query.trace_id = Some(self.trace_id(end).await?);
-                (Signal::Traces, None)
-            }
+                        .into(),
+                ),
+            ),
+            Shape::TraceById => (Signal::Traces, None),
         };
-        let mut what: Vec<String> = query
-            .matchers
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        what.extend(query.body_contains.iter().map(|w| format!("contains {w}")));
-        if shape == Shape::LogLabelCounts {
-            what.extend(sql.iter().map(|s| s.chars().take(60).collect()));
-        }
-        let request = QueryRequest {
+        QueryRequest {
             signal: signal as u8,
-            query,
+            query: Query {
+                ts_min: Some(end - window),
+                ts_max: Some(end),
+                matchers: self.matchers,
+                body_contains: self.word,
+                trace_id: self.trace_id,
+                with_labels: shape == Shape::MetricSeriesNames,
+                ..Query::default()
+            },
             sql,
             limit,
             request_id: Some("query-survey".to_string()),
             live: false,
-        };
-        Ok((request, what.join(", ")))
+        }
     }
+}
+
+/// The queries of an earlier survey, `shift` nanoseconds later. Ranges that
+/// ended at the time of asking still do, the others stay where they were.
+fn replayed(tsv: &str, shift: u64) -> Result<Vec<Case>> {
+    let mut cases = Vec::new();
+    for line in tsv.lines().skip(1) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [name, hours, age, "first", .., what] = fields[..] else {
+            continue;
+        };
+        let shape = SHAPES
+            .iter()
+            .position(|(_, n)| *n == name)
+            .with_context(|| format!("unknown query shape {name:?}"))?;
+        let age = nanos(age.parse()?);
+        cases.push(Case {
+            shape,
+            hours: hours.parse()?,
+            age: if age == 0 { 0 } else { age + shift },
+            what: what.to_string(),
+        });
+    }
+    Ok(cases)
+}
+
+fn nanos(hours: f64) -> u64 {
+    (hours * HOUR as f64) as u64
+}
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64)
 }
 
 fn table(signal: Signal) -> &'static str {
@@ -515,75 +681,67 @@ async fn main() -> Result<()> {
          execute_ms\tpostings_ms\tbloom_ms\topening_ms\tscanning_ms\tblocks\tblocks_scanned\t\
          bytes\trows\tcache_hit\terror\tquery"
     )?;
-    // (shape, window, run) → (wall, server) of the runs that answered, and failures.
-    type Cell = (Vec<f64>, Vec<f64>, usize);
-    let mut cells: BTreeMap<(usize, usize, usize), Cell> = BTreeMap::new();
+    // (shape, range, run) → times.
+    let mut cells: BTreeMap<(usize, u64, usize), Cell> = BTreeMap::new();
+
+    if let Some(file) = &args.replay {
+        let cases = replayed(&std::fs::read_to_string(file)?, nanos(args.replay_shift))?;
+        for mut case in cases {
+            let (shape, name) = SHAPES[case.shape];
+            if !name.contains(&args.only) {
+                continue;
+            }
+            let end = now()? - case.age;
+            let mut dimensions = Dimensions::parse(&case.what)?;
+            if shape == Shape::TraceById && dimensions.trace_id.is_none() {
+                // Files from before 0.28 don't say which trace it was.
+                dimensions = survey.draw(shape, end).await?;
+                case.what = dimensions.to_string();
+            }
+            let request = dimensions.request(shape, end, nanos(case.hours));
+            survey.measure(&case, request, &mut out, &mut cells).await?;
+        }
+        summarize(&mut cells);
+        return Ok(());
+    }
 
     for (s, (shape, name)) in SHAPES.iter().enumerate() {
         if !name.contains(&args.only) {
             continue;
         }
         let mut too_slow = false;
-        for (w, hours) in args.windows.iter().enumerate() {
+        for hours in &args.windows {
             if too_slow {
                 println!(
                     "{name}: longer ranges skipped, every {hours} h query would be slower still"
                 );
                 break;
             }
-            let window = (hours * HOUR as f64) as u64;
+            let window = nanos(*hours);
             let mut failed = 0;
             for draw in 0..args.draws {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-                let span = (args.history * HOUR as f64) as u64;
                 let age = if draw % 2 == 0 {
                     0
                 } else {
-                    survey.rng.below(span.saturating_sub(window))
+                    survey.rng.below(nanos(args.history).saturating_sub(window))
                 };
-                let (mut request, what) = match survey.draw(*shape, now - age, window).await {
+                let end = now()? - age;
+                let dimensions = match survey.draw(*shape, end).await {
                     Ok(drawn) => drawn,
                     Err(e) => {
                         println!("{name}, {hours} h: nothing to query: {e:#}");
                         continue;
                     }
                 };
-                for (r, run) in ["first", "moved", "same"].into_iter().enumerate() {
-                    if run == "moved" {
-                        for bound in [&mut request.query.ts_min, &mut request.query.ts_max] {
-                            *bound = bound.map(|t| t - SECOND / 1_000);
-                        }
-                    }
-                    let started = Instant::now();
-                    let result = survey
-                        .client
-                        .query_streaming(request.clone(), |_| Ok(()))
-                        .await;
-                    let wall = started.elapsed().as_secs_f64() * 1e3;
-                    let cell = cells.entry((s, w, r)).or_default();
-                    let (columns, error) = match result {
-                        Ok(summary) => {
-                            let stats = summary.stats.context("no timings from the daemon")?;
-                            cell.0.push(wall);
-                            cell.1.push(ms(stats.server_total_us));
-                            (stat_columns(&stats, summary.total_rows), String::new())
-                        }
-                        Err(e) => {
-                            cell.2 += 1;
-                            ("\t".repeat(13), e.to_string().replace(['\t', '\n'], " "))
-                        }
-                    };
-                    writeln!(
-                        out,
-                        "{name}\t{hours}\t{:.1}\t{run}\t{wall:.0}\t{columns}\t{error}\t{what}",
-                        age as f64 / HOUR as f64,
-                    )?;
-                    out.flush()?;
-                    if !error.is_empty() {
-                        println!("{name}, {hours} h: {error} ({what})");
-                        failed += 1;
-                        break;
-                    }
+                let case = Case {
+                    shape: s,
+                    hours: *hours,
+                    age,
+                    what: dimensions.to_string(),
+                };
+                let request = dimensions.request(*shape, end, window);
+                if !survey.measure(&case, request, &mut out, &mut cells).await? {
+                    failed += 1;
                 }
                 // A daemon that can't answer two of these needs no more of them.
                 if failed == 2 {
@@ -593,44 +751,48 @@ async fn main() -> Result<()> {
             }
         }
     }
+    summarize(&mut cells);
+    Ok(())
+}
 
+fn summarize(cells: &mut BTreeMap<(usize, u64, usize), Cell>) {
     println!("\nserver milliseconds, median / slowest; `whole` includes the network");
     println!(
         "{:<36} {:>7} {:>16} {:>16} {:>16} {:>16} {:>6}",
         "query", "range", "first", "moved", "same", "first, whole", "failed"
     );
-    for (s, (_, name)) in SHAPES.iter().enumerate() {
-        for (w, hours) in args.windows.iter().enumerate() {
-            let mut column = |run: usize, whole: bool| {
-                let Some(cell) = cells.get_mut(&(s, w, run)) else {
-                    return "-".to_string();
-                };
-                let list = if whole { &mut cell.0 } else { &mut cell.1 };
-                if list.is_empty() {
-                    return "-".to_string();
-                }
-                list.sort_by(f64::total_cmp);
-                format!("{:.0} / {:.0}", percentile(list, 50), percentile(list, 100))
+    let ranges: BTreeSet<(usize, u64)> = cells.keys().map(|(s, w, _)| (*s, *w)).collect();
+    for (s, w) in ranges {
+        let name = SHAPES[s].1;
+        let hours = w as f64 / HOUR as f64;
+        let mut column = |run: usize, whole: bool| {
+            let Some(cell) = cells.get_mut(&(s, w, run)) else {
+                return "-".to_string();
             };
-            let columns = [
-                column(0, false),
-                column(1, false),
-                column(2, false),
-                column(0, true),
-            ];
-            let failed: usize = (0..3)
-                .filter_map(|r| cells.get(&(s, w, r)))
-                .map(|c| c.2)
-                .sum();
-            if columns.iter().all(|c| c == "-") && failed == 0 {
-                continue;
+            let list = if whole { &mut cell.0 } else { &mut cell.1 };
+            if list.is_empty() {
+                return "-".to_string();
             }
-            let [first, moved, same, whole] = columns;
-            println!(
-                "{name:<36} {:>7} {first:>16} {moved:>16} {same:>16} {whole:>16} {failed:>6}",
-                format!("{hours} h")
-            );
+            list.sort_by(f64::total_cmp);
+            format!("{:.0} / {:.0}", percentile(list, 50), percentile(list, 100))
+        };
+        let columns = [
+            column(0, false),
+            column(1, false),
+            column(2, false),
+            column(0, true),
+        ];
+        let failed: usize = (0..3)
+            .filter_map(|r| cells.get(&(s, w, r)))
+            .map(|c| c.2)
+            .sum();
+        if columns.iter().all(|c| c == "-") && failed == 0 {
+            continue;
         }
+        let [first, moved, same, whole] = columns;
+        println!(
+            "{name:<36} {:>7} {first:>16} {moved:>16} {same:>16} {whole:>16} {failed:>6}",
+            format!("{hours} h")
+        );
     }
-    Ok(())
 }
