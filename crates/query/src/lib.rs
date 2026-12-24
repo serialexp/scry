@@ -51,6 +51,7 @@ mod logs_normalize;
 pub mod metadata;
 mod metrics_normalize;
 pub mod metrics_sql;
+mod own_slices;
 pub mod postings;
 pub mod postings_cache;
 pub mod profiles;
@@ -86,6 +87,7 @@ pub use metadata::{
     collect_label_names, collect_label_values, meta_query, LabelMetadataConfig,
     LabelMetadataCoordinator, LabelMetadataStats, MetaError,
 };
+pub use own_slices::session;
 pub use postings_cache::{
     PostingsCache, PostingsCacheConfig, PostingsCacheStats, PostingsIndex,
     DEFAULT_BUDGET_BYTES as DEFAULT_POSTINGS_CACHE_BYTES,

@@ -175,11 +175,9 @@ work is tracked below.
 - [ ] Treat the bloom cache budget as a peak-fill budget as well as a retained
       budget: reserve by stored size before download, as postings fills do
       (`PostingsCacheConfig::max_fill_bytes`), and cap decoded structures of both.
-- [ ] "Slowest traces" over 6 h or more is refused in production: the shared
-      DataFusion pool runs out in `TopK`, whose reservation is each time an exact
-      multiple of one allocation (20 x 18.1 MB, 5 x 75.4 MB). Likely TopK counts
-      the whole aggregate output again for every slice it keeps; confirm, then
-      compact the batches or bound the aggregate output.
+- [x] "Slowest traces" over 6 h or more was refused in production: `TopK`
+      charged the whole aggregate output again for every slice of it that it
+      kept. Slices are now copied first (`crates/query/src/own_slices.rs`).
 - [ ] Keep `PostingsCache` and `BloomCache` in the generic `ByteLru` that the
       footer cache uses, instead of three versions of the same LRU.
 - [ ] Count the row groups of blocks that planning leaves out as pruned. They

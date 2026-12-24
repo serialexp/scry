@@ -689,7 +689,7 @@ impl QueryService {
     /// A session for one attempt at a query.
     fn session(&self) -> SessionContext {
         let config = SessionConfig::new().with_extension(self.footer_cache.clone());
-        SessionContext::new_with_config_rt(config, self.attempt_runtime_env())
+        scry_query::session(config, self.attempt_runtime_env())
     }
 
     async fn acquire_query_admission(
