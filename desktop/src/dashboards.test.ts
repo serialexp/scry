@@ -109,7 +109,14 @@ describe("panel query builders and decoders", () => {
     ]);
     expect(built!.spec.sql).toContain("sum(value) AS v");
     expect(built!.spec.sql).toContain("GROUP BY fp, bucket_ns");
+    expect(built!.rate).toBe(false);
     expect(built!.resolveSeriesNames).toBe(true);
+
+    const ratePanel: DashboardPanel = { ...panel, grouped: false, rate: true };
+    const builtRate = buildPanelQuery(ratePanel, tsMin, tsMax)!;
+    expect(builtRate.rate).toBe(true);
+    expect(builtRate.spec.sql).toContain("LAG(value)");
+    expect(builtRate.spec.sql).toContain("sum(r) AS v FROM per_series");
   });
 
   it("decodes stat values with threshold severities and unit formatting", () => {

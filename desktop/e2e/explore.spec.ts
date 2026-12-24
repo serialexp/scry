@@ -183,9 +183,26 @@ test.describe("Explore view (logs, metrics, traces, profiles, live tail)", () =>
     const box = await metricsCanvas.boundingBox();
     expect(box && box.width).toBeGreaterThan(50);
 
-    // Changing aggregate and per-series keeps the chart rendered without errors.
+    // Counter metrics (`*_total`) automatically enable `rate (/s)` and `sum`.
+    const rateToggle = page.getByLabel(/rate \(\/s\)/i);
+    const perSeriesToggle = page.getByLabel(/per series/i);
+    await expect(rateToggle).toBeChecked();
+    await expect(page.locator("select.agg-select")).toHaveValue("sum");
+    await expect(page.locator(".metrics-meta")).toContainText("rate/s");
+
+    // Toggling rate off, changing aggregate, and enabling per-series keeps the chart rendered.
+    await rateToggle.click();
+    await expect(rateToggle).not.toBeChecked();
     await page.locator("select.agg-select").selectOption("avg");
-    await page.locator(".metric-check input[type=checkbox]").click();
+    await perSeriesToggle.click();
+    await expect(metricsCanvas).toBeVisible();
+
+    // Switching to a gauge metric defaults back to raw (`rate` off) + `avg`.
+    await metricInput.click();
+    await metricInput.fill("process_resident_memory_bytes");
+    await page.locator("#metric-options").getByRole("option", { name: "process_resident_memory_bytes" }).click();
+    await expect(rateToggle).not.toBeChecked();
+    await expect(page.locator("select.agg-select")).toHaveValue("avg");
     await expect(metricsCanvas).toBeVisible();
 
     // Round-trip Metrics -> Logs -> Metrics keeps charts alive.

@@ -1472,6 +1472,16 @@ textarea {
   cursor: pointer;
 }
 
+.metric-auto-badge {
+  padding: 0 5px;
+  border-radius: 6px;
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
+  background: rgb(232 163 61 / 14%);
+}
+
 .metrics-meta {
   margin-left: auto;
   font-size: 11px;

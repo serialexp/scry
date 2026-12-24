@@ -5,7 +5,7 @@
 import { For, Show, type Component } from "solid-js";
 
 import { dashboardStore } from "../../store";
-import { AGG_FNS, type AggFn } from "../../metricsChart";
+import { AGG_FNS, defaultMetricChartOptions, type AggFn } from "../../metricsChart";
 import { SIGNAL_NAMES, type SignalName } from "../../protocol/constants";
 import {
   COL_SPAN_OPTIONS,
@@ -155,7 +155,18 @@ const PanelEditor: Component = () => {
                   type="text"
                   placeholder="e.g. http_requests_total"
                   value={p().metric ?? ""}
-                  onInput={(e) => patch({ metric: e.currentTarget.value })}
+                  onInput={(e) => {
+                    const metric = e.currentTarget.value;
+                    const next: Partial<DashboardPanel> = { metric };
+                    if (p().rate === undefined) {
+                      const defaults = defaultMetricChartOptions(metric);
+                      if (defaults.rate) {
+                        next.rate = true;
+                        next.agg = defaults.agg;
+                      }
+                    }
+                    patch(next);
+                  }}
                 />
               </label>
 
@@ -169,6 +180,15 @@ const PanelEditor: Component = () => {
                     {(fn) => <option value={fn}>{fn}</option>}
                   </For>
                 </select>
+              </label>
+
+              <label class="dash-field dash-field-checkbox">
+                <input
+                  type="checkbox"
+                  checked={p().rate === true}
+                  onChange={(e) => patch({ rate: e.currentTarget.checked })}
+                />
+                <span>Rate (/s)</span>
               </label>
 
               <Show when={p().kind === "metrics"}>

@@ -9,19 +9,19 @@ import { createEffect, onCleanup, onMount, type Component } from "solid-js";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 
-import { seriesColor, type MetricsChartData } from "../../metricsChart";
+import {
+  computeMetricAxisSize,
+  formatMetricAxisValue,
+  seriesColor,
+  type MetricsChartData,
+} from "../../metricsChart";
 import { severityColor } from "../../severity";
 import type { VolumeData } from "../../volume";
 
 const CHART_HEIGHT = 176;
 
 function fmtAxisValue(v: number): string {
-  const abs = Math.abs(v);
-  if (abs >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(1)}G`;
-  if (abs >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
-  if (Number.isInteger(v)) return String(v);
-  return v.toFixed(2).replace(/\.?0+$/, "");
+  return formatMetricAxisValue(v, false);
 }
 
 function buildMetricsPlot(
@@ -29,6 +29,7 @@ function buildMetricsPlot(
 ): { data: uPlot.AlignedData; opts: Partial<uPlot.Options> } {
   const xs = mc.buckets.map((ms) => ms / 1000);
   const data: uPlot.AlignedData = [xs, ...mc.series.map((s) => s.points)];
+  const isRate = mc.rate === true;
   const series: uPlot.Series[] = [
     {},
     ...mc.series.map((s, i) => ({
@@ -37,6 +38,8 @@ function buildMetricsPlot(
       width: 1.5,
       points: { show: false },
       spanGaps: false,
+      value: (_u: uPlot, v: number | null) =>
+        v == null ? "—" : formatMetricAxisValue(v, isRate),
     })),
   ];
 
@@ -50,11 +53,11 @@ function buildMetricsPlot(
       axes: [
         { stroke: "#9a9385", grid: { stroke: "#2b2822" }, ticks: { stroke: "#38342b" } },
         {
-          size: 48,
+          size: (_u, values) => computeMetricAxisSize(values, 48),
           stroke: "#9a9385",
           grid: { stroke: "#2b2822" },
           ticks: { stroke: "#38342b" },
-          values: (_u, splits) => splits.map((v) => fmtAxisValue(v)),
+          values: (_u, splits) => splits.map((v) => formatMetricAxisValue(v, isRate)),
         },
       ],
     },

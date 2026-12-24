@@ -61,8 +61,11 @@ import {
   type VolumeSeries,
 } from "./volume";
 import {
+  buildMetricsChartSql,
+  chooseMetricsStepMs,
   decodeMetricsChart,
   decodeSeriesNames,
+  defaultMetricChartOptions,
   type AggFn,
   type MetricsChartData,
 } from "./metricsChart";
@@ -460,8 +463,11 @@ export function loadPanelIntoExplore(panel: DashboardPanel, rangeLabel: string):
     traceId: "",
   });
   if (panel.signal === "Metrics") {
-    if (panel.agg) setMetricAgg(panel.agg);
-    setMetricGrouped(panel.grouped === true);
+    lastAutoMetric = selectedMetric();
+    setMetricRateSig(panel.rate === true);
+    setMetricRateAuto(false);
+    setMetricAggSig(panel.agg ?? "avg");
+    setMetricGroupedSig(panel.grouped === true);
   }
   applyQuickRange(dashboardRangeMs(rangeLabel), rangeLabel);
 }
@@ -975,6 +981,8 @@ let liveMetricsStep = 0;
 let liveMetricsSeam: number | null = null;
 /** Grouping mode captured at subscribe time (changing it re-runs the chart). */
 let liveMetricsGrouped = false;
+/** Rate mode captured at subscribe time (changing it re-runs the chart). */
+let liveMetricsRate = false;
 /** Set when samples have arrived since the last chart re-derive. */
 let liveMetricsDirty = false;
 
@@ -995,6 +1003,8 @@ function rebuildLiveMetricsChart(): void {
     liveBuckets,
     metricAgg(),
     liveMetricsStep,
+    liveMetricsGrouped,
+    liveMetricsRate,
   );
   setMetricsChartData(merged);
   if (merged !== null && merged.buckets.length > 0) {
@@ -1008,7 +1018,15 @@ function admitLiveSample(sample: TailSample): void {
   // rather than bucketed at a width we would immediately have to redo — the
   // history query covers that span anyway.
   if (liveMetricsStep <= 0) return;
-  if (liveBuckets.push(sample, liveMetricsStep, liveMetricsGrouped, liveMetricsSeam)) {
+  if (
+    liveBuckets.push(
+      sample,
+      liveMetricsStep,
+      liveMetricsGrouped,
+      liveMetricsSeam,
+      liveMetricsRate,
+    )
+  ) {
     liveMetricsDirty = true;
     scheduleLiveFlush();
   }
@@ -1111,6 +1129,7 @@ export async function startLive(): Promise<void> {
   liveMetricsSeam = null;
   liveMetricsDirty = false;
   liveMetricsGrouped = metricGrouped();
+  liveMetricsRate = metricRate();
   setLiveError(null);
   setLiveStatus("connecting");
 
@@ -1390,10 +1409,34 @@ function decodeVolume(table: Table, stepMs: number): VolumeData {
 
 const [metricAgg, setMetricAggSig] = createSignal<AggFn>("avg");
 const [metricGrouped, setMetricGroupedSig] = createSignal(false);
+const [metricRate, setMetricRateSig] = createSignal(false);
+const [metricRateAuto, setMetricRateAuto] = createSignal(false);
 const [metricsChartData, setMetricsChartData] = createSignal<MetricsChartData | null>(null);
 type MetricsChartStatus = VolumeStatus | "no-data";
 const [metricsChartStatus, setMetricsChartStatus] = createSignal<MetricsChartStatus>("idle");
-export { metricAgg, metricGrouped, metricsChartData, metricsChartStatus };
+export {
+  metricAgg,
+  metricGrouped,
+  metricRate,
+  metricRateAuto,
+  metricsChartData,
+  metricsChartStatus,
+};
+
+/** Last metric name for which counter/gauge defaults were automatically applied.
+ *  Reset when `__name__` changes so counters default to `rate + sum` and gauges
+ *  to raw `avg`, without overriding manual toggles on the same metric. */
+let lastAutoMetric = "";
+
+function syncMetricDefaultsFor(metric: string): void {
+  const n = metric.trim();
+  if (n === "" || n === lastAutoMetric) return;
+  lastAutoMetric = n;
+  const defaults = defaultMetricChartOptions(n);
+  setMetricRateSig(defaults.rate);
+  setMetricRateAuto(defaults.rate);
+  setMetricAggSig(defaults.agg);
+}
 
 /** The metric currently charted — the value of the `__name__` matcher, or ""
  *  when none is set. (Metrics have no separate "metric" field; the chart's
@@ -1420,7 +1463,16 @@ export function setMetricName(name: string): void {
 /** Change the chart aggregation and re-run just the chart (the table is
  *  aggregation-independent). */
 export function setMetricAgg(fn: AggFn): void {
+  lastAutoMetric = selectedMetric();
   setMetricAggSig(fn);
+  void runMetricsChart();
+}
+
+/** Toggle per-second counter rate mode and re-run just the chart. */
+export function setMetricRate(on: boolean): void {
+  lastAutoMetric = selectedMetric();
+  setMetricRateSig(on);
+  setMetricRateAuto(false);
   void runMetricsChart();
 }
 
@@ -1500,29 +1552,23 @@ export async function runMetricsChart(): Promise<void> {
 
   // Need a metric to chart and a bounded range to pick a bucket width. Without
   // both, skip quietly — the panel prompts the user.
+  if (metric === "") lastAutoMetric = "";
   if (metric === "" || tsMin === undefined || tsMax === undefined || tsMax <= tsMin) {
     clearMetricsChart();
     setMetricsChartStatus("empty");
     return;
   }
 
+  syncMetricDefaultsFor(metric);
   const grouped = metricGrouped();
   const agg = metricAgg();
-  // The aggregate doubles as the intra-bucket downsample reducer.
-  const reducer = agg === "count" ? "count(value)" : `${agg}(value)`;
+  const rate = metricRate();
   const spanMs = Number((tsMax - tsMin) / 1_000_000n);
-  const stepMs = chooseStepMs(spanMs);
-  const bucket =
-    `CAST(date_bin(${stepIntervalSql(stepMs)}, ` +
-    `to_timestamp_nanos(ts_unix_nano)) AS BIGINT) AS bucket_ns`;
+  const stepMs = chooseMetricsStepMs(spanMs, rate);
   // The legacy scalar chart is intentionally limited to legacy scalar rows.
   // Structured points (including structured scalars) have their own exact raw
   // presentation and must never be coerced into cross-series aggregations.
-  const sql = grouped
-    ? `SELECT ${bucket}, series_fingerprint AS fp, ${reducer} AS v ` +
-      `FROM metrics WHERE point IS NULL GROUP BY fp, bucket_ns ORDER BY bucket_ns`
-    : `SELECT ${bucket}, ${reducer} AS v ` +
-      `FROM metrics WHERE point IS NULL GROUP BY bucket_ns ORDER BY bucket_ns`;
+  const sql = buildMetricsChartSql({ stepMs, agg, grouped, rate });
 
   const seq = ++metricsChartSeq;
   setMetricsChartStatus("loading");
@@ -1546,7 +1592,7 @@ export async function runMetricsChart(): Promise<void> {
       if (seq !== metricsChartSeq) return;
     }
 
-    const decoded = decodeMetricsChart(res.table, stepMs, grouped, names);
+    const decoded = decodeMetricsChart(res.table, stepMs, grouped, names, rate);
     // Keep the purely-server-computed chart as the merge's left operand, so a
     // live re-derive never folds onto its own previous output (D-065).
     metricsHistory = decoded;
@@ -1555,6 +1601,7 @@ export async function runMetricsChart(): Promise<void> {
       // authoritative, so re-base the seam and drop live buckets it subsumes.
       liveMetricsStep = decoded.stepMs;
       liveMetricsGrouped = grouped;
+      liveMetricsRate = rate;
       liveMetricsSeam =
         decoded.buckets.length > 0 ? decoded.buckets[decoded.buckets.length - 1]! : null;
       if (liveMetricsSeam !== null) liveBuckets.evictBefore(liveMetricsSeam + decoded.stepMs);

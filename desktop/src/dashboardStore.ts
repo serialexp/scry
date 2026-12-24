@@ -557,7 +557,7 @@ export function createDashboardStore(
             // Series name resolution is best-effort; never fail the chart.
           }
         }
-        metrics = decodeMetricsChart(res.table, built.stepMs, built.grouped, names);
+        metrics = decodeMetricsChart(res.table, built.stepMs, built.grouped, names, built.rate);
         isEmpty = metrics.buckets.length === 0;
       } else if (panel.kind === "volume") {
         volume = decodeLogVolume(res.table, built.stepMs);

@@ -34,13 +34,23 @@ import {
   setMetricName,
   metricAgg,
   setMetricAgg,
+  metricRate,
+  metricRateAuto,
+  setMetricRate,
   metricGrouped,
   setMetricGrouped,
   metricsChartData,
   metricsChartStatus,
   structuredMetrics,
 } from "../../store";
-import { AGG_FNS, seriesColor, type AggFn, type MetricsChartData } from "../../metricsChart";
+import {
+  AGG_FNS,
+  computeMetricAxisSize,
+  formatMetricAxisValue,
+  seriesColor,
+  type AggFn,
+  type MetricsChartData,
+} from "../../metricsChart";
 import { formatExact, type StructuredMetricPoint } from "../../structuredMetrics";
 
 function pointSummary(p: StructuredMetricPoint): string {
@@ -60,6 +70,7 @@ function toPlot(mc: MetricsChartData): {
   const xs = mc.buckets.map((ms) => ms / 1000); // uPlot time axis is seconds
   const data = [xs, ...mc.series.map((s) => s.points)] as uPlot.AlignedData;
 
+  const isRate = mc.rate === true;
   const series: uPlot.Series[] = [
     {}, // x
     ...mc.series.map((s, i) => ({
@@ -69,6 +80,8 @@ function toPlot(mc: MetricsChartData): {
       points: { show: false },
       // Break the line across buckets with no sample rather than interpolate.
       spanGaps: false,
+      value: (_u: uPlot, v: number | null) =>
+        v == null ? "—" : formatMetricAxisValue(v, isRate),
     })) as uPlot.Series[],
   ];
 
@@ -83,10 +96,11 @@ function toPlot(mc: MetricsChartData): {
       axes: [
         { stroke: "#9a9385", grid: { stroke: "#2b2822" }, ticks: { stroke: "#38342b" } },
         {
-          size: 52,
+          size: (_u, values) => computeMetricAxisSize(values),
           stroke: "#9a9385",
           grid: { stroke: "#2b2822" },
           ticks: { stroke: "#38342b" },
+          values: (_u, splits) => splits.map((v) => formatMetricAxisValue(v, isRate)),
         },
       ],
     },
@@ -273,6 +287,21 @@ const MetricsPanelInner: Component = () => {
             </select>
           </label>
 
+          <label
+            class="metric-check"
+            title="Compute per-series counter rate (/s) with reset handling before aggregating"
+          >
+            <input
+              type="checkbox"
+              checked={metricRate()}
+              onChange={(e) => setMetricRate(e.currentTarget.checked)}
+            />
+            <span>rate (/s)</span>
+            <Show when={metricRate() && metricRateAuto()}>
+              <span class="metric-auto-badge">auto</span>
+            </Show>
+          </label>
+
           <label class="metric-check">
             <input
               type="checkbox"
@@ -286,6 +315,7 @@ const MetricsPanelInner: Component = () => {
             {(mc) => (
               <span class="metrics-meta">
                 {mc().series.length} series · {mc().buckets.length} buckets
+                <Show when={mc().rate}> · rate/s</Show>
                 <Show when={mc().truncated > 0}>
                   {" "}
                   · +{mc().truncated} hidden
@@ -339,7 +369,7 @@ const MetricsPanelInner: Component = () => {
                 <Show when={p.kind === "summary" ? p : undefined}>{(s) => (
                   <div class="structured-values">{s().quantiles.map((q) => `p${q.quantile * 100} ${q.value}`).join(" · ") || "no quantiles"}</div>
                 )}</Show>
-                <div class="structured-labels">{p.labels.map(([k, v]) => `${k}=${v}`).join(" · ")}</div>
+                <div class="structured-labels">{(p.labels.length > 0 ? p.labels : p.descriptor.resourceAttrs).map(([k, v]) => `${k}=${v}`).join(" · ")}</div>
               </article>
             )}</For>
           </div>

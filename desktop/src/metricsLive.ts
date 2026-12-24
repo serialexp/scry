@@ -52,6 +52,12 @@ export interface BucketAcc {
   max: number;
 }
 
+/** Per-(series, bucket) rate accumulator for counter derivatives. */
+export interface RateAcc {
+  dv: number;
+  dtSec: number;
+}
+
 /** Reduce one accumulator with `agg`. `count` is the sample count, which is
  *  exactly what the server's `count(value)` returns for the same bucket. */
 export function reduceAcc(acc: BucketAcc, agg: AggFn): number {
@@ -92,18 +98,26 @@ export function liveSeriesKey(sample: TailSample, grouped: boolean): string {
  */
 export class LiveBuckets {
   private series = new Map<string, Map<number, BucketAcc>>();
+  /** Per-series rate buckets (`fpHex -> bucketMs -> {dv, dtSec}`) used when
+   *  the chart is in rate mode. */
+  private rateSeries = new Map<string, Map<number, RateAcc>>();
+  /** Most recent sample per fingerprint, kept even at/before the seam so the
+   *  first post-seam sample has a baseline for delta calculation. */
+  private lastByFp = new Map<string, { tsNs: bigint; value: number }>();
   /** Legend labels seen on the wire, so a series that appears *only* in the
    *  live half still gets a readable name instead of a bare fingerprint. */
   private names = new Map<string, string>();
 
   /** Number of distinct series currently held (for tests + diagnostics). */
   get seriesCount(): number {
-    return this.series.size;
+    return Math.max(this.series.size, this.rateSeries.size);
   }
 
   /** Drop everything — a new query, a signal change, a stopped stream. */
   clear(): void {
     this.series.clear();
+    this.rateSeries.clear();
+    this.lastByFp.clear();
     this.names.clear();
   }
 
@@ -120,10 +134,47 @@ export class LiveBuckets {
     stepMs: number,
     grouped: boolean,
     seamBucket: number | null,
+    rate = false,
   ): boolean {
     if (stepMs <= 0) return false;
+    const fp = fpHex(sample.seriesFingerprint);
+    const prev = this.lastByFp.get(fp);
+    if (!prev || sample.tsUnixNano > prev.tsNs) {
+      this.lastByFp.set(fp, { tsNs: sample.tsUnixNano, value: sample.value });
+    }
+
     const bucket = bucketOf(sample.tsUnixNano, stepMs);
     if (seamBucket !== null && bucket <= seamBucket) return false;
+
+    if (rate) {
+      if (!prev || sample.tsUnixNano <= prev.tsNs) return false;
+      const dv =
+        sample.value >= prev.value
+          ? sample.value - prev.value
+          : sample.value >= 0
+            ? sample.value
+            : 0;
+      const dtSec = Number(sample.tsUnixNano - prev.tsNs) / 1e9;
+      if (!(dtSec > 0)) return false;
+
+      let buckets = this.rateSeries.get(fp);
+      if (!buckets) {
+        buckets = new Map();
+        this.rateSeries.set(fp, buckets);
+      }
+      const acc = buckets.get(bucket);
+      if (acc === undefined) {
+        buckets.set(bucket, { dv, dtSec });
+      } else {
+        acc.dv += dv;
+        acc.dtSec += dtSec;
+      }
+      if (grouped && !this.names.has(fp)) {
+        const name = liveSampleName(sample);
+        if (name !== "") this.names.set(fp, name);
+      }
+      return true;
+    }
 
     const key = liveSeriesKey(sample, grouped);
     let buckets = this.series.get(key);
@@ -163,7 +214,16 @@ export class LiveBuckets {
       }
       if (buckets.size === 0) {
         this.series.delete(key);
-        this.names.delete(key);
+        if (!this.rateSeries.has(key)) this.names.delete(key);
+      }
+    }
+    for (const [key, buckets] of this.rateSeries) {
+      for (const b of Array.from(buckets.keys())) {
+        if (b < minBucketMs) buckets.delete(b);
+      }
+      if (buckets.size === 0) {
+        this.rateSeries.delete(key);
+        if (!this.series.has(key)) this.names.delete(key);
       }
     }
   }
@@ -176,6 +236,11 @@ export class LiveBuckets {
   /** Snapshot as plain maps, for merging and for tests. */
   snapshot(): Map<string, Map<number, BucketAcc>> {
     return this.series;
+  }
+
+  /** Per-series rate snapshot (`fpHex -> bucketMs -> RateAcc`). */
+  rateSnapshot(): Map<string, Map<number, RateAcc>> {
+    return this.rateSeries;
   }
 }
 
@@ -213,8 +278,10 @@ export function mergeLiveIntoChart(
   live: LiveBuckets,
   agg: AggFn,
   stepMs: number,
+  grouped = false,
+  rate = history?.rate === true,
 ): MetricsChartData | null {
-  const snapshot = live.snapshot();
+  const snapshot = rate ? live.rateSnapshot() : live.snapshot();
   if (history === null && snapshot.size === 0) return null;
 
   const step = history?.stepMs ?? stepMs;
@@ -238,21 +305,74 @@ export function mergeLiveIntoChart(
   }
 
   // Overlay the live buckets.
-  for (const [key, buckets] of snapshot) {
-    let line = lines.get(key);
-    if (!line) {
-      // A series that exists only in the live half. Prefer a label seen on
-      // the wire; fall back to the key so it is at least identifiable.
-      line = {
-        key,
-        name: key === "agg" ? "value" : (live.nameFor(key) ?? key),
-        points: new Array(allBuckets.length).fill(null),
-      };
-      lines.set(key, line);
+  if (rate) {
+    const rateSnap = live.rateSnapshot();
+    if (grouped) {
+      for (const [key, buckets] of rateSnap) {
+        let line = lines.get(key);
+        if (!line) {
+          line = {
+            key,
+            name: live.nameFor(key) ?? key,
+            points: new Array(allBuckets.length).fill(null),
+          };
+          lines.set(key, line);
+        }
+        for (const [b, acc] of buckets) {
+          const at = bucketIndex.get(b);
+          if (at !== undefined && acc.dtSec > 0) line.points[at] = acc.dv / acc.dtSec;
+        }
+      }
+    } else {
+      const byBucket = new Map<number, BucketAcc>();
+      for (const buckets of rateSnap.values()) {
+        for (const [b, acc] of buckets) {
+          if (!(acc.dtSec > 0)) continue;
+          const r = acc.dv / acc.dtSec;
+          const aggAcc = byBucket.get(b);
+          if (!aggAcc) {
+            byBucket.set(b, { sum: r, count: 1, min: r, max: r });
+          } else {
+            aggAcc.sum += r;
+            aggAcc.count += 1;
+            if (r < aggAcc.min) aggAcc.min = r;
+            if (r > aggAcc.max) aggAcc.max = r;
+          }
+        }
+      }
+      if (byBucket.size > 0) {
+        let line = lines.get("agg");
+        if (!line) {
+          line = {
+            key: "agg",
+            name: "rate/s",
+            points: new Array(allBuckets.length).fill(null),
+          };
+          lines.set("agg", line);
+        }
+        for (const [b, acc] of byBucket) {
+          const at = bucketIndex.get(b);
+          if (at !== undefined) line.points[at] = reduceAcc(acc, agg);
+        }
+      }
     }
-    for (const [b, acc] of buckets) {
-      const at = bucketIndex.get(b);
-      if (at !== undefined) line.points[at] = reduceAcc(acc, agg);
+  } else {
+    for (const [key, buckets] of live.snapshot()) {
+      let line = lines.get(key);
+      if (!line) {
+        // A series that exists only in the live half. Prefer a label seen on
+        // the wire; fall back to the key so it is at least identifiable.
+        line = {
+          key,
+          name: key === "agg" ? "value" : (live.nameFor(key) ?? key),
+          points: new Array(allBuckets.length).fill(null),
+        };
+        lines.set(key, line);
+      }
+      for (const [b, acc] of buckets) {
+        const at = bucketIndex.get(b);
+        if (at !== undefined) line.points[at] = reduceAcc(acc, agg);
+      }
     }
   }
 
@@ -275,5 +395,6 @@ export function mergeLiveIntoChart(
     stepMs: step,
     total: history?.total ?? 0,
     truncated: (history?.truncated ?? 0) + (ordered.length - kept.length),
+    rate,
   };
 }

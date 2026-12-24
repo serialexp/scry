@@ -8,7 +8,13 @@
 import type { Table } from "apache-arrow";
 import { Signal, SIGNAL_NAMES, type SignalName } from "./protocol/constants";
 import type { DashboardSummary, QuerySpec } from "./protocol/client";
-import { AGG_FNS, type AggFn } from "./metricsChart";
+import {
+  AGG_FNS,
+  buildMetricsChartSql,
+  buildMetricsStatSql,
+  chooseMetricsStepMs,
+  type AggFn,
+} from "./metricsChart";
 import { chooseStepMs, stepIntervalSql, type VolumeData, type VolumeSeries } from "./volume";
 import { severity } from "./severity";
 import { fmtCell } from "./format";
@@ -67,6 +73,8 @@ export interface DashboardPanel {
   metric?: string;
   /** Reducer for `metrics` / `stat` panels on Metrics. */
   agg?: AggFn;
+  /** Compute per-series counter rate (`/s`) with reset handling before aggregating. */
+  rate?: boolean;
   /** Split metrics line chart into one series per label set. */
   grouped?: boolean;
   /** Optional custom SQL override. Required for custom stat queries on non-Metrics signals. */
@@ -291,6 +299,7 @@ export function parseDashboardDocument(raw: string): DashboardDocument {
     if (typeof item.agg === "string" && VALID_AGGS.has(item.agg)) {
       panel.agg = item.agg as AggFn;
     }
+    if (typeof item.rate === "boolean") panel.rate = item.rate;
     if (typeof item.grouped === "boolean") panel.grouped = item.grouped;
     if (typeof item.sql === "string" && item.sql.trim() !== "") panel.sql = item.sql;
     if (typeof item.body_contains === "string" && item.body_contains !== "") {
@@ -401,6 +410,7 @@ export interface BuiltPanelQuery {
   spec: QuerySpec;
   stepMs: number;
   grouped: boolean;
+  rate: boolean;
   resolveSeriesNames: boolean;
 }
 
@@ -421,19 +431,13 @@ export function buildPanelQuery(
     const hasMetric = matchers.some((m) => m.name === "__name__" && m.value !== "");
     if (!hasMetric && customSql === "") return null;
     const grouped = panel.grouped === true;
+    const rate = panel.rate === true;
     const agg: AggFn = panel.agg ?? "avg";
-    const reducer = agg === "count" ? "count(value)" : `${agg}(value)`;
-    const bucket =
-      `CAST(date_bin(${stepIntervalSql(stepMs)}, ` +
-      `to_timestamp_nanos(ts_unix_nano)) AS BIGINT) AS bucket_ns`;
+    const metricStepMs = chooseMetricsStepMs(spanMs, rate);
     const sql =
       customSql !== ""
         ? customSql
-        : grouped
-          ? `SELECT ${bucket}, series_fingerprint AS fp, ${reducer} AS v ` +
-            `FROM metrics WHERE point IS NULL GROUP BY fp, bucket_ns ORDER BY bucket_ns`
-          : `SELECT ${bucket}, ${reducer} AS v ` +
-            `FROM metrics WHERE point IS NULL GROUP BY bucket_ns ORDER BY bucket_ns`;
+        : buildMetricsChartSql({ stepMs: metricStepMs, agg, grouped, rate });
     return {
       spec: {
         signal: Signal.Metrics,
@@ -443,8 +447,9 @@ export function buildPanelQuery(
         sql,
         requestId: `dash-${panel.id}`,
       },
-      stepMs,
+      stepMs: metricStepMs,
       grouped,
+      rate,
       resolveSeriesNames: grouped && customSql === "",
     };
   }
@@ -468,19 +473,20 @@ export function buildPanelQuery(
       },
       stepMs,
       grouped: false,
+      rate: false,
       resolveSeriesNames: false,
     };
   }
 
   if (panel.kind === "stat") {
+    const rate = panel.signal === "Metrics" && panel.rate === true;
     let sql = customSql;
     if (sql === "") {
       if (panel.signal === "Metrics") {
         const hasMetric = matchers.some((m) => m.name === "__name__" && m.value !== "");
         if (!hasMetric) return null;
         const agg: AggFn = panel.agg ?? "avg";
-        const reducer = agg === "count" ? "count(value)" : `${agg}(value)`;
-        sql = `SELECT ${reducer} AS v FROM metrics WHERE point IS NULL`;
+        sql = buildMetricsStatSql({ agg, rate });
       } else {
         const tableName = panel.signal.toLowerCase();
         sql = `SELECT count(*) AS total FROM ${tableName}`;
@@ -498,6 +504,7 @@ export function buildPanelQuery(
       },
       stepMs,
       grouped: false,
+      rate,
       resolveSeriesNames: false,
     };
   }
@@ -517,6 +524,7 @@ export function buildPanelQuery(
     },
     stepMs,
     grouped: false,
+    rate: false,
     resolveSeriesNames: false,
   };
 }

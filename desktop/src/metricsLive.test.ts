@@ -227,4 +227,25 @@ describe("mergeLiveIntoChart", () => {
     expect(max.series[0]!.points[2]).toBe(8);
     expect(count.series[0]!.points[2]).toBe(2);
   });
+
+  it("computes counter-reset-safe per-series rates in live mode", () => {
+    const live = new LiveBuckets();
+    const rateStep = 30_000;
+    // Baseline at seam bucket (0ms) for two series, then post-seam samples at 30s and 45s.
+    expect(live.push(sample(15_000, 100, 1n), rateStep, false, 0, true)).toBe(false);
+    expect(live.push(sample(15_000, 50, 2n), rateStep, false, 0, true)).toBe(false);
+    // Series 1: +30 over 15s = 2/s; Series 2 resets from 50 to 15 over 15s = 1/s.
+    expect(live.push(sample(30_000, 130, 1n), rateStep, false, 0, true)).toBe(true);
+    expect(live.push(sample(30_000, 15, 2n), rateStep, false, 0, true)).toBe(true);
+
+    const sumMerged = mergeLiveIntoChart(null, live, "sum", rateStep, false, true)!;
+    expect(sumMerged.rate).toBe(true);
+    expect(sumMerged.buckets).toEqual([30_000]);
+    expect(sumMerged.series[0]!.name).toBe("rate/s");
+    expect(sumMerged.series[0]!.points[0]).toBeCloseTo(3.0, 6);
+
+    const groupedMerged = mergeLiveIntoChart(null, live, "sum", rateStep, true, true)!;
+    expect(groupedMerged.series).toHaveLength(2);
+    expect(groupedMerged.series.map((s) => s.points[0]).sort()).toEqual([1, 2]);
+  });
 });

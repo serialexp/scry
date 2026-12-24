@@ -95,14 +95,6 @@ const pick = (o: Record<string, unknown>, snake: string, camel: string): unknown
   o[snake] ?? o[camel];
 const bigint = (v: unknown): bigint => typeof v === "bigint" ? v : BigInt(String(v ?? 0));
 const number = (v: unknown): number => Number(v ?? 0);
-const pairs = (v: unknown): LabelPairs => {
-  if (!Array.isArray(v)) return [];
-  return v.map((entry) => {
-    if (Array.isArray(entry)) return [String(entry[0] ?? ""), String(entry[1] ?? "")];
-    const p = obj(entry);
-    return [String(p.key ?? ""), String(p.value ?? "")];
-  });
-};
 const list = (v: unknown): unknown[] => {
   if (Array.isArray(v)) return v;
   if (v && typeof (v as { toArray?: unknown }).toArray === "function") {
@@ -112,6 +104,13 @@ const list = (v: unknown): unknown[] => {
     return Array.from(v as Iterable<unknown>);
   }
   return [];
+};
+const pairs = (v: unknown): LabelPairs => {
+  return list(v).map((entry) => {
+    if (Array.isArray(entry)) return [String(entry[0] ?? ""), String(entry[1] ?? "")];
+    const p = obj(entry);
+    return [String(p.key ?? ""), String(p.value ?? "")];
+  });
 };
 
 function descriptor(v: unknown, fallbackName = ""): StructuredMetricDescriptor {
@@ -138,7 +137,9 @@ function exactNumber(v: unknown): ExactNumber {
   if (type === "IntegerValueV2") return { kind: "integer", value: bigint(value.value) };
   if (type === "DoubleValueV2") return { kind: "double", value: number(value.value) };
   const kind = number(n.kind);
-  if (kind === 1 || n.integer !== undefined) return { kind: "integer", value: bigint(n.integer) };
+  if (kind === 1 || (kind === 0 && n.integer != null)) {
+    return { kind: "integer", value: bigint(n.integer) };
+  }
   return { kind: "double", value: number(n.float) };
 }
 
@@ -150,7 +151,9 @@ function exactCount(v: unknown): ExactCount {
   if (type === "IntegerCountV2") return { kind: "integer", value: bigint(value.value) };
   if (type === "FloatCountV2") return { kind: "float", value: number(value.value) };
   const kind = number(n.kind);
-  if (kind === 1 || n.integer !== undefined) return { kind: "integer", value: bigint(n.integer) };
+  if (kind === 1 || (kind === 0 && n.integer != null)) {
+    return { kind: "integer", value: bigint(n.integer) };
+  }
   return { kind: "float", value: number(n.float) };
 }
 

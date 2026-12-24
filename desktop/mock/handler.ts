@@ -277,7 +277,9 @@ function handleQueryRequest(req: QueryRequestOutput): Uint8Array {
       return arrowQueryResponse(encodeMetricSeriesNamesTable(), BigInt(METRIC_SERIES.length));
     }
     if (/date_bin\(/i.test(sql) || /bucket_ns/i.test(sql)) {
-      const grouped = /series_fingerprint\s+AS\s+fp/i.test(sql);
+      const grouped =
+        /GROUP\s+BY\s+fp\s*,\s*bucket_ns/i.test(sql) ||
+        /SELECT\s+bucket_ns\s*,\s*fp\s*,\s*r\s+AS\s+v/i.test(sql);
       const ipc = encodeMetricsChartTable(tsMinNs, tsMaxNs, grouped, matchers, 16);
       const count = grouped ? 16 * Math.max(1, METRIC_SERIES.length) : 16;
       return arrowQueryResponse(ipc, BigInt(count));

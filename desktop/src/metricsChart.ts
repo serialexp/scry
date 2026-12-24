@@ -13,12 +13,130 @@
 
 import type { Table } from "apache-arrow";
 import { attrEntries } from "./format";
+import { chooseStepMs, stepIntervalSql } from "./volume";
 
 /** Intra-bucket downsample reducer + cross-series aggregate for the chart. */
 export type AggFn = "avg" | "sum" | "min" | "max" | "count";
 
 /** All aggregation functions, in display order (drives the control `<select>`). */
 export const AGG_FNS: AggFn[] = ["avg", "sum", "min", "max", "count"];
+
+const COUNTER_SUFFIXES = ["_total", "_count", "_sum", "_bucket"] as const;
+
+/** True when a Prometheus/OTel metric name follows a cumulative counter
+ *  naming convention (`_total`, `_count`, `_sum`, `_bucket`). `_created` is
+ *  intentionally excluded because it holds a creation timestamp gauge. */
+export function isCounterMetricName(name: string): boolean {
+  const n = name.trim();
+  if (n === "") return false;
+  return COUNTER_SUFFIXES.some((suffix) => n.endsWith(suffix));
+}
+
+/** Smart chart defaults for a metric name: cumulative counters default to
+ *  per-second `rate` summed across series; gauges default to raw `avg`. */
+export function defaultMetricChartOptions(name: string): { rate: boolean; agg: AggFn } {
+  return isCounterMetricName(name) ? { rate: true, agg: "sum" } : { rate: false, agg: "avg" };
+}
+
+/** Choose the chart bucket width (ms). Rate queries floor at 30s for spans
+ *  >= 5m (and 15s for >= 1m) so 15s-scraped counters do not sawtooth across
+ *  narrower buckets. */
+export function chooseMetricsStepMs(spanMs: number, rate: boolean): number {
+  const base = chooseStepMs(spanMs);
+  if (!rate) return base;
+  const minRateStep = spanMs >= 300_000 ? 30_000 : spanMs >= 60_000 ? 15_000 : 1_000;
+  return Math.max(base, minRateStep);
+}
+
+/** Build the server-side DataFusion SQL for a metrics time-series chart.
+ *  When `rate` is true, computes a per-series counter-reset-safe rate
+ *  (`SUM(dv) / SUM(dt_s)`) in each bucket before applying `agg` across series. */
+export function buildMetricsChartSql(opts: {
+  stepMs: number;
+  agg: AggFn;
+  grouped: boolean;
+  rate: boolean;
+}): string {
+  const bucket =
+    `CAST(date_bin(${stepIntervalSql(opts.stepMs)}, ` +
+    `to_timestamp_nanos(ts_unix_nano)) AS BIGINT) AS bucket_ns`;
+  if (!opts.rate) {
+    const reducer = opts.agg === "count" ? "count(value)" : `${opts.agg}(value)`;
+    return opts.grouped
+      ? `SELECT ${bucket}, series_fingerprint AS fp, ${reducer} AS v ` +
+        `FROM metrics WHERE point IS NULL GROUP BY fp, bucket_ns ORDER BY bucket_ns`
+      : `SELECT ${bucket}, ${reducer} AS v ` +
+        `FROM metrics WHERE point IS NULL GROUP BY bucket_ns ORDER BY bucket_ns`;
+  }
+  const aggExpr = opts.agg === "count" ? "count(r)" : `${opts.agg}(r)`;
+  const cte =
+    `WITH ordered AS (` +
+    `SELECT series_fingerprint AS fp, ts_unix_nano, value, ` +
+    `LAG(value) OVER (PARTITION BY series_fingerprint ORDER BY ts_unix_nano) AS prev_v, ` +
+    `LAG(ts_unix_nano) OVER (PARTITION BY series_fingerprint ORDER BY ts_unix_nano) AS prev_ts ` +
+    `FROM metrics WHERE point IS NULL), ` +
+    `deltas AS (` +
+    `SELECT fp, ${bucket}, ` +
+    `CASE WHEN value >= prev_v THEN value - prev_v WHEN value >= 0 THEN value ELSE 0 END AS dv, ` +
+    `CAST(ts_unix_nano - prev_ts AS DOUBLE) / 1e9 AS dt_s ` +
+    `FROM ordered WHERE prev_ts IS NOT NULL AND ts_unix_nano > prev_ts), ` +
+    `per_series AS (` +
+    `SELECT bucket_ns, fp, SUM(dv) / SUM(dt_s) AS r FROM deltas ` +
+    `GROUP BY bucket_ns, fp HAVING SUM(dt_s) > 0) `;
+  return opts.grouped
+    ? `${cte}SELECT bucket_ns, fp, r AS v FROM per_series ORDER BY bucket_ns`
+    : `${cte}SELECT bucket_ns, ${aggExpr} AS v FROM per_series GROUP BY bucket_ns ORDER BY bucket_ns`;
+}
+
+/** Build the server-side DataFusion SQL for a single-value metrics stat panel. */
+export function buildMetricsStatSql(opts: { agg: AggFn; rate: boolean }): string {
+  if (!opts.rate) {
+    const reducer = opts.agg === "count" ? "count(value)" : `${opts.agg}(value)`;
+    return `SELECT ${reducer} AS v FROM metrics WHERE point IS NULL`;
+  }
+  const aggExpr = opts.agg === "count" ? "count(r)" : `${opts.agg}(r)`;
+  return (
+    `WITH ordered AS (` +
+    `SELECT series_fingerprint AS fp, ts_unix_nano, value, ` +
+    `LAG(value) OVER (PARTITION BY series_fingerprint ORDER BY ts_unix_nano) AS prev_v, ` +
+    `LAG(ts_unix_nano) OVER (PARTITION BY series_fingerprint ORDER BY ts_unix_nano) AS prev_ts ` +
+    `FROM metrics WHERE point IS NULL), ` +
+    `deltas AS (` +
+    `SELECT fp, ` +
+    `CASE WHEN value >= prev_v THEN value - prev_v WHEN value >= 0 THEN value ELSE 0 END AS dv, ` +
+    `CAST(ts_unix_nano - prev_ts AS DOUBLE) / 1e9 AS dt_s ` +
+    `FROM ordered WHERE prev_ts IS NOT NULL AND ts_unix_nano > prev_ts), ` +
+    `per_series AS (` +
+    `SELECT fp, SUM(dv) / SUM(dt_s) AS r FROM deltas ` +
+    `GROUP BY fp HAVING SUM(dt_s) > 0) ` +
+    `SELECT ${aggExpr} AS v FROM per_series`
+  );
+}
+
+/** Compactly format a numeric Y-axis tick (or hover value) with optional `/s`
+ *  suffix in rate mode, preventing wide comma-formatted integers from clipping. */
+export function formatMetricAxisValue(v: number, rate = false): string {
+  if (!Number.isFinite(v)) return "—";
+  const abs = Math.abs(v);
+  let base: string;
+  if (abs >= 1_000_000_000) base = `${(v / 1_000_000_000).toFixed(1).replace(/\.0$/, "")}G`;
+  else if (abs >= 1_000_000) base = `${(v / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  else if (abs >= 1_000) base = `${(v / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  else if (Number.isInteger(v)) base = String(v);
+  else if (abs < 0.01 && abs > 0) base = v.toPrecision(2);
+  else base = v.toFixed(2).replace(/\.?0+$/, "") || "0";
+  return rate ? `${base}/s` : base;
+}
+
+/** Dynamic uPlot Y-axis gutter width so formatted tick labels never clip. */
+export function computeMetricAxisSize(values: string[] | null | undefined, minPx = 56): number {
+  if (!values || values.length === 0) return minPx;
+  let maxLen = 0;
+  for (const label of values) {
+    if (label && label.length > maxLen) maxLen = label.length;
+  }
+  return Math.max(minPx, Math.ceil(maxLen * 7.5) + 18);
+}
 
 /** One line on the chart: a stable key, a display name, and per-bucket values
  *  (null where the series had no sample in that bucket, so uPlot breaks the
@@ -46,6 +164,8 @@ export interface MetricsChartData {
   total: number;
   /** Series dropped past the display cap (0 = none). */
   truncated: number;
+  /** True when points represent per-second rates (`/s`). */
+  rate?: boolean;
 }
 
 /** Max series lines drawn before we truncate — keeps the legend legible and
@@ -104,6 +224,7 @@ export function decodeMetricsChart(
   stepMs: number,
   grouped: boolean,
   names?: Map<string, string>,
+  rate = false,
 ): MetricsChartData {
   const rows = table.toArray();
   // series key → (bucketMs → value)
@@ -144,7 +265,7 @@ export function decodeMetricsChart(
   const series: MetricSeriesLine[] = kept.map((key) => {
     const s = bySeries.get(key)!;
     const resolved = names?.get(key);
-    const name = grouped ? (resolved && resolved !== "" ? resolved : key) : "value";
+    const name = grouped ? (resolved && resolved !== "" ? resolved : key) : rate ? "rate/s" : "value";
     return {
       key,
       name,
@@ -152,7 +273,7 @@ export function decodeMetricsChart(
     };
   });
 
-  return { buckets, series, stepMs, total, truncated };
+  return { buckets, series, stepMs, total, truncated, rate };
 }
 
 /** Decode a `SELECT series_fingerprint AS fp, labels …` result into a
