@@ -4673,6 +4673,7 @@ dependencies = [
  "scry-tail",
  "scry-webui",
  "tokio",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -4769,8 +4770,13 @@ dependencies = [
 name = "scry-alloc"
 version = "0.27.0"
 dependencies = [
+ "object_store",
+ "scry-block",
+ "scry-proto",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

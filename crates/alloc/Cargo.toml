@@ -11,5 +11,14 @@ description = "Process allocator and pressure-purge support for scry"
 tikv-jemalloc-ctl = { version = "0.7", features = ["use_std"] }
 tikv-jemallocator = { version = "0.7", default-features = false }
 
+[dev-dependencies]
+# thread_growth.rs encodes real blocks and reads jemalloc's counters.
+object_store = { workspace = true }
+scry-block = { workspace = true }
+scry-proto = { workspace = true }
+tikv-jemalloc-ctl = { version = "0.7", features = ["use_std", "stats"] }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
 [lints]
 workspace = true

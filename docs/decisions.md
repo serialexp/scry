@@ -4417,3 +4417,26 @@ A scan now counts how many of the bytes that it guessed were used. Once it is do
 also of row groups ahead, and the others when they turn out to be needed. That works for
 any filter without having to predict its selectivity. Scans of a few blocks are all under
 way before there is anything to learn from, and keep their single round of requests.
+
+## D-084: Threads share one memory arena per usable CPU
+
+**Date:** 2026-12-25
+**Status:** accepted; implemented in `scry-alloc` (`share_arenas`) and the `scry` binary.
+
+jemalloc gives each new thread an arena of its own, up to four per CPU of the machine,
+whatever the container's CPU limit. An arena returns freed pages only while something
+uses it. tokio's blocking pool hands jobs to its idle threads in turn, and a few small
+jobs a second keep them all alive. After a burst had grown the pool, each block was thus
+encoded on another thread, and left its peak behind in another arena. scry-server went
+from 1.1 GiB to its 2 GiB limit within minutes of a traces merge and was killed.
+
+Every runtime thread now picks one of as many arenas as the process has CPUs to use, in
+turn. `crates/alloc/examples/thread_growth.rs` reproduces the growth with real blocks:
+on 2 CPUs, with 65 threads and under 50 MiB in use, the process held 4.8 GiB and rising
+before, and a steady 0.33 GiB after, at the same speed. Encoding 12 blocks at once on 24
+CPUs was not measurably slower either.
+
+Considered instead: jemalloc's background threads, which kept three times as much and
+do not exist in the static musl builds; a shorter decay time, which changes nothing for
+an arena nobody uses; and fewer blocking threads, which would make unrelated file and
+database work wait for each other.

@@ -20,7 +20,7 @@
 //! per-binary tools exposed; this binary only adds the dispatch layer,
 //! a single tracing init, and the single process-global allocator.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 /// Use jemalloc process-wide for every production role.
@@ -84,8 +84,7 @@ fn install_tls_provider() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("a TLS provider is already installed"))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // Single tracing init for the whole binary (was duplicated in every
     // per-role main). RUST_LOG selects filters; default INFO.
     tracing_subscriber::fmt()
@@ -97,7 +96,20 @@ async fn main() -> Result<()> {
         .init();
     install_tls_provider()?;
 
-    match Cli::parse().cmd {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(|| {
+            if let Err(error) = scry_alloc::share_arenas() {
+                tracing::warn!(%error, "thread keeps its own memory arena");
+            }
+        })
+        .build()
+        .context("start the async runtime")?
+        .block_on(run(Cli::parse().cmd))
+}
+
+async fn run(cmd: Cmd) -> Result<()> {
+    match cmd {
         Cmd::Ingest(a) => scry_ingestd::run(a).await,
         Cmd::Query(a) => scry_queryd::run(a).await,
         Cmd::Get(a) => scry_query::cli::run(a).await,

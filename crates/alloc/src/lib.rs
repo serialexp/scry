@@ -5,6 +5,8 @@
 
 use std::error::Error;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use tikv_jemalloc_ctl::{arenas, epoch, Access, AsName, Mib};
 
@@ -14,6 +16,7 @@ const ARENA_INITIALIZED: &[u8] = b"arena.0.initialized\0";
 const ARENA_DIRTY_DECAY: &[u8] = b"arena.0.dirty_decay_ms\0";
 const ARENA_MUZZY_DECAY: &[u8] = b"arena.0.muzzy_decay_ms\0";
 const THREAD_TCACHE_ENABLED: &[u8] = b"thread.tcache.enabled\0";
+const THREAD_ARENA: &[u8] = b"thread.arena\0";
 
 /// The phase in which one jemalloc decay control failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,6 +82,37 @@ impl fmt::Display for PurgeError {
 }
 
 impl Error for PurgeError {}
+
+/// Put the calling thread on one of a few shared arenas, one for each CPU this
+/// process may use.
+///
+/// Left alone, jemalloc gives every new thread its own arena, up to four times
+/// the machine's CPU count; it does not see a container's CPU limit. Freed
+/// pages go back to the system only while their arena stays in use, so a pool
+/// of mostly idle threads that take turns at large jobs ends up holding the
+/// peak of nearly every arena: gigabytes for a process using a few megabytes.
+/// Shared arenas stay busy, and return what they free. No more threads can run
+/// at once than there are CPUs, so this adds little contention.
+///
+/// Call it at the start of every runtime thread. On failure the thread keeps
+/// the arena jemalloc chose, which is safe.
+pub fn share_arenas() -> Result<(), tikv_jemalloc_ctl::Error> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let arena = NEXT.fetch_add(1, Ordering::Relaxed) % shared_arenas()?;
+    THREAD_ARENA.name().write(arena as u32)
+}
+
+/// How many arenas [`share_arenas`] spreads threads over.
+fn shared_arenas() -> Result<usize, tikv_jemalloc_ctl::Error> {
+    static ARENAS: OnceLock<usize> = OnceLock::new();
+    if let Some(arenas) = ARENAS.get() {
+        return Ok(*arenas);
+    }
+    // Follows the container's CPU limit, unlike jemalloc's own count.
+    let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
+    let existing = arenas::narenas::read()? as usize;
+    Ok(*ARENAS.get_or_init(|| cpus.min(existing).max(1)))
+}
 
 /// Ask jemalloc to purge all currently unused dirty and muzzy pages across
 /// every initialized arena.
@@ -259,6 +293,29 @@ mod tests {
             assert_eq!(Access::<isize>::read(&dirty_mib).unwrap(), dirty);
             assert_eq!(Access::<isize>::read(&muzzy_mib).unwrap(), muzzy);
         }
+    }
+
+    #[test]
+    fn many_threads_share_one_arena_per_cpu() {
+        let cpus = std::thread::available_parallelism().unwrap().get();
+        let threads = cpus * 3;
+        // All alive at once, so that jemalloc cannot reuse a finished one's arena.
+        let started = std::sync::Barrier::new(threads);
+        let used: std::collections::HashSet<u32> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        share_arenas().unwrap();
+                        started.wait();
+                        std::hint::black_box(vec![0xA5_u8; 256 * 1024]);
+                        THREAD_ARENA.name().read().unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(used.len(), cpus);
+        assert!(used.iter().all(|arena| (*arena as usize) < cpus));
     }
 
     #[test]

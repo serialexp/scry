@@ -168,6 +168,9 @@ the documented operation on a supported target, the fallback is one tiny audited
 unsafe `mallctl` wrapper isolated in `scry-alloc`; unsafe remains forbidden in
 every other crate.
 
+Runtime threads share one arena per usable CPU (D-084), so that memory freed on
+threads that then go idle is still returned.
+
 The separate development probes/load generators keep the platform allocator
 unless they explicitly opt into `scry-alloc`. Production roles dispatched by the
 multicall binary all inherit jemalloc.
