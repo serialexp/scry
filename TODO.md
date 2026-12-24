@@ -187,13 +187,13 @@ work is tracked below.
       footer cache uses, instead of three versions of the same LRU.
 - [ ] Count the row groups of blocks that planning leaves out as pruned. They
       are in no plan, so `QueryStats` and `scan_complete` miss them.
-- [ ] Repeat object store reads that stall (found 2026-12-24, measuring 0.28.0). Hetzner
+- [x] Repeat object store reads that stall (found 2026-12-24, measuring 0.28.0). Hetzner
       sometimes takes 13-30 s for a 200 KB range others get in 0.1-0.4 s; in one 18-block
       chart 4 blocks stalled and made it 53 s. queryd, scry-server and compact all log
       30 s timeouts. A query needs hundreds of reads, so it often meets one. Send a
       second GET when the first has had no answer for far longer than usual, take
       whichever answers first, and bound the extra requests.
-- [ ] A trace lookup reads every column of row groups that turn out not to hold the
+- [x] A trace lookup reads every column of row groups that turn out not to hold the
       trace, since D-081 fetches a row group's columns in one round. Over 7 days that
       doubled the bytes (26 -> 53 MB) and took 5 s instead of 1.5. Read the columns of a
       selective filter first where few row groups are expected to match.

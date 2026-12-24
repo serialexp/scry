@@ -4378,3 +4378,42 @@ query's memory pool, and a scan has at most 16 blocks open at a time.
 
 A block that compaction has removed is now usually noticed while planning, where the
 query is planned again unseen. After that a client still gets `ResponseSuperseded`.
+
+## D-082: Object store reads that stall are sent again
+
+**Date:** 2026-12-24
+**Status:** accepted; implemented in `scry-objstore` (`hedge.rs`, `store.rs`).
+
+Production's object store sometimes leaves a request without any response for 13 to 30
+seconds, while others for the same object take 0.1 to 0.4 s. A query makes hundreds of
+reads and waits for all of them, so it often meets one. A shorter request timeout would
+also cut off large reads that are merely slow.
+
+A read without an answer after a second, plus half a second per MiB, is sent again, at
+most twice, and the first answer wins. "Not found" is an answer too; a failed attempt
+waits for the others. Of reads that stream their response only the wait for its start is
+covered, which is where production's requests stall.
+
+Repeats must not make an overloaded store worse or cost much memory. They are limited to
+a fifth of all reads, with 50 saved up for bursts, and to 16 MiB under way per process.
+Larger reads are never repeated. Writes are not repeated either: conditional ones would
+race against themselves.
+
+Each repeated read is logged with which attempt answered and how long it took.
+
+## D-083: A scan stops guessing which columns it needs when it guesses wrong
+
+**Date:** 2026-12-24
+**Status:** accepted; implemented in `scry-query` (`scan.rs`). Refines D-081.
+
+D-081 reads the columns that filters use together with the others, before knowing
+whether any row passes the filters. That is a waste where few row groups have a wanted
+row. Statistics cannot tell for a lookup by trace id, as every block covers nearly the
+whole range of ids: over seven days it read twice as much as before and took 5 s
+instead of 1.5.
+
+A scan now counts how many of the bytes that it guessed were used. Once it is done with
+1 MiB of guesses and less than half was, it reads only the columns of the filters first,
+also of row groups ahead, and the others when they turn out to be needed. That works for
+any filter without having to predict its selectivity. Scans of a few blocks are all under
+way before there is anything to learn from, and keep their single round of requests.

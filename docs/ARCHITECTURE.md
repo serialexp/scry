@@ -1225,7 +1225,8 @@ query plans them any more, so they drop off the end.
 
 While planning, a query uses these layers to choose row groups and pages, and
 leaves out blocks in which nothing matches. The scan then fetches what it needs
-from a row group in one round of requests. See `crates/query/src/scan.rs`.
+from a row group in one round of requests, as long as most of what it fetches is
+needed (D-083). See `crates/query/src/scan.rs`.
 
 ## Compaction
 

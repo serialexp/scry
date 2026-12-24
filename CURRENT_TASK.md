@@ -12,11 +12,20 @@ server time of the runs that miss the result cache: median 2.7 → 0.9 s, 95th p
 24 → 10.5 s, failed runs 21 → 3. Raw results are in the gitignored `flamegraphs/survey-*`
 on Bart's machine (`survey-0.27.0/all.tsv`, `survey-0.28.0/replay.tsv`).
 
-**Committed, not released:** the fix for queries that failed with a `meta.json` 404 during
-a compaction, and `--replay`.
+**Committed, not released:**
 
-**What is left**, in `TODO.md` under "Query and queryd": requests that stall in the object
-store, trace lookups that read every column, and 7-day charts by label without a metric.
+- the fix for queries that failed with a `meta.json` 404 during a compaction, and `--replay`;
+- stalled object store reads are sent again (D-082). Not yet seen to work against the real
+  store: after deploying, look for `slow object store read` in the logs, which says which
+  attempt answered (`repeat`) and after how long;
+- scans stop reading columns early when most of that is wasted (D-083). In `scan_latency`
+  a trace lookup over 60 blocks reads 13 MB instead of 42.
+
+After the release, repeat the survey: `query_survey --replay
+flamegraphs/survey-0.27.0/all.tsv --replay-shift <hours since 2026-12-24 07:03 UTC>`.
+
+**What is left**, in `TODO.md` under "Query and queryd": 7-day charts by label without a
+metric, and the size of decoded postings.
 
 ---
 
