@@ -17,6 +17,23 @@ test.describe("Fleet and Errors views", () => {
     await expect(page.getByRole("heading", { name: "agent-node-1" })).toBeVisible();
     await expect(page.locator(".fleet-card").first()).toContainText("0.25.0");
 
+    // A page the agent can't scrape is named on its card, with the reason.
+    const agent = page.locator(".fleet-card", { hasText: "agent-node-1" });
+    await expect(agent.getByRole("list", { name: "Problems" })).toContainText(
+      "Not scraping https://10.0.0.21:10250/metrics",
+    );
+    await expect(agent).toContainText("metrics page is larger than the 8 MiB limit");
+    await expect(page.locator(".fleet-problems")).toHaveCount(1);
+
+    // On a phone every number is still shown whole, not cut off.
+    const desktop = page.viewportSize()!;
+    await page.setViewportSize({ width: 390, height: 844 });
+    const cutOff = await page
+      .locator(".fleet-data dd")
+      .evaluateAll((cells) => cells.filter((c) => c.scrollWidth > c.clientWidth).map((c) => c.textContent));
+    expect(cutOff).toEqual([]);
+    await page.setViewportSize(desktop);
+
     // Manual Refresh button works cleanly.
     await page.getByRole("button", { name: /^Refresh$/i }).click();
     await expect(page.getByRole("heading", { name: "ingest-app-1" })).toBeVisible();

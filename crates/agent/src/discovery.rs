@@ -24,7 +24,7 @@ use scry_proto::LabelPair;
 use crate::config::PodScrapeJob;
 use crate::cri::{spawn_tailer, PodPath, RawLog};
 use crate::profile::ProfileTarget;
-use crate::scrape::{self, ClientPool, ScrapeResult, ScrapeTarget};
+use crate::scrape::{self, ClientPool, ScrapeResult, ScrapeStats, ScrapeTarget};
 
 // At most one 16 KiB read buffer, three 64 KiB partial lines, and one
 // blocked send per tailer. Cap the number of tailers as well as each buffer.
@@ -556,6 +556,7 @@ pub fn spawn_scrape_scheduler(
     // and the synthesized `up` / `scrape_duration_seconds` inherit static labels.
     static_labels: Vec<LabelPair>,
     label_map: HashMap<String, String>,
+    stats: Arc<ScrapeStats>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // Keyed by target URL so a discovered target and a static one with the
@@ -590,6 +591,7 @@ pub fn spawn_scrape_scheduler(
                         interval,
                         metrics_tx.clone(),
                         shutdown.clone(),
+                        Arc::clone(&stats),
                     );
                     slot.insert(h);
                 }
@@ -604,6 +606,8 @@ pub fn spawn_scrape_scheduler(
                     false
                 }
             });
+            // On every pass, as an aborted task may still report one last failure.
+            stats.retain_targets(|url| active.contains_key(url));
 
             tokio::select! {
                 _ = tokio::time::sleep(reconcile_interval) => {}
@@ -661,6 +665,7 @@ fn spawn_scrape_task(
     interval: Duration,
     tx: mpsc::Sender<ScrapeResult>,
     mut shutdown: watch::Receiver<bool>,
+    stats: Arc<ScrapeStats>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let start = tokio::time::Instant::now() + schedule_offset(&target.url, interval);
@@ -681,13 +686,15 @@ fn spawn_scrape_task(
                     // slow targets cannot starve healthy ones.
                     if tx.capacity() == 0 {
                         warn!(target = %target.url, "skipping scrape because outbound queue is full");
+                        stats.skipped();
                         return true;
                     }
-                    let result = scrape::scrape_once(&http, &target, scrape::now_unix_nano()).await;
+                    let result = scrape::scrape_once(&http, &target, scrape::now_unix_nano(), &stats).await;
                     match tx.send_timeout(result, Duration::from_secs(1)).await {
                         Ok(()) => true,
                         Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
                             warn!(target = %target.url, "dropping scrape result because outbound queue is full");
+                            stats.skipped();
                             true
                         }
                         Err(mpsc::error::SendTimeoutError::Closed(_)) => false,

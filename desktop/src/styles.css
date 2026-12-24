@@ -386,6 +386,9 @@ body {
 .fleet-health { color: var(--secondary); font-family: var(--mono); font-size: 10px; text-transform: uppercase; }
 .fleet-health.stale { color: var(--accent); }
 .fleet-address { margin: 10px 0 14px; overflow: hidden; color: var(--muted); font-family: var(--mono); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.fleet-problems { display: flex; flex-direction: column; gap: 8px; margin: 0 0 14px; padding: 10px; border: 1px solid var(--danger); border-radius: 4px; background: rgba(229, 105, 95, 0.1); list-style: none; font-size: 12px; }
+.fleet-problems li { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.fleet-problems strong { color: var(--danger); font-weight: 600; }
 .fleet-basics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin: 0 0 14px; }
 .fleet-basics > div { align-items: flex-start; flex-direction: column; gap: 3px; padding: 8px; border-radius: 4px; background: var(--panel-2); }
 .fleet-basics dt,
@@ -401,6 +404,7 @@ body {
   .fleet-view { padding: 20px 14px 36px; }
   .fleet-toolbar { align-items: flex-start; flex-direction: column; }
   .fleet-grid { grid-template-columns: 1fr; }
+  .fleet-data { grid-template-columns: minmax(0, 1fr); }
 }
 
 .inert-badge {

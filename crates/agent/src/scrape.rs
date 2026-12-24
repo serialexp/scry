@@ -14,8 +14,9 @@
 //! Every series carries `__name__=<metric>` as a label, matching the
 //! remote-write inbound so query semantics are identical across ingest paths.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ use scry_proto::{
     constants::METRIC_TYPE_GAUGE,
     fingerprint::fingerprint,
     generated::{MetricSample, SeriesDictEntry},
+    validate::truncate_utf8_bytes,
     LabelPair,
 };
 use tracing::warn;
@@ -141,6 +143,112 @@ pub fn now_unix_nano() -> u64 {
         .unwrap_or(0)
 }
 
+/// Failing targets listed in one status report; the rest are only counted.
+const MAX_REPORTED_FAILURES: usize = 20;
+/// Longest failure reason kept, in bytes.
+const MAX_FAILURE_REASON_BYTES: usize = 300;
+
+/// What became of the scrapes so far, for the agent's status report.
+#[derive(Debug, Default)]
+pub struct ScrapeStats {
+    succeeded: AtomicU64,
+    failed: AtomicU64,
+    skipped: AtomicU64,
+    last_skipped_unix_ms: AtomicU64,
+    /// Targets whose latest scrape failed, by URL.
+    failing: Mutex<BTreeMap<String, Failing>>,
+}
+
+#[derive(Debug)]
+struct Failing {
+    reason: String,
+    since_unix_ms: u64,
+    failures: u64,
+}
+
+impl ScrapeStats {
+    fn succeeded(&self, url: &str) {
+        self.succeeded.fetch_add(1, Ordering::Relaxed);
+        self.failing().remove(url);
+    }
+
+    fn failed(&self, url: &str, reason: &str) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+        let reason = truncate_utf8_bytes(reason, MAX_FAILURE_REASON_BYTES).to_owned();
+        let mut failing = self.failing();
+        match failing.get_mut(url) {
+            Some(entry) => {
+                entry.reason = reason;
+                entry.failures += 1;
+            }
+            None => {
+                failing.insert(
+                    url.to_owned(),
+                    Failing {
+                        reason,
+                        since_unix_ms: now_unix_nano() / 1_000_000,
+                        failures: 1,
+                    },
+                );
+            }
+        }
+    }
+
+    /// A scrape was lost because the outbound queue was full.
+    pub fn skipped(&self) {
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+        self.last_skipped_unix_ms
+            .store(now_unix_nano() / 1_000_000, Ordering::Relaxed);
+    }
+
+    /// Forget failing targets that are no longer scraped.
+    pub fn retain_targets(&self, scraped: impl Fn(&str) -> bool) {
+        self.failing().retain(|url, _| scraped(url));
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        let failing = self.failing();
+        let listed: Vec<_> = failing
+            .iter()
+            .take(MAX_REPORTED_FAILURES)
+            .map(|(url, entry)| {
+                serde_json::json!({
+                    "target": public_url(url),
+                    "reason": entry.reason,
+                    "since_unix_ms": entry.since_unix_ms,
+                    "failures": entry.failures,
+                })
+            })
+            .collect();
+        let last_skipped = self.last_skipped_unix_ms.load(Ordering::Relaxed);
+        serde_json::json!({
+            "succeeded": self.succeeded.load(Ordering::Relaxed),
+            "failed": self.failed.load(Ordering::Relaxed),
+            "skipped": self.skipped.load(Ordering::Relaxed),
+            "last_skipped_unix_ms": (last_skipped > 0).then_some(last_skipped),
+            "failing_targets": failing.len(),
+            "failing": listed,
+        })
+    }
+
+    fn failing(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Failing>> {
+        self.failing.lock().expect("scrape stats mutex poisoned")
+    }
+}
+
+/// `url` without the parts that can carry a credential, since a status report
+/// reaches everyone who can open the Fleet view.
+fn public_url(url: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(url) else {
+        return "(invalid URL)".into();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    truncate_utf8_bytes(url.as_str(), MAX_FAILURE_REASON_BYTES).to_owned()
+}
+
 /// One finished scrape: the page as served, not yet parsed.
 #[derive(Debug)]
 pub struct ScrapeResult {
@@ -181,14 +289,21 @@ pub async fn scrape_once(
     http: &reqwest::Client,
     target: &Arc<ScrapeTarget>,
     now_ns: u64,
+    stats: &ScrapeStats,
 ) -> ScrapeResult {
     let start = Instant::now();
     let response = fetch(http, target).await;
     let elapsed_secs = start.elapsed().as_secs_f64();
     let page = match response {
-        Ok(body) => Some(body.into_boxed_str()),
+        Ok(body) => {
+            stats.succeeded(&target.url);
+            Some(body.into_boxed_str())
+        }
         Err(e) => {
-            warn!(target = %target.url, error = %e, "scrape failed");
+            // With the causes: "error sending request" alone says nothing.
+            let reason = format!("{e:#}");
+            warn!(target = %target.url, error = %reason, "scrape failed");
+            stats.failed(&target.url, &reason);
             None
         }
     };
@@ -206,7 +321,8 @@ async fn fetch(http: &reqwest::Client, target: &ScrapeTarget) -> anyhow::Result<
     if let Some(src) = &target.bearer {
         req = req.bearer_auth(src.resolve()?);
     }
-    let mut resp = req.send().await?;
+    // Errors leave out the URL, which can carry a credential.
+    let mut resp = req.send().await.map_err(reqwest::Error::without_url)?;
     let status = resp.status();
     if !status.is_success() {
         anyhow::bail!("target returned HTTP {status}");
@@ -214,13 +330,15 @@ async fn fetch(http: &reqwest::Client, target: &ScrapeTarget) -> anyhow::Result<
     anyhow::ensure!(
         resp.content_length()
             .is_none_or(|n| n <= MAX_SCRAPE_BODY_BYTES as u64),
-        "metrics page is larger than the {MAX_SCRAPE_BODY_BYTES}-byte limit",
+        "metrics page is larger than the {} MiB limit",
+        MAX_SCRAPE_BODY_BYTES >> 20
     );
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
         anyhow::ensure!(
             body.len() + chunk.len() <= MAX_SCRAPE_BODY_BYTES,
-            "metrics page is larger than the {MAX_SCRAPE_BODY_BYTES}-byte limit"
+            "metrics page is larger than the {} MiB limit",
+            MAX_SCRAPE_BODY_BYTES >> 20
         );
         body.extend_from_slice(&chunk);
     }
@@ -463,7 +581,7 @@ mod tests {
     }
 
     /// Serve `page` to one request and scrape it.
-    async fn scrape_page(page: String) -> ScrapeResult {
+    async fn scrape_page(page: String, stats: &ScrapeStats) -> ScrapeResult {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/metrics", listener.local_addr().unwrap());
@@ -483,7 +601,7 @@ mod tests {
             labels: tlabels(),
             ..ScrapeTarget::default()
         });
-        let result = scrape_once(&reqwest::Client::new(), &target, 1).await;
+        let result = scrape_once(&reqwest::Client::new(), &target, 1, stats).await;
         server.await.unwrap();
         result
     }
@@ -495,14 +613,70 @@ mod tests {
         let samples = MAX_SCRAPE_BODY_BYTES / line.len();
         let mut page = line.repeat(samples);
         page.push_str(&"\n".repeat(MAX_SCRAPE_BODY_BYTES - page.len()));
-        let result = scrape_page(page.clone()).await;
+        let stats = ScrapeStats::default();
+        let result = scrape_page(page.clone(), &stats).await;
         assert_eq!(result.samples().count(), samples + 2);
 
         page.push('\n');
-        let got: Vec<_> = scrape_page(page).await.samples().collect();
+        let got: Vec<_> = scrape_page(page, &stats).await.samples().collect();
         assert_eq!(got.len(), 2);
         assert_eq!(label(&got[0].0, "__name__"), Some("up"));
         assert_eq!(got[0].1.value, 0.0);
+
+        let report = stats.snapshot();
+        assert_eq!(
+            (&report["succeeded"], &report["failed"]),
+            (&1.into(), &1.into())
+        );
+        assert_eq!(
+            report["failing"][0]["reason"],
+            "metrics page is larger than the 8 MiB limit"
+        );
+    }
+
+    #[test]
+    fn a_target_is_reported_failing_until_it_recovers_or_goes_away() {
+        let stats = ScrapeStats::default();
+        assert_eq!(stats.snapshot()["failing_targets"], 0);
+        assert!(stats.snapshot()["last_skipped_unix_ms"].is_null());
+
+        stats.failed("http://a/metrics", "refused");
+        stats.failed("http://a/metrics", "timed out");
+        stats.failed("http://b/metrics", "refused");
+        stats.skipped();
+        let report = stats.snapshot();
+        assert_eq!(report["failed"], 3);
+        assert_eq!(report["skipped"], 1);
+        assert!(report["last_skipped_unix_ms"].is_u64());
+        assert_eq!(report["failing_targets"], 2);
+        assert_eq!(report["failing"][0]["target"], "http://a/metrics");
+        assert_eq!(report["failing"][0]["reason"], "timed out");
+        assert_eq!(report["failing"][0]["failures"], 2);
+
+        stats.succeeded("http://a/metrics");
+        assert_eq!(stats.snapshot()["failing"][0]["target"], "http://b/metrics");
+        stats.retain_targets(|url| url != "http://b/metrics");
+        assert_eq!(stats.snapshot()["failing_targets"], 0);
+    }
+
+    #[test]
+    fn a_failure_report_is_bounded_and_carries_no_credentials() {
+        let stats = ScrapeStats::default();
+        for i in 0..500 {
+            let url = format!("http://user:hunter2@host-{i}/metrics?token=hunter2");
+            stats.failed(&url, &"é".repeat(5_000));
+        }
+        let report = stats.snapshot();
+        assert_eq!(report["failing_targets"], 500);
+        assert_eq!(
+            report["failing"].as_array().unwrap().len(),
+            MAX_REPORTED_FAILURES
+        );
+        assert_eq!(report["failing"][0]["target"], "http://host-0/metrics");
+        let text = report.to_string();
+        assert!(!text.contains("hunter2"));
+        // The ingest server ignores a whole status report over 64 KiB.
+        assert!(text.len() < 32 * 1024, "{} bytes", text.len());
     }
 
     #[test]

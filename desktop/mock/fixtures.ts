@@ -479,8 +479,27 @@ export function buildSeedFleet(nowMs = Date.now()): FleetInstance[] {
       uptime_secs: 86_400 * 7,
       rss_kib: 64_512,
       data: {
-        files_tailed: 14,
-        scrapes_ok: 8_412,
+        metric_samples: 9_412_006,
+        log_records: 812_440,
+        metric_queue_depth: 0,
+        metric_queue_capacity: 2,
+        reconnect_attempts: 1,
+        reconnect_successes: 1,
+        scrape: {
+          succeeded: 8_412,
+          failed: 40,
+          skipped: 0,
+          last_skipped_unix_ms: null,
+          failing_targets: 1,
+          failing: [
+            {
+              target: "https://10.0.0.21:10250/metrics",
+              reason: "metrics page is larger than the 8 MiB limit",
+              since_unix_ms: nowMs - 602_500,
+              failures: 40,
+            },
+          ],
+        },
       },
     },
   ];

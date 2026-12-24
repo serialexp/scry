@@ -12,7 +12,7 @@ import {
   state,
 } from "../store";
 import type { FleetInstance } from "../protocol/client";
-import { fleetFields } from "./fleetFields";
+import { fleetFields, fleetProblems } from "./fleetFields";
 
 const POLL_MS = 5_000;
 
@@ -38,6 +38,7 @@ export function fleetVersion(instance: FleetInstance): string {
 
 const FleetCard: Component<{ instance: FleetInstance }> = (props) => {
   const fields = createMemo(() => fleetFields(props.instance));
+  const problems = createMemo(() => fleetProblems(props.instance));
   const age = createMemo(() => Math.max(0, Date.now() - props.instance.now_unix_ms));
 
   return (
@@ -52,6 +53,13 @@ const FleetCard: Component<{ instance: FleetInstance }> = (props) => {
         </span>
       </header>
       <div class="fleet-address">{props.instance.addr || "No advertised address"}</div>
+      <Show when={problems().length > 0}>
+        <ul class="fleet-problems" aria-label="Problems">
+          <For each={problems()}>{(problem) => (
+            <li><strong>{problem.title}</strong><span>{problem.detail}</span></li>
+          )}</For>
+        </ul>
+      </Show>
       <dl class="fleet-basics">
         <div><dt>Version</dt><dd>{fleetVersion(props.instance)}</dd></div>
         <div><dt>Uptime</dt><dd>{formatDuration(props.instance.uptime_secs)}</dd></div>

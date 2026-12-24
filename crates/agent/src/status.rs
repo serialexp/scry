@@ -20,6 +20,7 @@ pub struct AgentRuntimeStats {
     pub reconnect_attempts: u64,
     pub reconnect_successes: u64,
     pub status_send_failures: u64,
+    pub malformed_metric_lines: u64,
     pub last_send_unix_ms: Option<u64>,
 }
 
@@ -42,6 +43,7 @@ impl Default for AgentRuntimeStats {
             reconnect_attempts: 0,
             reconnect_successes: 0,
             status_send_failures: 0,
+            malformed_metric_lines: 0,
             last_send_unix_ms: None,
         }
     }
@@ -62,6 +64,7 @@ pub struct SnapshotInputs<'a> {
     pub profile_pull_failures: u64,
     pub profile_backpressure_drops: u64,
     pub profile_targets: usize,
+    pub scrape: &'a super::scrape::ScrapeStats,
 }
 
 impl AgentRuntimeStats {
@@ -135,6 +138,8 @@ impl AgentRuntimeStats {
                 "reconnect_attempts": self.reconnect_attempts,
                 "reconnect_successes": self.reconnect_successes,
                 "status_send_failures": self.status_send_failures,
+                "malformed_metric_lines": self.malformed_metric_lines,
+                "scrape": inputs.scrape.snapshot(),
                 "last_send_unix_ms": self.last_send_unix_ms,
             }
         })
@@ -184,11 +189,13 @@ mod tests {
             profile_pull_failures: 2,
             profile_backpressure_drops: 1,
             profile_targets: 3,
+            scrape: &Default::default(),
         });
         assert_eq!(snapshot["instance_id"], "agent/worker-1");
         assert_eq!(snapshot["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(snapshot["data"]["metric_samples"], 12);
         assert_eq!(snapshot["data"]["metric_queue_depth"], 1);
         assert_eq!(snapshot["data"]["reconnect_attempts"], 2);
+        assert_eq!(snapshot["data"]["scrape"]["failing_targets"], 0);
     }
 }

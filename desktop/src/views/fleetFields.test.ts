@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { FleetInstance } from "../protocol/client";
 import { fleetVersion } from "./Fleet";
-import { fleetFields } from "./fleetFields";
+import { fleetFields, fleetProblems } from "./fleetFields";
 
 function instance(role: string, data: Record<string, unknown>): FleetInstance {
   return {
@@ -14,6 +14,46 @@ function instance(role: string, data: Record<string, unknown>): FleetInstance {
     data,
   };
 }
+
+describe("agent cards", () => {
+  function agent(scrape: Record<string, unknown>): FleetInstance {
+    return { ...instance("agent", { metric_samples: 1_200, metric_dropped: 7, scrape }), now_unix_ms: 10_000_000 };
+  }
+
+  it("shows scrape results and drops, and marks what an older agent doesn't report", () => {
+    const fields = new Map(fleetFields(agent({ succeeded: 90, failed: 4, skipped: 2, failing_targets: 1 })));
+    expect(fields.get("scrapes ok")).toBe("90");
+    expect(fields.get("scrapes failed")).toBe("4");
+    expect(fields.get("targets failing now")).toBe("1");
+    expect(fields.get("scrapes skipped (queue full)")).toBe("2");
+    expect(fields.get("metrics dropped by filter")).toBe("7");
+
+    const older = instance("agent", { metric_samples: 5 });
+    expect(new Map(fleetFields(older)).get("scrapes failed")).toBe("—");
+    expect(fleetProblems(older)).toEqual([]);
+  });
+
+  it("names each failing target with its reason and history", () => {
+    expect(fleetProblems(agent({
+      failing_targets: 3,
+      failing: [
+        { target: "https://node:10250/metrics", reason: "page too large", since_unix_ms: 9_400_000, failures: 40 },
+        { target: "http://pod/metrics", reason: "refused", since_unix_ms: 9_999_000, failures: 1 },
+      ],
+    }))).toEqual([
+      { title: "Not scraping https://node:10250/metrics", detail: "page too large (for 10.0m, 40 failed scrapes)" },
+      { title: "Not scraping http://pod/metrics", detail: "refused (for 1s, 1 failed scrape)" },
+      { title: "1 more target failing", detail: "See the agent's log for the reasons." },
+    ]);
+  });
+
+  it("reports skipped scrapes only while they are recent", () => {
+    const at = (last: number) => fleetProblems(agent({ skipped: 28, last_skipped_unix_ms: last, failing: [] }));
+    expect(at(9_940_000)[0]?.title).toBe("Skipping scrapes");
+    expect(at(9_940_000)[0]?.detail).toContain("28 scrapes skipped");
+    expect(at(9_000_000)).toEqual([]);
+  });
+});
 
 describe("fleetFields", () => {
   it("renders nested ingest compaction telemetry", () => {

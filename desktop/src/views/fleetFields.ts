@@ -373,7 +373,82 @@ function compactFields(data: Data): FleetField[] {
   ];
 }
 
+function agentFields(data: Data): FleetField[] {
+  const scrape = object(data.scrape);
+  const lastSkipped = number(scrape, "last_skipped_unix_ms");
+  const lastSend = number(data, "last_send_unix_ms");
+  const queue = (signal: string): string =>
+    `${count(number(data, `${signal}_queue_depth`))} / ${count(number(data, `${signal}_queue_capacity`))}`;
+  return [
+    ["metric samples sent", count(number(data, "metric_samples"))],
+    ["log records sent", count(number(data, "log_records"))],
+    ["profiles sent", count(number(data, "profile_blobs"))],
+    ["last send", lastSend === null ? "—" : new Date(lastSend).toLocaleString()],
+    ["scrapes ok", count(number(scrape, "succeeded"))],
+    ["scrapes failed", count(number(scrape, "failed"))],
+    ["targets failing now", count(number(scrape, "failing_targets"))],
+    ["malformed metric lines", count(number(data, "malformed_metric_lines"))],
+    ["scrapes skipped (queue full)", count(number(scrape, "skipped"))],
+    ["last skipped scrape", lastSkipped === null ? "—" : new Date(lastSkipped).toLocaleString()],
+    ["metrics dropped by filter", count(number(data, "metric_dropped"))],
+    ["logs dropped by filter", count(number(data, "log_dropped"))],
+    ["metric queue", queue("metric")],
+    ["log queue", queue("log")],
+    ["profile queue", queue("profile")],
+    ["profile targets", count(number(data, "profile_targets"))],
+    ["profile pull failures", count(number(data, "profile_pull_failures"))],
+    ["profiles dropped (queue full)", count(number(data, "profile_backpressure_drops"))],
+    ["reconnects", `${count(number(data, "reconnect_successes"))} / ${count(number(data, "reconnect_attempts"))} tries`],
+    ["status send failures", count(number(data, "status_send_failures"))],
+  ];
+}
+
+/** Something that is losing data right now, as opposed to a running total. */
+export interface FleetProblem {
+  readonly title: string;
+  readonly detail: string;
+}
+
+/** How long after the last skipped scrape it still counts as happening now. */
+const SKIP_PROBLEM_MS = 5 * 60_000;
+
+function plural(n: number, noun: string): string {
+  return `${count(n)} ${noun}${n === 1 ? "" : "s"}`;
+}
+
+export function fleetProblems(instance: FleetInstance): FleetProblem[] {
+  if (instance.role !== "agent") return [];
+  const scrape = object(instance.data.scrape);
+  const listed = Array.isArray(scrape.failing) ? scrape.failing : [];
+  const problems = listed.map((entry): FleetProblem => {
+    const failing = object(entry);
+    const since = number(failing, "since_unix_ms");
+    const failures = number(failing, "failures");
+    const history = [
+      since === null ? "" : `for ${duration(Math.max(0, instance.now_unix_ms - since) / 1000)}`,
+      failures === null ? "" : plural(failures, "failed scrape"),
+    ].filter(Boolean).join(", ");
+    return {
+      title: `Not scraping ${typeof failing.target === "string" ? failing.target : "a target"}`,
+      detail: `${typeof failing.reason === "string" ? failing.reason : "unknown reason"}${history && ` (${history})`}`,
+    };
+  });
+  const unlisted = (number(scrape, "failing_targets") ?? 0) - listed.length;
+  if (unlisted > 0) {
+    problems.push({ title: `${plural(unlisted, "more target")} failing`, detail: "See the agent's log for the reasons." });
+  }
+  const lastSkipped = number(scrape, "last_skipped_unix_ms");
+  if (lastSkipped !== null && instance.now_unix_ms - lastSkipped < SKIP_PROBLEM_MS) {
+    problems.push({
+      title: "Skipping scrapes",
+      detail: `The queue to the ingest server was full ${duration(Math.max(0, instance.now_unix_ms - lastSkipped) / 1000)} ago (${plural(number(scrape, "skipped") ?? 0, "scrape")} skipped since the agent started).`,
+    });
+  }
+  return problems;
+}
+
 export function fleetFields(instance: FleetInstance): FleetField[] {
+  if (instance.role === "agent") return agentFields(instance.data);
   if (instance.role === "ingest") return ingestFields(instance.data);
   if (instance.role === "query") return queryFields(instance.data);
   if (instance.role === "gateway") return gatewayFields(instance.data);

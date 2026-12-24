@@ -4,6 +4,9 @@
 //! pulls CPU pprof from explicitly opted-in pods, and ships all enabled signals
 //! over the native binschema wire to a scry ingest server.
 
+// The status report is one large `json!` object.
+#![recursion_limit = "256"]
+
 use scry_duration::parse_duration;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -194,6 +197,7 @@ pub async fn run(args: Args) -> Result<()> {
     let target_registry = discovery::new_target_registry();
     let profile_target_registry = discovery::new_profile_target_registry();
     let profile_stats = Arc::new(profile::ProfileStats::default());
+    let scrape_stats = Arc::new(scrape::ScrapeStats::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (log_tx, mut log_rx) = mpsc::channel::<RawLog>(LOG_QUEUE_CAPACITY);
     let (metrics_tx, mut metrics_rx) =
@@ -280,6 +284,7 @@ pub async fn run(args: Args) -> Result<()> {
             shutdown_rx.clone(),
             metric_pipeline.static_labels.clone(),
             metric_pipeline.label_map.clone(),
+            Arc::clone(&scrape_stats),
         ))
     } else {
         None
@@ -452,6 +457,7 @@ pub async fn run(args: Args) -> Result<()> {
                         profile_pull_failures: profile_stats.pull_failures.load(std::sync::atomic::Ordering::Relaxed),
                         profile_backpressure_drops: profile_stats.backpressure_drops.load(std::sync::atomic::Ordering::Relaxed),
                         profile_targets: profile_target_registry.read().await.len(),
+                        scrape: &scrape_stats,
                     }).to_string();
                     let sent = tokio::time::timeout(
                         INGEST_IO_TIMEOUT,
@@ -829,6 +835,7 @@ async fn ingest_metrics(
         pending.push(series, series_bytes, sample);
     }
     if samples.skipped() > 0 {
+        runtime_stats.malformed_metric_lines += samples.skipped();
         warn!(target = %result.target.url, skipped = samples.skipped(), "skipped malformed metric lines");
     }
     Ok(())
