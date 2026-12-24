@@ -13,6 +13,9 @@
 //!   that the caller may consume in arbitrary ways; the pool wants
 //!   to own the drain.
 //!
+//! Reads that stall can be sent again: see [`crate::hedge`]. For `get_opts`
+//! that covers the wait until the response starts, for ranges all of it.
+//!
 //! `ObjectStoreExt::get_range` lives on a separate extension trait
 //! (auto-implemented for any `ObjectStore`), so we can't override it
 //! through trait dispatch. That's fine for our purposes — the
@@ -37,6 +40,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -47,6 +51,7 @@ use object_store::{
     Result, OBJECT_STORE_COALESCE_DEFAULT,
 };
 
+use crate::hedge::Hedge;
 use crate::pool::{BufPool, PooledBuf};
 
 /// Wraps an `Arc<dyn ObjectStore>` and routes range fetches through
@@ -60,21 +65,29 @@ use crate::pool::{BufPool, PooledBuf};
 pub struct PooledStore {
     inner: Arc<dyn ObjectStore>,
     pool: BufPool,
+    hedge: Option<Hedge>,
 }
 
 impl PooledStore {
     /// Wrap `inner` with a fresh default-sized buffer pool.
     pub fn new(inner: Arc<dyn ObjectStore>) -> Self {
-        Self {
-            inner,
-            pool: BufPool::new(),
-        }
+        Self::with_pool(inner, BufPool::new())
     }
 
     /// Wrap `inner` with an externally-managed `pool`. Use this when
     /// you want several `PooledStore`s to share buffer memory.
     pub fn with_pool(inner: Arc<dyn ObjectStore>, pool: BufPool) -> Self {
-        Self { inner, pool }
+        Self {
+            inner,
+            pool,
+            hedge: None,
+        }
+    }
+
+    /// Send reads again that have no answer `after` some time, or never.
+    pub fn with_repeated_reads(mut self, after: Option<Duration>) -> Self {
+        self.hedge = after.map(Hedge::new);
+        self
     }
 
     /// Borrow the underlying pool — exposed for tests and metrics.
@@ -87,6 +100,15 @@ impl PooledStore {
     /// delegates everything except the read path).
     pub fn inner(&self) -> &Arc<dyn ObjectStore> {
         &self.inner
+    }
+
+    async fn fetch(&self, location: &Path, range: Range<u64>) -> Result<Bytes> {
+        let Some(hedge) = &self.hedge else {
+            return self.fetch_pooled(location, range).await;
+        };
+        let bytes = range.end.saturating_sub(range.start);
+        let attempt = || self.fetch_pooled(location, range.clone());
+        hedge.read(location, bytes, attempt).await
     }
 
     /// Single-range pool-aware fetch. Issues `get_opts` with the
@@ -167,7 +189,12 @@ impl ObjectStore for PooledStore {
         // would mean owning the drain, which `get_opts` doesn't.
         // The pool path runs inside our `get_range` / `get_ranges`
         // overrides instead.
-        self.inner.get_opts(location, options).await
+        let Some(hedge) = &self.hedge else {
+            return self.inner.get_opts(location, options).await;
+        };
+        // This holds no data yet when the response starts.
+        let attempt = || self.inner.get_opts(location, options.clone());
+        hedge.read(location, 0, attempt).await
     }
 
     // ── Reads: pool-aware ─────────────────────────────────────────
@@ -183,7 +210,7 @@ impl ObjectStore for PooledStore {
         // just for clarity + a single call site to mine in profiles.
         coalesce_ranges(
             ranges,
-            |range| self.fetch_pooled(location, range),
+            |range| self.fetch(location, range),
             OBJECT_STORE_COALESCE_DEFAULT,
         )
         .await
@@ -228,6 +255,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use object_store::{memory::InMemory, ObjectStoreExt, PutPayload};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Smoke test: PooledStore wrapping InMemory satisfies the
     /// ObjectStore contract end-to-end (put → get_ranges → contents).
@@ -352,6 +380,33 @@ mod tests {
         );
     }
 
+    /// Without repeats, these reads would never end.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_reads_are_sent_again() {
+        let inner = Arc::new(ChunkingStore::new(4));
+        let store =
+            PooledStore::new(inner.clone()).with_repeated_reads(Some(Duration::from_secs(1)));
+        let path = Path::from("k");
+        store
+            .put(&path, PutPayload::from_static(b"12345678"))
+            .await
+            .unwrap();
+
+        inner.stalls.store(1, Ordering::Relaxed);
+        let whole = store.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(whole.as_ref(), b"12345678");
+        assert_eq!(inner.reads.swap(0, Ordering::Relaxed), 2);
+
+        inner.stalls.store(2, Ordering::Relaxed);
+        let range = 2..8;
+        let part = store
+            .get_ranges(&path, std::slice::from_ref(&range))
+            .await
+            .unwrap();
+        assert_eq!(part[0].as_ref(), b"345678");
+        assert_eq!(inner.reads.load(Ordering::Relaxed), 3);
+    }
+
     // ── ChunkingStore: helper that forces multi-chunk responses ────
     //
     // InMemory always returns a single chunk, which is great for the
@@ -365,6 +420,9 @@ mod tests {
     struct ChunkingStore {
         inner: InMemory,
         chunk_size: usize,
+        /// How many of the next reads get no answer.
+        stalls: AtomicUsize,
+        reads: AtomicUsize,
     }
 
     impl ChunkingStore {
@@ -372,6 +430,8 @@ mod tests {
             Self {
                 inner: InMemory::new(),
                 chunk_size,
+                stalls: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
             }
         }
     }
@@ -403,6 +463,13 @@ mod tests {
             self.inner.put_multipart_opts(l, o).await
         }
         async fn get_opts(&self, l: &Path, o: GetOptions) -> Result<GetResult> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let stalls = self
+                .stalls
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+            if stalls.is_ok() {
+                std::future::pending::<()>().await;
+            }
             let mut r = self.inner.get_opts(l, o).await?;
             // Replace the payload stream with a chunked version.
             let bytes = std::mem::replace(

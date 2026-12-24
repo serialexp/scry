@@ -14,7 +14,8 @@
 //!   adapter, in case future code wants to wrap a non-S3 store too.
 //! - **Client tuning** ([`ObjStoreClientConfig`]): request/connect
 //!   timeouts and the retry budget, from `SCRY_OBJSTORE_*` env with the
-//!   `object_store` defaults preserved.
+//!   `object_store` defaults preserved, and when to repeat a stalled read
+//!   (see `hedge.rs`).
 //! - **File transfer** ([`upload_file`], [`download_to_file`]): stream a
 //!   large local file (a SQLite snapshot) to or from the bucket without
 //!   holding it in memory — multipart upload in [`transfer::UPLOAD_PART_BYTES`]
@@ -34,6 +35,7 @@
 //! 403), which is what the credentials' `s3:ListBucket` grant controls.
 
 pub mod conditional;
+mod hedge;
 pub mod manifest;
 mod pool;
 mod store;
@@ -91,8 +93,8 @@ pub struct ObjStoreConfig {
 ///
 /// The defaults are `object_store`'s own, which scry used implicitly before
 /// these became configurable: a 30 s per-request timeout, a 5 s connect
-/// timeout, and up to 10 retries within 180 s of the first attempt. Read from
-/// `SCRY_OBJSTORE_*` by [`ObjStoreClientConfig::from_env`].
+/// timeout, and up to 10 retries within 180 s of the first attempt. Repeating
+/// stalled reads is scry's addition. Read from `SCRY_OBJSTORE_*` by [`ObjStoreClientConfig::from_env`].
 ///
 /// These bound how long one logical operation can keep a caller waiting. They
 /// are not a correctness mechanism for lease-guarded commits; those bound
@@ -111,6 +113,10 @@ pub struct ObjStoreClientConfig {
     /// No retry starts later than this after the first attempt.
     /// `SCRY_OBJSTORE_RETRY_TIMEOUT_SECS`.
     pub retry_timeout: Duration,
+    /// Send a read again that has no answer after this long (and some more
+    /// for large reads), or never. `SCRY_OBJSTORE_REPEAT_READ_AFTER_MS`, where
+    /// 0 means never.
+    pub repeat_read_after: Option<Duration>,
 }
 
 impl Default for ObjStoreClientConfig {
@@ -120,14 +126,16 @@ impl Default for ObjStoreClientConfig {
             connect_timeout: Duration::from_secs(5),
             max_retries: 10,
             retry_timeout: Duration::from_secs(180),
+            repeat_read_after: Some(Duration::from_secs(1)),
         }
     }
 }
 
 impl ObjStoreClientConfig {
     /// Read the client policy from `SCRY_OBJSTORE_REQUEST_TIMEOUT_SECS`,
-    /// `SCRY_OBJSTORE_CONNECT_TIMEOUT_SECS`, `SCRY_OBJSTORE_MAX_RETRIES`, and
-    /// `SCRY_OBJSTORE_RETRY_TIMEOUT_SECS`, defaulting any that are unset.
+    /// `SCRY_OBJSTORE_CONNECT_TIMEOUT_SECS`, `SCRY_OBJSTORE_MAX_RETRIES`,
+    /// `SCRY_OBJSTORE_RETRY_TIMEOUT_SECS`, and
+    /// `SCRY_OBJSTORE_REPEAT_READ_AFTER_MS`, defaulting any that are unset.
     pub fn from_env() -> Result<Self> {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
@@ -149,7 +157,14 @@ impl ObjStoreClientConfig {
             }
             Ok(Duration::from_secs(secs))
         };
+        let repeat_after = parse(
+            "SCRY_OBJSTORE_REPEAT_READ_AFTER_MS",
+            defaults
+                .repeat_read_after
+                .map_or(0, |after| after.as_millis() as u64),
+        )?;
         Ok(Self {
+            repeat_read_after: (repeat_after > 0).then(|| Duration::from_millis(repeat_after)),
             request_timeout: positive_secs(
                 "SCRY_OBJSTORE_REQUEST_TIMEOUT_SECS",
                 defaults.request_timeout,
@@ -388,7 +403,8 @@ pub async fn open_with_pool_config(
     // page-zero cost that DWARF profiling pinned at ~30 % of query
     // wall on the smoke bucket. See `pool.rs` for the gory details.
     let pool = BufPool::with_config(pool_cfg);
-    let pooled = PooledStore::with_pool(Arc::new(s3), pool.clone());
+    let pooled = PooledStore::with_pool(Arc::new(s3), pool.clone())
+        .with_repeated_reads(cfg.client.repeat_read_after);
     Ok((Arc::new(pooled), pool))
 }
 
@@ -457,12 +473,16 @@ mod tests {
             ("SCRY_OBJSTORE_CONNECT_TIMEOUT_SECS", "2"),
             ("SCRY_OBJSTORE_MAX_RETRIES", "0"),
             ("SCRY_OBJSTORE_RETRY_TIMEOUT_SECS", "20"),
+            ("SCRY_OBJSTORE_REPEAT_READ_AFTER_MS", "250"),
         ])
         .unwrap();
         assert_eq!(cfg.request_timeout, Duration::from_secs(120));
         assert_eq!(cfg.connect_timeout, Duration::from_secs(2));
         assert_eq!(cfg.max_retries, 0, "0 disables retries");
         assert_eq!(cfg.retry_timeout, Duration::from_secs(20));
+        assert_eq!(cfg.repeat_read_after, Some(Duration::from_millis(250)));
+        let never = client_config(&[("SCRY_OBJSTORE_REPEAT_READ_AFTER_MS", "0")]).unwrap();
+        assert_eq!(never.repeat_read_after, None);
 
         // An empty value means unset, like the other SCRY_OBJSTORE_* vars.
         assert_eq!(

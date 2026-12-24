@@ -629,7 +629,7 @@ also set `SCRY_OBJSTORE_SESSION_TOKEN`.
 
 The object-store client's timeouts and retry budget are also configurable. Unset
 (or empty) variables keep the defaults shown, which are the `object_store`
-crate's own; every role that opens the bucket reads them.
+crate's own except for repeated reads; every role that opens the bucket reads them.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -637,6 +637,7 @@ crate's own; every role that opens the bucket reads them.
 | `SCRY_OBJSTORE_CONNECT_TIMEOUT_SECS` | `5` | TCP/TLS connect timeout. Minimum 1. |
 | `SCRY_OBJSTORE_MAX_RETRIES` | `10` | Retries of a failed request (5xx, 429, timeouts and connection errors); `0` disables retrying. |
 | `SCRY_OBJSTORE_RETRY_TIMEOUT_SECS` | `180` | Total time a request may spend retrying before its error is returned. Minimum 1. |
+| `SCRY_OBJSTORE_REPEAT_READ_AFTER_MS` | `1000` | A read without an answer after this long, plus 500 ms per MiB, is sent again, and the first answer counts (D-082). `0` never repeats reads. |
 
 Catalog snapshots (`_catalog/snapshot.sqlite`) are streamed in both directions:
 uploads use multipart parts of 8 MiB from the file on disk, and restores stream
