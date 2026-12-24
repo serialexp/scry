@@ -43,6 +43,12 @@
   without page reads. Profile it before changing anything.
 - Decoded batches are now the largest item in a merge estimate: 64 MiB for eight
   inputs, from a flat 4 MiB cap per batch, when real batches are far smaller.
+- scry-server still refuses the largest metrics merges on gothab with 0.27.0. The first
+  one (L1->L2, 2026-12-24) needed 321 MiB of a 256 MiB budget: input metas 45.8,
+  fingerprints 45.8, series types 22.9, runs 47.6, pages 61.8, batches 64.0, fixed
+  32.0. Charging real batch sizes (above) may be enough for that one; bigger blocks
+  need the series lists (114 MiB here) streamed instead of held for every input.
+  The 2 GiB pod limit is deliberate, so do not raise it.
 
 ## Agent scraping follow-ups (found 2026-12-22)
 
