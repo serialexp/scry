@@ -35,22 +35,17 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{DFSchema, Result as DfResult, ScalarValue};
-use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::memory::DataSourceExec;
-use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+use datafusion::common::{Result as DfResult, ScalarValue};
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{col, Expr, TableProviderFilterPushDown, TableType};
-use datafusion::physical_expr::expressions::lit as physical_lit;
-use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::ExecutionPlan;
 use object_store::ObjectStore;
-use scry_block::{block_path, TracesBlockBuilder};
+use scry_block::TracesBlockBuilder;
 use scry_catalog::{Catalog, CatalogEntry};
 
 use crate::postings_cache::PostingsCache;
+use crate::scan::{scan_blocks, time_filters, union, BlockScan};
 use crate::table::{object_store_url_for, time_overlaps};
 use crate::Query;
 
@@ -103,8 +98,7 @@ pub struct TracesBlockEntry {
 
 /// `TableProvider` for the traces signal. One instance per call to
 /// [`register_traces_table`] — carries a snapshot of catalog rows plus
-/// the resolved matcher/trace-id/time predicate inputs, so `scan()`
-/// stays pure CPU.
+/// the resolved matcher/trace-id/time predicate inputs.
 pub struct TracesTable {
     schema: SchemaRef,
     object_store_url: ObjectStoreUrl,
@@ -179,89 +173,44 @@ impl TableProvider for TracesTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        // ── Per-block plan emission ────────────────────────────────
-        //
-        // Same structural shape as `LogsTable::scan`, minus the
-        // fingerprint predicate (traces have no postings). We push:
-        //   * any DataFusion-supplied `filters` (e.g. from --sql),
-        //   * promoted-column equality (service_name etc.),
-        //   * an optional `trace_id` equality on the sorted
-        //     FixedSizeBinary(16) column — row-group min/max prunes,
-        //   * the time bounds over `start_unix_nano`.
-        let df_schema = DFSchema::try_from(self.schema())?;
-
-        let make_branch = |file_path: String, file_size: u64| -> DfResult<Arc<dyn ExecutionPlan>> {
-            let mut block_filters: Vec<Expr> = filters.to_vec();
-
-            for (column, value) in &self.promoted {
-                block_filters.push(
-                    col(*column).eq(Expr::Literal(ScalarValue::Utf8(Some(value.clone())), None)),
-                );
-            }
-
-            if let Some(id) = self.trace_id {
-                block_filters.push(col("trace_id").eq(Expr::Literal(
-                    ScalarValue::FixedSizeBinary(16, Some(id.to_vec())),
-                    None,
-                )));
-            }
-
-            if let Some(min) = self.ts_min {
-                block_filters.push(
-                    col("start_unix_nano")
-                        .gt_eq(Expr::Literal(ScalarValue::UInt64(Some(min)), None)),
-                );
-            }
-            if let Some(max) = self.ts_max {
-                block_filters.push(
-                    col("start_unix_nano")
-                        .lt_eq(Expr::Literal(ScalarValue::UInt64(Some(max)), None)),
-                );
-            }
-
-            let predicate = conjunction(block_filters)
-                .map(|p| state.create_physical_expr(p, &df_schema))
-                .transpose()?
-                .unwrap_or_else(|| physical_lit(true));
-
-            let source = Arc::new(
-                ParquetSource::new(self.schema())
-                    .with_predicate(predicate)
-                    .with_pushdown_filters(true),
-            );
-            let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
-                .with_projection_indices(projection.cloned())?
-                .with_limit(limit)
-                .with_file(PartitionedFile::new(file_path, file_size));
-
-            Ok(DataSourceExec::from_data_source(builder.build()))
-        };
-
-        if self.blocks.is_empty() {
-            // No overlapping blocks. Emit a single empty
-            // `DataSourceExec` so `SELECT count(*) FROM traces`
-            // returns 0 cleanly. Mirrors metrics/logs behaviour.
-            let source = Arc::new(ParquetSource::new(self.schema()).with_pushdown_filters(true));
-            let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
-                .with_projection_indices(projection.cloned())?
-                .with_limit(limit);
-            return Ok(DataSourceExec::from_data_source(builder.build()));
-        }
-
-        let mut branches: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
-            let meta = &block.entry.meta;
-            let path = block_path(
-                &meta.signal,
-                meta.ts_min_unix_nano,
-                meta.writer_id,
-                meta.uuid,
-                "parquet",
-            );
-            branches.push(make_branch(path, meta.byte_size)?);
-        }
-
-        UnionExec::try_new(branches)
+        // One scan per block, as in `LogsTable::scan`, minus the fingerprints
+        // (traces have no postings). What makes blocks and pages skippable is
+        // the `trace_id`, which blocks are sorted by, and the time bounds.
+        let equal = |column: &str, value| col(column).eq(Expr::Literal(value, None));
+        let promoted = self
+            .promoted
+            .iter()
+            .map(|(column, value)| equal(column, ScalarValue::Utf8(Some(value.clone()))));
+        let trace_id = self.trace_id.map(|id| {
+            equal(
+                "trace_id",
+                ScalarValue::FixedSizeBinary(16, Some(id.to_vec())),
+            )
+        });
+        let filters: Vec<Expr> = filters
+            .iter()
+            .cloned()
+            .chain(promoted)
+            .chain(trace_id)
+            .chain(time_filters("start_unix_nano", self.ts_min, self.ts_max))
+            .collect();
+        let scans = self
+            .blocks
+            .iter()
+            .map(|block| BlockScan {
+                meta: &block.entry.meta,
+                schema: self.schema(),
+                fingerprints: None,
+                filters: filters.clone(),
+                projection: projection.cloned(),
+            })
+            .collect();
+        let branches = scan_blocks(state, &self.object_store_url, limit, scans).await?;
+        union(
+            branches.into_iter().flatten().collect(),
+            &self.schema,
+            projection,
+        )
     }
 
     fn supports_filters_pushdown(

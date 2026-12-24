@@ -180,6 +180,10 @@ work is tracked below.
       multiple of one allocation (20 x 18.1 MB, 5 x 75.4 MB). Likely TopK counts
       the whole aggregate output again for every slice it keeps; confirm, then
       compact the batches or bound the aggregate output.
+- [ ] Keep `PostingsCache` and `BloomCache` in the generic `ByteLru` that the
+      footer cache uses, instead of three versions of the same LRU.
+- [ ] Count the row groups of blocks that planning leaves out as pruned. They
+      are in no plan, so `QueryStats` and `scan_complete` miss them.
 - [ ] Shrink decoded postings. A production metrics index takes ~4 MB decoded
       against ~1 MB stored, nearly all of it 8-byte fingerprints repeated once
       per label, so queryd's 128 MiB cache holds ~33 blocks and a 7-day query

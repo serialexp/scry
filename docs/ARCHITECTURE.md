@@ -1214,17 +1214,18 @@ that's "all of them, easily."
 
 ### Implementation
 
-We provide a `ParquetMetadataCache` to `parquet-rs` keyed on
-`(bucket, path, etag)`. The ETag pin is belt-and-braces — block object paths
-are UUID-addressed and immutable, so a stale entry should be impossible by
-construction, but matching on ETag means a
-hypothetical overwrite would miss naturally rather than serve wrong
-metadata.
+Queryd keeps layers 2 and 3 in one `FooterCache` (D-081), keyed on the block's
+UUID: block objects are immutable, so an entry cannot go stale. Page indexes are
+kept per row group, and only for row groups that queries look into. Struct
+columns are left out of both unless a query reads them, because they are most of
+a metrics footer and charts never touch them.
 
-Eviction: LRU bounded by total bytes (not entry count), with explicit
-eviction when retention or compaction deletes a block in this process.
-Other processes' deletions are observed via catalog updates (see
-[Synchronisation](#synchronisation)) and trigger eviction the same way.
+Eviction is LRU, bounded by bytes. Deleted blocks are not evicted explicitly: no
+query plans them any more, so they drop off the end.
+
+While planning, a query uses these layers to choose row groups and pages, and
+leaves out blocks in which nothing matches. The scan then fetches what it needs
+from a row group in one round of requests. See `crates/query/src/scan.rs`.
 
 ## Compaction
 

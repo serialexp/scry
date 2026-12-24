@@ -566,22 +566,20 @@ async fn run_metadata(
     // !Sync). A cheap wrapper unifies the two callers.
     let catalog = std::sync::Mutex::new(catalog);
     let postings = crate::PostingsCache::with_budget_bytes(crate::DEFAULT_POSTINGS_CACHE_BYTES);
-    let runtime_env = Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default());
 
     let items = if let Some(name) = args.label_values.as_deref() {
         crate::metadata::collect_label_values(
             &catalog,
             store,
             &postings,
-            runtime_env,
+            SessionContext::new(),
             signal,
             name,
             q,
         )
         .await
     } else {
-        crate::metadata::collect_label_names(&catalog, store, &postings, runtime_env, signal, q)
-            .await
+        crate::metadata::collect_label_names(&catalog, store, &postings, signal, q).await
     };
 
     let items = items.map_err(|(code, msg)| {

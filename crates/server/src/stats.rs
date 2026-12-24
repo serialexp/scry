@@ -33,7 +33,9 @@ use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use scry_proto::constants::Signal;
 
 use crate::catalog_gauge::CatalogGauge;
-use scry_query::{BloomCache, LabelMetadataCoordinator, PostingsCache, QueryResultCache};
+use scry_query::{
+    BloomCache, FooterCache, LabelMetadataCoordinator, PostingsCache, QueryResultCache,
+};
 #[cfg(test)]
 use scry_query::{BloomCacheConfig, PostingsCacheConfig};
 use tokio::sync::watch;
@@ -1081,6 +1083,7 @@ pub struct QueryMetrics {
     postings_cache: Arc<PostingsCache>,
     label_metadata: Arc<LabelMetadataCoordinator>,
     bloom_cache: Arc<BloomCache>,
+    footer_cache: Arc<FooterCache>,
     result_cache: Arc<QueryResultCache>,
     memory_pool: Arc<GreedyMemoryPool>,
     /// Sampled catalog size and trend.
@@ -1107,6 +1110,7 @@ impl QueryMetrics {
         postings_cache: Arc<PostingsCache>,
         label_metadata: Arc<LabelMetadataCoordinator>,
         bloom_cache: Arc<BloomCache>,
+        footer_cache: Arc<FooterCache>,
         result_cache: Arc<QueryResultCache>,
         memory_pool: Arc<GreedyMemoryPool>,
         catalog_gauge: Arc<CatalogGauge>,
@@ -1152,6 +1156,7 @@ impl QueryMetrics {
             postings_cache,
             label_metadata,
             bloom_cache,
+            footer_cache,
             result_cache,
             memory_pool,
             catalog_gauge,
@@ -1321,6 +1326,7 @@ impl QueryMetrics {
         let labels = self.label_metadata.stats();
         let label_config = self.label_metadata.config();
         let b = self.bloom_cache.stats();
+        let f = self.footer_cache.stats();
         let r = self.result_cache.stats();
         // Catalog: read the sampled gauge. This used to be three full scans of
         // the `blocks` table taken under the shared catalog mutex on *every*
@@ -1409,6 +1415,10 @@ impl QueryMetrics {
             "bloom_cache": {
                 "hits": b.hits, "misses": b.misses, "evictions": b.evictions,
                 "entries": b.entries, "bytes_in": b.bytes_in, "budget_bytes": b.budget_bytes,
+            },
+            "footer_cache": {
+                "hits": f.hits, "misses": f.misses,
+                "entries": f.entries, "bytes_in": f.bytes_in, "budget_bytes": f.budget_bytes,
             },
             "result_cache": {
                 "hits": r.hits, "misses": r.misses, "inserts": r.inserts, "evictions": r.evictions,
@@ -1784,6 +1794,7 @@ mod tests {
                     budget_bytes: 1024,
                     max_concurrent_fills: 1,
                 })),
+                Arc::default(),
                 Arc::new(QueryResultCache::with_budget_bytes(1024)),
                 memory_pool,
                 gauge,

@@ -4351,3 +4351,30 @@ bounded (100 open), which suits something people create by hand.
 An unreadable object silences nothing: an unwanted notification is better than a missing
 one. Silences have no actor and no label matching, because neither browser identities
 nor browser-editable labels exist yet.
+
+## D-081: Queryd caches footers and fetches a row group in one round of requests
+
+**Date:** 2026-12-24
+**Status:** accepted; implemented in `scry-query` (`footer_cache.rs`, `scan.rs`).
+Implements layers 2 and 3 of D-011.
+
+An object-store request takes 100–180 ms in production, whatever its size, so a scan
+takes as long as the number of requests it makes one after another. DataFusion's
+Parquet reader made three per block for its footer and page index, on every query,
+and then up to four per row group: it reads the columns of each filter before it knows
+which other columns to read. It also prunes by at most 20 listed values, and a metric
+often has more series than that.
+
+Queries now choose row groups and pages while planning, with cached footers and the
+exact set of wanted fingerprints. The scan is told what to read, and reads the columns
+of a row group, and of small row groups after it, together. Filters still run in the
+reader, so this trades some bytes that a filter would have saved for round trips. The
+trade is limited to 4 MiB: of a larger row group, the columns that filters use are
+read first, and the others once it is known which of their pages are needed.
+
+The footer cache has a budget of its own (`--footer-cache-bytes`, 64 MiB) and is given
+up under memory pressure like the other caches. Read-ahead is reserved from the
+query's memory pool, and a scan has at most 16 blocks open at a time.
+
+A block that compaction has removed is now usually noticed while planning, where the
+query is planned again unseen. After that a client still gets `ResponseSuperseded`.

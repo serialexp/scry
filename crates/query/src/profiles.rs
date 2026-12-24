@@ -37,22 +37,17 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{DFSchema, Result as DfResult, ScalarValue};
-use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::memory::DataSourceExec;
-use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+use datafusion::common::Result as DfResult;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{col, Expr, TableProviderFilterPushDown, TableType};
-use datafusion::physical_expr::expressions::lit as physical_lit;
-use datafusion::physical_plan::union::UnionExec;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use object_store::ObjectStore;
-use scry_block::{block_path, ProfilesBlockBuilder};
+use scry_block::ProfilesBlockBuilder;
 use scry_catalog::{Catalog, CatalogEntry};
 
 use crate::postings_cache::PostingsCache;
+use crate::scan::{scan_blocks, time_filters, union, BlockScan};
 use crate::table::{object_store_url_for, time_overlaps};
 use crate::Query;
 
@@ -78,7 +73,7 @@ pub struct ProfilesBlockEntry {
 
 /// `TableProvider` for the profiles signal. One instance per call to
 /// [`register_profiles_table`] — carries a snapshot of catalog rows
-/// plus the query's time bounds, so `scan()` stays pure CPU.
+/// plus the query's time bounds.
 pub struct ProfilesTable {
     schema: SchemaRef,
     object_store_url: ObjectStoreUrl,
@@ -143,71 +138,30 @@ impl TableProvider for ProfilesTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        // ── Per-block plan emission ────────────────────────────────
-        //
-        // Same structural shape as `TracesTable::scan`, minus the
-        // promoted-column / trace-id predicates (profiles have none at
-        // v0.6). We push DataFusion-supplied `filters` (from --sql) and
-        // the time bounds over `ts_unix_nano`.
-        let df_schema = DFSchema::try_from(self.schema())?;
-
-        let make_branch = |file_path: String, file_size: u64| -> DfResult<Arc<dyn ExecutionPlan>> {
-            let mut block_filters: Vec<Expr> = filters.to_vec();
-
-            if let Some(min) = self.ts_min {
-                block_filters.push(
-                    col("ts_unix_nano").gt_eq(Expr::Literal(ScalarValue::UInt64(Some(min)), None)),
-                );
-            }
-            if let Some(max) = self.ts_max {
-                block_filters.push(
-                    col("ts_unix_nano").lt_eq(Expr::Literal(ScalarValue::UInt64(Some(max)), None)),
-                );
-            }
-
-            let predicate = conjunction(block_filters)
-                .map(|p| state.create_physical_expr(p, &df_schema))
-                .transpose()?
-                .unwrap_or_else(|| physical_lit(true));
-
-            let source = Arc::new(
-                ParquetSource::new(self.schema())
-                    .with_predicate(predicate)
-                    .with_pushdown_filters(true),
-            );
-            let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
-                .with_projection_indices(projection.cloned())?
-                .with_limit(limit)
-                .with_file(PartitionedFile::new(file_path, file_size));
-
-            Ok(DataSourceExec::from_data_source(builder.build()))
-        };
-
-        if self.blocks.is_empty() {
-            // No overlapping blocks. Emit a single empty
-            // `DataSourceExec` so `SELECT count(*) FROM profiles`
-            // returns 0 cleanly. Mirrors metrics/logs/traces behaviour.
-            let source = Arc::new(ParquetSource::new(self.schema()).with_pushdown_filters(true));
-            let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
-                .with_projection_indices(projection.cloned())?
-                .with_limit(limit);
-            return Ok(DataSourceExec::from_data_source(builder.build()));
-        }
-
-        let mut branches: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
-            let meta = &block.entry.meta;
-            let path = block_path(
-                &meta.signal,
-                meta.ts_min_unix_nano,
-                meta.writer_id,
-                meta.uuid,
-                "parquet",
-            );
-            branches.push(make_branch(path, meta.byte_size)?);
-        }
-
-        UnionExec::try_new(branches)
+        // One scan per block, as in `TracesTable::scan`. Only the time bounds
+        // and DataFusion's own filters (from `--sql`) can skip anything.
+        let filters: Vec<Expr> = filters
+            .iter()
+            .cloned()
+            .chain(time_filters("ts_unix_nano", self.ts_min, self.ts_max))
+            .collect();
+        let scans = self
+            .blocks
+            .iter()
+            .map(|block| BlockScan {
+                meta: &block.entry.meta,
+                schema: self.schema(),
+                fingerprints: None,
+                filters: filters.clone(),
+                projection: projection.cloned(),
+            })
+            .collect();
+        let branches = scan_blocks(state, &self.object_store_url, limit, scans).await?;
+        union(
+            branches.into_iter().flatten().collect(),
+            &self.schema,
+            projection,
+        )
     }
 
     fn supports_filters_pushdown(

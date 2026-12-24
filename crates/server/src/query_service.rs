@@ -84,9 +84,10 @@ use scry_query::{
     },
     register_metrics_table_from_candidates,
     traces::{list_traces_candidates, register_traces_table_from_candidates, TRACES_TABLE_NAME},
-    BloomCache, BloomCacheStats, EvictOnNotFound, LabelMetadataConfig, LabelMetadataCoordinator,
-    LabelMetadataStats, PostingsCache, PostingsCacheStats, Query, QueryRequest, QueryResultCache,
-    QueryResultCacheStats, METRICS_TABLE_NAME,
+    BloomCache, BloomCacheStats, EvictOnNotFound, FooterCache, FooterCacheStats,
+    LabelMetadataConfig, LabelMetadataCoordinator, LabelMetadataStats, PostingsCache,
+    PostingsCacheStats, Query, QueryRequest, QueryResultCache, QueryResultCacheStats,
+    METRICS_TABLE_NAME,
 };
 use scry_storage_layout::is_reserved_control_prefix;
 
@@ -176,13 +177,14 @@ struct RepairSlot {
     cell: OnceCell<Arc<PartitionRepair>>,
 }
 
-/// Per-query start snapshots of the two sidecar caches, bundled so the
+/// Per-query start snapshots of the caches, bundled so the
 /// many `emit_scan_complete` call sites can pass one `cache_start` value
-/// by name. Both inner stats types are `Copy`.
+/// by name. The inner stats types are `Copy`.
 #[derive(Debug, Clone, Copy)]
 struct CacheStarts {
     postings: PostingsCacheStats,
     bloom: BloomCacheStats,
+    footer: FooterCacheStats,
     result: QueryResultCacheStats,
 }
 
@@ -221,7 +223,8 @@ struct PhaseTimers {
     cache_lookup: Duration,
     /// Registering the signal's table — where sidecar GETs happen.
     register: Duration,
-    /// Logical planning through `create_physical_plan` + `execute_stream`.
+    /// Logical planning through `create_physical_plan` + `execute_stream`,
+    /// which reads the footers and page indexes that are not cached.
     plan: Duration,
     /// Awaiting batches from the DataFusion stream.
     execute: Duration,
@@ -283,6 +286,9 @@ pub struct QueryService {
     /// budget (blooms are ~2% of body size) so cheap blooms aren't
     /// evicted by larger postings. Only the logs signal consults it.
     bloom_cache: Arc<BloomCache>,
+    /// Footers and page indexes of the data files. Every request's
+    /// `SessionContext` carries it, and the tables find it there.
+    footer_cache: Arc<FooterCache>,
     /// Shared DataFusion runtime env. Every per-request
     /// `SessionContext` is constructed with `new_with_config_rt(...,
     /// runtime_env.clone())`, which is the only way DataFusion
@@ -378,6 +384,7 @@ impl QueryService {
             postings_cache,
             label_metadata: Arc::new(LabelMetadataCoordinator::default()),
             bloom_cache,
+            footer_cache: Arc::default(),
             runtime_env,
             memory_pool,
             result_cache,
@@ -401,6 +408,13 @@ impl QueryService {
             last_dashboard_sync: Mutex::new(None),
             node_id: String::new(),
         }
+    }
+
+    /// Use `cache` for the footers and page indexes of data files, instead of
+    /// one of the default size.
+    pub fn with_footer_cache(mut self, cache: Arc<FooterCache>) -> Self {
+        self.footer_cache = cache;
+        self
     }
 
     /// Configure the process-wide label suggestion cache (D-069).
@@ -670,6 +684,12 @@ impl QueryService {
             cache_manager: self.runtime_env.cache_manager.clone(),
             object_store_registry: Arc::new(DefaultObjectStoreRegistry::new()),
         })
+    }
+
+    /// A session for one attempt at a query.
+    fn session(&self) -> SessionContext {
+        let config = SessionConfig::new().with_extension(self.footer_cache.clone());
+        SessionContext::new_with_config_rt(config, self.attempt_runtime_env())
     }
 
     async fn acquire_query_admission(
@@ -1293,8 +1313,7 @@ impl QueryService {
         (u16, String),
     > {
         let mut timings = PlanTimings::default();
-        let ctx =
-            SessionContext::new_with_config_rt(SessionConfig::new(), self.attempt_runtime_env());
+        let ctx = self.session();
 
         // ── Register the signal's table (sidecar GETs happen here) ────
         let register_started = Instant::now();
@@ -1401,7 +1420,8 @@ impl QueryService {
             .map_err(|e| (QUERY_ERR_INTERNAL, format!("execute_stream: {e:#}")))?;
         // `execute_stream` only *starts* execution — the batches are pulled by
         // the caller's streaming loop and land in `PhaseTimers::execute`. So
-        // this covers planning proper, not the scan.
+        // this covers planning, with the footer and page index GETs it takes,
+        // but no reading of data.
         timings.plan = plan_started.elapsed();
         Ok((stream, physical, timings))
     }
@@ -2308,7 +2328,6 @@ impl QueryService {
                         &self.catalog,
                         evict.clone(),
                         self.postings_cache.as_ref(),
-                        self.attempt_runtime_env(),
                         signal,
                         q,
                     )
@@ -2459,7 +2478,7 @@ impl QueryService {
                         &self.catalog,
                         evict.clone(),
                         self.postings_cache.as_ref(),
-                        self.attempt_runtime_env(),
+                        self.session(),
                         signal,
                         name,
                         q,
@@ -2515,6 +2534,7 @@ impl QueryService {
         let cache_start = CacheStarts {
             postings: self.postings_cache.stats(),
             bloom: self.bloom_cache.stats(),
+            footer: self.footer_cache.stats(),
             result: self.result_cache.stats(),
         };
         let t0 = Instant::now();
@@ -2578,8 +2598,9 @@ impl QueryService {
         // reads records the dead block's UUID; we delete those stale rows and
         // loop **once** — re-listing candidates (a different set → a different
         // cache key) — fully transparent, the client never saw a byte.
-        // (Traces/profiles resolve no sidecar at plan time, so their 404 only
-        // surfaces mid-scan, below.)
+        // (Planning reads the label index and footer of each block that has no
+        // cached one. A block that goes missing after that surfaces mid-scan,
+        // below.)
         let mut active_attempt = 0u32;
         let mut live_node_timings: Vec<LiveNodeTiming> = Vec::new();
         'attempt: loop {
@@ -3313,6 +3334,8 @@ impl QueryService {
         let cache_delta = cache_end.delta(cache_start.postings);
         let bloom_end = self.bloom_cache.stats();
         let bloom_delta = bloom_end.delta(cache_start.bloom);
+        let footer_end = self.footer_cache.stats();
+        let footer_delta = footer_end.delta(cache_start.footer);
         let result_end = self.result_cache.stats();
         let result_delta = result_end.delta(cache_start.result);
         let metrics = plan.and_then(collect_leaf_metrics);
@@ -3359,6 +3382,10 @@ impl QueryService {
             bloom_cache_fetch_errors_delta = bloom_delta.fetch_errors,
             bloom_cache_entries = bloom_end.entries,
             bloom_cache_bytes_in = bloom_end.bytes_in,
+            footer_cache_hits_delta = footer_delta.hits,
+            footer_cache_misses_delta = footer_delta.misses,
+            footer_cache_entries = footer_end.entries,
+            footer_cache_bytes_in = footer_end.bytes_in,
             result_cache_hits_delta = result_delta.hits,
             result_cache_misses_delta = result_delta.misses,
             result_cache_inserts_delta = result_delta.inserts,
@@ -3908,8 +3935,7 @@ fn summarise_metrics(metrics: &MetricsSet) -> (usize, usize, usize, usize) {
         }
         (0, 0)
     };
-    let (row_groups_pruned, _) = pruning("row_groups_pruned_statistics");
-    let (_, row_groups_matched) = pruning("row_groups_matched_statistics");
+    let (row_groups_pruned, row_groups_matched) = pruning("row_groups_pruned_statistics");
     let (files_pruned, _) = pruning("files_ranges_pruned_statistics");
     let bytes_scanned = agg
         .iter()

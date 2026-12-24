@@ -41,8 +41,6 @@ use tokio::sync::Semaphore;
 
 use arrow::array::StringArray;
 use datafusion::execution::context::SessionContext;
-use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::prelude::SessionConfig;
 use futures::{StreamExt, TryStreamExt};
 use object_store::{path::Path as ObjPath, ObjectStore, ObjectStoreExt};
 use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
@@ -480,13 +478,9 @@ pub async fn collect_label_names(
     catalog: &Mutex<Catalog>,
     store: Arc<dyn ObjectStore>,
     postings: &PostingsCache,
-    runtime_env: Arc<RuntimeEnv>,
     signal: Signal,
     q: &Query,
 ) -> Result<Vec<String>, MetaError> {
-    // runtime_env is only needed by the traces DISTINCT (values) path; names
-    // never run SQL. Kept in the signature so both collect_* share one shape.
-    let _ = runtime_env;
     match signal {
         Signal::Metrics | Signal::Logs => {
             let uuids = warm_label_cache(catalog, store, postings, signal, q).await?;
@@ -508,11 +502,12 @@ pub async fn collect_label_names(
 }
 
 /// Distinct, sorted values for one label name over a signal + optional window.
+/// `ctx` is a new session, for signals whose values take a query to find.
 pub async fn collect_label_values(
     catalog: &Mutex<Catalog>,
     store: Arc<dyn ObjectStore>,
     postings: &PostingsCache,
-    runtime_env: Arc<RuntimeEnv>,
+    ctx: SessionContext,
     signal: Signal,
     name: &str,
     q: &Query,
@@ -525,7 +520,7 @@ pub async fn collect_label_values(
                 .distinct_label_values(name, &uuids)
                 .map_err(|e| (QUERY_ERR_INTERNAL, format!("distinct_label_values: {e:#}")))
         }
-        Signal::Traces => trace_label_values(catalog, store, postings, runtime_env, name, q).await,
+        Signal::Traces => trace_label_values(catalog, store, postings, ctx, name, q).await,
         Signal::Profiles => Ok(Vec::new()),
         other => Err((
             QUERY_ERR_BAD_REQUEST,
@@ -633,7 +628,7 @@ async fn trace_label_values(
     catalog: &Mutex<Catalog>,
     store: Arc<dyn ObjectStore>,
     postings: &PostingsCache,
-    runtime_env: Arc<RuntimeEnv>,
+    ctx: SessionContext,
     name: &str,
     q: &Query,
 ) -> Result<Vec<String>, MetaError> {
@@ -648,7 +643,6 @@ async fn trace_label_values(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime_env);
     register_traces_table_from_candidates(&ctx, candidates, store, Some(postings), q)
         .await
         .map_err(|e| (QUERY_ERR_INTERNAL, format!("register traces table: {e:#}")))?;

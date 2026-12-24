@@ -50,8 +50,8 @@ use scry_catalog::Catalog;
 use scry_cluster::{apply_event, full_walk, poll_once};
 use scry_objstore::{open_with_pool_config, BufPool, BufPoolConfig, ObjStoreConfig};
 use scry_query::{
-    BloomCache, BloomCacheConfig, LabelMetadataConfig, LabelMetadataCoordinator, PostingsCache,
-    PostingsCacheConfig, QueryResultCache,
+    BloomCache, BloomCacheConfig, FooterCache, LabelMetadataConfig, LabelMetadataCoordinator,
+    PostingsCache, PostingsCacheConfig, QueryResultCache,
 };
 use scry_server::stats::QueryMemoryPressureStats;
 use scry_server::{
@@ -76,6 +76,7 @@ struct QueryMemoryReclaimer {
     result_cache: Arc<QueryResultCache>,
     postings_cache: Arc<PostingsCache>,
     bloom_cache: Arc<BloomCache>,
+    footer_cache: Arc<FooterCache>,
     label_metadata: Arc<LabelMetadataCoordinator>,
     pool: BufPool,
 }
@@ -91,18 +92,21 @@ impl MemoryReclaimer for QueryMemoryReclaimer {
             .bloom_cache
             .try_clear_loaded()
             .map_err(anyhow::Error::msg)?;
+        let footers = self.footer_cache.clear_loaded();
         let labels = self.label_metadata.clear();
         let buffers = self.pool.try_clear_idle().map_err(anyhow::Error::msg)?;
         let released_entries = result
             .entries
             .saturating_add(postings.entries)
             .saturating_add(bloom.entries)
+            .saturating_add(footers.entries)
             .saturating_add(labels.entries)
             .saturating_add(buffers.entries);
         let released_bytes = result
             .bytes
             .saturating_add(postings.bytes)
             .saturating_add(bloom.bytes)
+            .saturating_add(footers.bytes)
             .saturating_add(labels.bytes)
             .saturating_add(buffers.bytes);
 
@@ -258,6 +262,14 @@ pub struct Args {
     /// Maximum distinct body-bloom sidecars fetched/decoded concurrently.
     #[arg(long)]
     bloom_cache_max_fills: Option<usize>,
+
+    /// Byte budget for the footers and page indexes of data files, which say
+    /// where in a block the wanted rows are. Reading them takes up to three
+    /// object-store round trips per block. A metrics block takes about 100 KiB,
+    /// plus some 15 KiB per row group that queries look into. `0` keeps nothing
+    /// between queries.
+    #[arg(long, default_value_t = scry_query::DEFAULT_FOOTER_CACHE_BYTES)]
+    footer_cache_bytes: usize,
 
     /// Query-result cache byte budget (default 256 MiB; `0` disables).
     /// Caches the exact framed response bytes of *data* queries keyed by
@@ -746,6 +758,8 @@ pub async fn run(args: Args) -> Result<()> {
     }
     let bloom_cache = Arc::new(BloomCache::new(bloom_cache_cfg));
 
+    let footer_cache = Arc::new(FooterCache::with_budget_bytes(args.footer_cache_bytes));
+
     // Query-result cache: byte-budgeted LRU over exact framed response
     // bytes. `--query-cache-bytes 0` disables it entirely.
     let result_cache = Arc::new(QueryResultCache::with_budget_bytes(args.query_cache_bytes));
@@ -830,6 +844,7 @@ pub async fn run(args: Args) -> Result<()> {
             result_cache: result_cache.clone(),
             postings_cache: postings_cache.clone(),
             bloom_cache: bloom_cache.clone(),
+            footer_cache: footer_cache.clone(),
             label_metadata: label_metadata.clone(),
             pool: pool.clone(),
         });
@@ -855,6 +870,7 @@ pub async fn run(args: Args) -> Result<()> {
             postings_cache.clone(),
             label_metadata.clone(),
             bloom_cache.clone(),
+            footer_cache.clone(),
             result_cache.clone(),
             memory_pool.clone(),
             catalog_gauge,
@@ -908,6 +924,7 @@ pub async fn run(args: Args) -> Result<()> {
             result_cache.clone(),
             args.query_cache_entry_bytes,
         )
+        .with_footer_cache(footer_cache)
         .with_label_metadata_coordinator(label_metadata)
         .with_live_discovery(live_discovery)
         .with_fleet_source(fleet_source.clone())
@@ -970,6 +987,7 @@ pub async fn run(args: Args) -> Result<()> {
         postings_cache_max_fills    = cache_cfg.max_concurrent_fills,
         bloom_cache_budget_bytes    = bloom_cache_cfg.budget_bytes,
         bloom_cache_max_fills       = bloom_cache_cfg.max_concurrent_fills,
+        footer_cache_budget_bytes   = args.footer_cache_bytes,
         query_cache_budget_bytes    = result_cache.budget_bytes(),
         query_cache_entry_bytes     = args.query_cache_entry_bytes,
         query_memory_budget_bytes   = memory_budget_bytes,

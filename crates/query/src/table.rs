@@ -2,41 +2,22 @@
 //!
 //! Logically, the "metrics" table is the row-wise union of every
 //! metrics block currently in the catalog whose time range overlaps
-//! the query window. Each block contributes its
-//! `<block>.parquet` (schema `(series_fingerprint UInt64,
-//! ts_unix_nano UInt64, value Float64)`), and DataFusion's
-//! `ParquetSource` does the actual reading + row-group pruning + row
-//! filter pushdown.
+//! the query window. Each block contributes its `<block>.parquet`.
 //!
 //! Where this differs from a plain `ListingTable` of parquet files
 //! is the postings layer: each [`BlockEntry`] carries the
 //! pre-resolved fingerprint set derived from *its own* postings
-//! sidecar. That set becomes a `series_fingerprint IN (...)`
-//! predicate handed to a per-block `ParquetSource`, which combines
-//! with row-group min/max stats (sharp because blocks are sorted by
-//! `(fp, ts)`) to skip most row groups before any byte is read.
+//! sidecar. As blocks are sorted by `(fp, ts)`, that set says which
+//! row groups and pages of the block to read, and nearly all others
+//! are skipped.
 //!
-//! The postings resolution itself happens in `register_metrics_table`
-//! (see `lib.rs`) before this struct is built — `scan()` is planning
-//! and must not do I/O.
+//! The postings are resolved in `register_metrics_table` (see `lib.rs`)
+//! before this struct is built. `scan()` then plans one scan *per block*,
+//! which reads the footers it does not find in the
+//! [`crate::FooterCache`]: see [`crate::scan`].
 //!
-//! ## Per-block fingerprint pushdown (v0.3 step 4)
-//!
-//! `scan()` emits one [`datafusion::datasource::memory::DataSourceExec`]
-//! *per block*, each with its own narrow fingerprint predicate, and
-//! wraps them in a [`datafusion::physical_plan::union::UnionExec`].
-//! `UnionExec::try_new` collapses single-input plans automatically, so
-//! the 1-block case has no UnionExec overhead. The win versus the
-//! older union-of-fingerprint-sets shape: row groups in block A whose
-//! `[min_fp, max_fp]` overlapped a fingerprint that only existed in
-//! block B's postings used to survive row-group pruning; now each
-//! block's row-group pruning sees only its own fingerprint set.
-//! Correctness was already preserved by the row filter in both
-//! designs; this just sharpens pruning before any rows are decoded.
-//!
-//! Blocks whose postings resolved to the empty set are still dropped
-//! upstream — they never make it into `blocks` and so contribute no
-//! `DataSourceExec`.
+//! Blocks whose postings resolved to the empty set are dropped
+//! upstream: they never make it into `blocks`.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -44,25 +25,21 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{DFSchema, Result as DfResult, ScalarValue};
-use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::memory::DataSourceExec;
-use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+use datafusion::common::Result as DfResult;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{col, Expr, TableProviderFilterPushDown, TableType};
-use datafusion::physical_expr::expressions::{lit as physical_lit, Column};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::ExecutionPlan;
-use scry_block::{block_path, BlockMeta, MetricsBlockBuilder};
+use scry_block::{BlockMeta, MetricsBlockBuilder};
 use scry_catalog::CatalogEntry;
 
 use crate::label_enrich::{
     expr_references_labels, join_labels, labels_field, scan_columns, FpLabels,
 };
 use crate::metrics_normalize::{physical_schema as metrics_physical_schema, MetricsNormalizeExec};
+use crate::scan::{scan_blocks, time_filters, union, BlockScan};
 
 /// The Arrow schema of a metrics block's main parquet, as written by
 /// `crates/block/src/metrics.rs::MetricsBlockBuilder::main_schema`.
@@ -148,15 +125,15 @@ pub(crate) fn object_store_url_for(bucket: &str) -> DfResult<ObjectStoreUrl> {
 
 /// One catalog row plus its postings-resolved fingerprint set. The
 /// builder in `lib.rs` produces one of these per surviving block;
-/// `scan()` turns each into its own `DataSourceExec`.
+/// `scan()` turns each into a scan of its own.
 #[derive(Debug, Clone)]
 pub struct BlockEntry {
     /// Catalog row for this block. `entry.meta` carries the path
     /// pieces (`signal`, `ts_min_unix_nano`, `writer_id`, `uuid`) and
     /// `entry.meta.byte_size` for bounded range requests.
     pub entry: CatalogEntry,
-    /// Pre-resolved fingerprint set for *this block*. Sorted for
-    /// stable test output. `None` means "no label matchers were
+    /// Pre-resolved fingerprint set for *this block*, in ascending
+    /// order, which the scan relies on. `None` means "no label matchers were
     /// given — scan every fingerprint in this block". `Some(empty)`
     /// is avoided upstream (the builder drops blocks whose postings
     /// intersect to nothing before they ever reach here).
@@ -165,16 +142,13 @@ pub struct BlockEntry {
 
 /// `TableProvider` for the metrics signal. One instance per call to
 /// `register_metrics_table` — it carries a snapshot of the catalog
-/// rows plus their per-block resolved fingerprint sets, so `scan()`
-/// stays pure CPU.
+/// rows plus their per-block resolved fingerprint sets.
 pub struct MetricsTable {
     schema: SchemaRef,
     object_store_url: ObjectStoreUrl,
     /// Pre-narrowed by signal + time-overlap + postings (any block
     /// whose postings resolved to the empty set is already excluded
-    /// here). Each becomes one `DataSourceExec` in the scan plan,
-    /// unioned by `UnionExec::try_new` (which collapses the 1-input
-    /// case automatically).
+    /// here).
     blocks: Vec<BlockEntry>,
     ts_min: Option<u64>,
     ts_max: Option<u64>,
@@ -278,36 +252,11 @@ impl TableProvider for MetricsTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        // ── Per-block plan emission ───────────────────────────────
-        //
-        // We emit one `DataSourceExec` per block, each with a
-        // predicate AND-ing:
-        //   1. `filters` from DataFusion — anything the planner could
-        //      lift out of the surrounding query (`WHERE ts > X`,
-        //      `WHERE fp = Y`, etc.). Pushed through as-is to every
-        //      branch.
-        //   2. *This block's* pre-resolved fingerprint set as
-        //      `fp IN (...)`. v0.3 step 4: each branch sees only its
-        //      own fingerprints, so row-group min/max stats prune
-        //      against the tightest set possible (rather than the
-        //      union across all blocks, which let cross-block false
-        //      positives survive pruning).
-        //   3. The table-wide `ts_min`/`ts_max` bounds.
-        //
-        // The branches are wrapped in `UnionExec::try_new`, which
-        // collapses the single-branch case automatically — the 1-block
-        // query pays no UnionExec overhead.
-        //
-        // Empty-`blocks` case: keep a single empty `DataSourceExec`
-        // with the schema preserved. `UnionExec::try_new` rejects an
-        // empty input list, and "no blocks overlap" is a legitimate
-        // result that needs to keep the schema for downstream
-        // operators (e.g. `SELECT count(*) FROM metrics` returns 0).
-        // The parquet files carry only the *physical* schema; `labels` (when
-        // requested) is synthesised on top by `LabelEnrichExec`. So the
-        // predicate and the `ParquetSource` use `physical_schema`, while
-        // `projection` (which indexes into the *table* schema, `labels` last)
-        // is translated below. Mirrors `LogsTable::scan`.
+        // Each block becomes one scan of its own, with its own fingerprints and
+        // a filter written for the schema it was written with. The files carry
+        // only the *physical* schema; `labels` (when requested) is synthesised
+        // on top by `LabelEnrichExec`, while `projection` indexes into the
+        // *table* schema, `labels` last.
         let physical_schema = metrics_schema();
         let table_schema = self.schema();
         let labels_idx = physical_schema.fields().len();
@@ -319,146 +268,67 @@ impl TableProvider for MetricsTable {
             scan_columns(projection, labels_idx, SERIES_FINGERPRINT);
         let want_labels = labels_requested && self.fp_labels.is_some();
 
-        let make_branch = |fp_set: Option<&Arc<Vec<u64>>>,
-                           file_path: String,
-                           file_size: u64,
-                           schema_version: u32|
-         -> DfResult<Arc<dyn ExecutionPlan>> {
-            // Each parquet file must be read with the schema it was written
-            // with. Scalar columns have stable names/types across versions, so
-            // filters can still be evaluated before historical normalization.
-            let branch_schema = metrics_physical_schema(schema_version)?;
-            let branch_df_schema = DFSchema::try_from(branch_schema.clone())?;
-            let mut block_filters: Vec<Expr> = filters
-                .iter()
-                .filter_map(|filter| match point_presence(filter) {
-                    Some(present) => point_filter(present, schema_version),
-                    None => filter
-                        .column_refs()
-                        .iter()
-                        .all(|column| same_column(&branch_schema, &physical_schema, &column.name))
-                        .then(|| filter.clone()),
-                })
-                .collect();
-            if let Some(fp_set) = fp_set {
-                // Materialise the IN-list. DataFusion's `InListExpr`
-                // physical-eval switches to a hash-based check above a
-                // size threshold, so a thousand-element list is fine.
-                let lits: Vec<Expr> = fp_set
-                    .iter()
-                    .map(|fp| Expr::Literal(ScalarValue::UInt64(Some(*fp)), None))
-                    .collect();
-                block_filters.push(col("series_fingerprint").in_list(lits, false));
-            }
-            if let Some(min) = self.ts_min {
-                block_filters.push(
-                    col("ts_unix_nano").gt_eq(Expr::Literal(ScalarValue::UInt64(Some(min)), None)),
-                );
-            }
-            if let Some(max) = self.ts_max {
-                block_filters.push(
-                    col("ts_unix_nano").lt_eq(Expr::Literal(ScalarValue::UInt64(Some(max)), None)),
-                );
-            }
-
-            let predicate = conjunction(block_filters)
-                .map(|p| state.create_physical_expr(p, &branch_df_schema))
-                .transpose()?
-                .unwrap_or_else(|| physical_lit(true));
-
-            // `with_pushdown_filters(true)` makes ParquetSource
-            // evaluate the predicate against decoded rows (row
-            // filter), not just use it for row-group stats. Without
-            // this our ts bounds + fp IN-list would prune row groups
-            // but still hand back every row in the surviving groups.
-            let source = Arc::new(
-                ParquetSource::new(branch_schema)
-                    .with_predicate(predicate)
-                    .with_pushdown_filters(true),
-            );
-            // One file per branch. We use the catalog's `byte_size`
-            // for `file_size` so ParquetObjectReader can use bounded
-            // range requests rather than suffix-range probes. Limit
-            // is propagated to every branch — DataFusion's planner
-            // adds a `GlobalLimitExec` above the union that terminates
-            // the stream early once enough rows arrive.
-            if schema_version == 3 {
-                // Current v3 blocks already match the physical schema 1:1, so
-                // push column projection straight into the Parquet reader and
-                // avoid decoding unused nested `descriptor`/`point` columns.
-                let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
-                    .with_projection_indices(Some(phys_projection.clone()))?
-                    .with_limit(limit)
-                    .with_file(PartitionedFile::new(file_path, file_size));
-                return Ok(DataSourceExec::from_data_source(builder.build()));
-            }
-
-            let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
-                .with_limit(limit)
-                .with_file(PartitionedFile::new(file_path, file_size));
-
-            let scan = DataSourceExec::from_data_source(builder.build());
-            // Projection is applied after normalization for historical v1/v2
-            // blocks whose column positions differ from v3.
-            let normalized: Arc<dyn ExecutionPlan> =
-                Arc::new(MetricsNormalizeExec::new(scan, schema_version));
-            let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = phys_projection
-                .iter()
-                .map(|&i| {
-                    let f = physical_schema.field(i);
-                    (
-                        Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
-                        f.name().clone(),
-                    )
-                })
-                .collect();
-            Ok(Arc::new(ProjectionExec::try_new(exprs, normalized)?) as Arc<dyn ExecutionPlan>)
-        };
-
-        // Build the physical scan plan (the parquet union), producing the
-        // physical columns only. The `labels` enrichment is layered on after.
         let only_structured = filters.iter().any(|f| point_presence(f) == Some(true));
         let blocks: Vec<&BlockEntry> = self
             .blocks
             .iter()
             .filter(|block| !(only_structured && block.entry.meta.schema_version == 1))
             .collect();
-        let scan_plan: Arc<dyn ExecutionPlan> = if blocks.is_empty() {
-            // No overlapping blocks. Emit a single empty `DataSourceExec` (no
-            // files) with the physical schema preserved so downstream
-            // operators have a typed input — `SELECT count(*) FROM metrics`
-            // with no blocks returns 0 cleanly. We bypass `make_branch` here
-            // since there's no fingerprint set to apply and no file to attach.
-            let source =
-                Arc::new(ParquetSource::new(physical_schema.clone()).with_pushdown_filters(true));
-            let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
-                .with_projection_indices(Some(phys_projection.clone()))?
-                .with_limit(limit);
-            DataSourceExec::from_data_source(builder.build())
-        } else {
-            let mut branches: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(blocks.len());
-            for block in blocks {
-                let meta = &block.entry.meta;
-                let path = block_path(
-                    &meta.signal,
-                    meta.ts_min_unix_nano,
-                    meta.writer_id,
-                    meta.uuid,
-                    "parquet",
-                );
-                branches.push(make_branch(
-                    block.fp_set.as_ref(),
-                    path,
-                    meta.byte_size,
-                    meta.schema_version,
-                )?);
-            }
-            // `try_new` returns the single branch directly when there's only
-            // one, so we don't gain a UnionExec layer for 1-block queries. For
-            // ≥2 branches the planner can later parallelise them across
-            // partitions if it chooses.
-            UnionExec::try_new(branches)?
-        };
+        let mut scans = Vec::with_capacity(blocks.len());
+        for block in &blocks {
+            let meta = &block.entry.meta;
+            let schema = metrics_physical_schema(meta.schema_version)?;
+            // Scalar columns have stable names and types across versions, so
+            // filters can be evaluated before historical normalization.
+            let block_filters = filters
+                .iter()
+                .filter_map(|filter| match point_presence(filter) {
+                    Some(present) => point_filter(present, meta.schema_version),
+                    None => filter
+                        .column_refs()
+                        .iter()
+                        .all(|column| same_column(&schema, &physical_schema, &column.name))
+                        .then(|| filter.clone()),
+                })
+                .chain(time_filters("ts_unix_nano", self.ts_min, self.ts_max))
+                .collect();
+            scans.push(BlockScan {
+                meta,
+                fingerprints: block
+                    .fp_set
+                    .clone()
+                    .map(|wanted| ("series_fingerprint", wanted)),
+                filters: block_filters,
+                // Version 3 blocks match the physical schema 1:1. The columns
+                // of older ones are at other positions, so those are read whole
+                // and projected after normalization.
+                projection: (meta.schema_version == 3).then(|| phys_projection.clone()),
+                schema,
+            });
+        }
+
+        let mut branches = Vec::with_capacity(blocks.len());
+        let scans = scan_blocks(state, &self.object_store_url, limit, scans).await?;
+        for (block, scan) in blocks.iter().zip(scans) {
+            let schema_version = block.entry.meta.schema_version;
+            branches.push(match scan {
+                None => continue,
+                Some(scan) if schema_version == 3 => scan,
+                Some(scan) => {
+                    let normalized = Arc::new(MetricsNormalizeExec::new(scan, schema_version));
+                    let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = phys_projection
+                        .iter()
+                        .map(|&i| {
+                            let name = physical_schema.field(i).name();
+                            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, i));
+                            (column, name.clone())
+                        })
+                        .collect();
+                    Arc::new(ProjectionExec::try_new(exprs, normalized)?)
+                }
+            });
+        }
+        let scan_plan = union(branches, &physical_schema, Some(&phys_projection))?;
 
         // ── Label-join tail (opt-in, mirrors `LogsTable::scan`) ───────────
         //

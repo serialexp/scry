@@ -322,6 +322,8 @@ function queryFields(data: Data): FleetField[] {
     ["repair attempts", count(number(recovery, "repair_attempts_total"))],
     ["repair failures", count(number(recovery, "repair_failures_total"))],
     ["postings hit rate", hitRate(object(data.postings_cache))],
+    ["footer hit rate", hitRate(object(data.footer_cache))],
+    ["footer cache memory", bytes(number(object(data.footer_cache), "bytes_in"))],
     ["result hit rate", hitRate(object(data.result_cache))],
     ...catalogFields(data),
   ];

@@ -40,9 +40,11 @@
 
 pub mod bloom_cache;
 pub mod body_bloom;
+mod byte_lru;
 pub mod cli;
 pub mod client;
 pub mod evict;
+mod footer_cache;
 pub mod label_enrich;
 pub mod logs;
 mod logs_normalize;
@@ -54,6 +56,7 @@ pub mod postings_cache;
 pub mod profiles;
 mod resolve;
 pub mod result_cache;
+mod scan;
 mod table;
 pub mod traces;
 pub mod wire;
@@ -75,6 +78,9 @@ pub use bloom_cache::{
     DEFAULT_BUDGET_BYTES as DEFAULT_BLOOM_CACHE_BYTES,
 };
 pub use evict::EvictOnNotFound;
+pub use footer_cache::{
+    FooterCache, FooterCacheStats, DEFAULT_BUDGET_BYTES as DEFAULT_FOOTER_CACHE_BYTES,
+};
 pub use label_enrich::{FpLabels, LabelEnrichExec, LabelPairs};
 pub use metadata::{
     collect_label_names, collect_label_values, meta_query, LabelMetadataConfig,

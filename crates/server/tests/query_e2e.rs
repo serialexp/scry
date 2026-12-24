@@ -73,8 +73,16 @@ use uuid::Uuid;
 struct OneShotParquetNotFound {
     inner: Arc<InMemory>,
     target_uuid: Uuid,
+    /// Reads of the block that succeed first.
+    reads_before: AtomicUsize,
     fired: AtomicBool,
 }
+
+/// A query reads the footer while planning. The client has received nothing
+/// then, and does not notice when the block turns out to be gone.
+const WHILE_PLANNING: usize = 0;
+/// The second read is of the rows, when the client has the schema already.
+const MID_SCAN: usize = 1;
 
 impl std::fmt::Display for OneShotParquetNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -87,6 +95,10 @@ impl OneShotParquetNotFound {
         path.as_ref()
             .ends_with(&format!("{}.parquet", self.target_uuid))
             && !path.as_ref().ends_with(".postings.parquet")
+            && self
+                .reads_before
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_err()
             && !self.fired.swap(true, Ordering::SeqCst)
     }
 }
@@ -118,7 +130,7 @@ impl ObjectStore for OneShotParquetNotFound {
         if self.should_fail(path) {
             return Err(object_store::Error::NotFound {
                 path: path.to_string(),
-                source: "injected mid-scan parquet disappearance".into(),
+                source: "injected parquet disappearance".into(),
             });
         }
         self.inner.get_opts(path, options).await
@@ -132,7 +144,7 @@ impl ObjectStore for OneShotParquetNotFound {
         if self.should_fail(path) {
             return Err(object_store::Error::NotFound {
                 path: path.to_string(),
-                source: "injected mid-scan parquet disappearance".into(),
+                source: "injected parquet disappearance".into(),
             });
         }
         self.inner.get_ranges(path, ranges).await
@@ -1257,6 +1269,19 @@ fn append_test_span(
 
 #[tokio::test]
 async fn mid_scan_superseded_input_replans_to_replacement_without_row_loss() {
+    let reason = scry_proto::constants::QUERY_SUPERSEDED_REASON_SUPERSEDED_BLOCK_DISAPPEARED;
+    superseded_input_replans_to_replacement(MID_SCAN, &[(0, 1, reason)]).await;
+}
+
+#[tokio::test]
+async fn superseded_input_found_missing_while_planning_goes_unnoticed() {
+    superseded_input_replans_to_replacement(WHILE_PLANNING, &[]).await;
+}
+
+async fn superseded_input_replans_to_replacement(
+    reads_before: usize,
+    expected_resets: &[(u32, u32, u8)],
+) {
     let inner = Arc::new(InMemory::new());
     let writer = Uuid::now_v7();
     let trace_id = [0xDD; 16];
@@ -1315,6 +1340,7 @@ async fn mid_scan_superseded_input_replans_to_replacement_without_row_loss() {
     let fault_store = Arc::new(OneShotParquetNotFound {
         inner,
         target_uuid: old_meta.uuid,
+        reads_before: AtomicUsize::new(reads_before),
         fired: AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = fault_store.clone();
@@ -1370,14 +1396,8 @@ async fn mid_scan_superseded_input_replans_to_replacement_without_row_loss() {
         },
     )
     .await;
-    assert_eq!(
-        resets,
-        vec![(
-            0,
-            1,
-            scry_proto::constants::QUERY_SUPERSEDED_REASON_SUPERSEDED_BLOCK_DISAPPEARED,
-        )]
-    );
+    assert!(fault_store.fired.load(Ordering::SeqCst));
+    assert_eq!(resets, expected_resets);
     assert_eq!(total_rows(&result.batches), 250);
     assert_eq!(result.server_total_rows, 250);
     {
@@ -1392,6 +1412,16 @@ async fn mid_scan_superseded_input_replans_to_replacement_without_row_loss() {
 
 #[tokio::test]
 async fn mid_scan_parquet_disappearance_resets_and_replans() {
+    let reason = scry_proto::constants::QUERY_SUPERSEDED_REASON_RETIRED_BLOCK_DISAPPEARED;
+    parquet_disappearance_replans(MID_SCAN, &[(0, 1, reason)]).await;
+}
+
+#[tokio::test]
+async fn parquet_disappearance_while_planning_goes_unnoticed() {
+    parquet_disappearance_replans(WHILE_PLANNING, &[]).await;
+}
+
+async fn parquet_disappearance_replans(reads_before: usize, expected_resets: &[(u32, u32, u8)]) {
     let inner = Arc::new(InMemory::new());
     let writer = Uuid::now_v7();
     let trace_id = [0xCC; 16];
@@ -1421,6 +1451,7 @@ async fn mid_scan_parquet_disappearance_resets_and_replans() {
     let fault_store = Arc::new(OneShotParquetNotFound {
         inner,
         target_uuid: meta.uuid,
+        reads_before: AtomicUsize::new(reads_before),
         fired: AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = fault_store.clone();
@@ -1480,14 +1511,7 @@ async fn mid_scan_parquet_disappearance_resets_and_replans() {
     .await;
 
     assert!(fault_store.fired.load(Ordering::SeqCst));
-    assert_eq!(
-        resets,
-        vec![(
-            0,
-            1,
-            scry_proto::constants::QUERY_SUPERSEDED_REASON_RETIRED_BLOCK_DISAPPEARED,
-        )]
-    );
+    assert_eq!(resets, expected_resets);
     assert_eq!(total_rows(&result.batches), 0);
     assert_eq!(result.server_total_rows, 0);
     assert!(catalog

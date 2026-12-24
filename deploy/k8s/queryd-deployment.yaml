@@ -74,7 +74,8 @@ spec:
               memory: "256Mi"
             limits:
               # Defaults total more than this pod: 1 GiB DataFusion + 256 MiB
-              # postings + 256 MiB result + 64 MiB bloom, before runtime/SQLite.
+              # postings + 256 MiB result + 64 MiB bloom + 64 MiB footers,
+              # before runtime/SQLite.
               # Keep explicit budgets below the cgroup limit; the 256 MiB cgroup
               # reserve then rejects work before Linux has to OOM-kill queryd.
               memory: "1536Mi"
@@ -83,6 +84,7 @@ spec:
             - --postings-cache-bytes=134217728
             - --query-cache-bytes=134217728
             - --bloom-cache-bytes=33554432
+            - --footer-cache-bytes=67108864
           volumeMounts:
             - name: catalog
               mountPath: /catalog

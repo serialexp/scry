@@ -7,23 +7,10 @@
 //! (schema `(stream_fingerprint UInt64, ts_unix_nano UInt64,
 //! severity UInt8, body Utf8, attributes Map<Utf8,Utf8>)`).
 //!
-//! Same per-block-fingerprint-pushdown shape as
-//! [`crate::table::MetricsTable`]: one
-//! [`DataSourceExec`](datafusion::datasource::memory::DataSourceExec)
-//! per block carrying its own narrow fingerprint set, all wrapped
-//! in a [`UnionExec`](datafusion::physical_plan::union::UnionExec)
-//! that collapses to the single branch when only one block survives.
-//!
-//! ## Why not generalise with `MetricsTable`?
-//!
-//! At v0 the structural overlap is high but the divergence point is
-//! real: once logs picks up body-substring pushdown (the tantivy
-//! phase), `LogsTable::scan` will route entirely differently — full
-//! parquet-only scan vs. tantivy-narrowed RowGroup pushdown. A
-//! shared `SignalTable` trait today would have to be retrofitted
-//! the moment that lands. The duplication is honest at v0; the
-//! shared envelope ([`crate::Query`]) is the part that *is*
-//! genuinely identical and gets shared.
+//! Same shape as [`crate::table::MetricsTable`]: one scan per block
+//! ([`crate::scan`]) with its own narrow fingerprint set. The tables
+//! differ in what they filter on and in how they bring blocks of older
+//! versions up to the current schema.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -37,20 +24,13 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{DFSchema, DataFusionError, Result as DfResult, ScalarValue};
-use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::memory::DataSourceExec;
-use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+use datafusion::common::{DataFusionError, Result as DfResult, ScalarValue};
 use datafusion::datasource::MemTable;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
-use datafusion::physical_expr::expressions::lit as physical_lit;
-use datafusion::physical_plan::union::UnionExec;
+use datafusion::logical_expr::{col, Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use object_store::ObjectStore;
-use scry_block::block_path;
 use scry_catalog::{Catalog, CatalogEntry};
 
 use crate::bloom_cache::BloomCache;
@@ -61,6 +41,7 @@ use crate::label_enrich::{
 use crate::logs_normalize::{physical_schema as logs_physical_schema, LogsNormalizeExec};
 use crate::postings_cache::PostingsCache;
 use crate::resolve::{BodyFilter, Resolver};
+use crate::scan::{scan_blocks, time_filters, union, BlockScan};
 use crate::table::{object_store_url_for, time_overlaps};
 use crate::Query;
 
@@ -96,8 +77,8 @@ fn logs_table_schema() -> SchemaRef {
 #[derive(Debug, Clone)]
 pub struct LogsBlockEntry {
     pub entry: CatalogEntry,
-    /// Pre-resolved fingerprint set for *this block*. Sorted for
-    /// stable test output. `None` means "no label matchers were
+    /// Pre-resolved fingerprint set for *this block*, in ascending
+    /// order, which the scan relies on. `None` means "no label matchers were
     /// given — scan every stream in this block". `Some(empty)` is
     /// avoided upstream (the builder drops blocks whose postings
     /// intersect to nothing before they ever reach here).
@@ -106,8 +87,7 @@ pub struct LogsBlockEntry {
 
 /// `TableProvider` for the logs signal. One instance per call to
 /// [`register_logs_table`] — carries a snapshot of catalog rows plus
-/// their per-block resolved fingerprint sets, so `scan()` stays
-/// pure CPU.
+/// their per-block resolved fingerprint sets.
 pub struct LogsTable {
     schema: SchemaRef,
     object_store_url: ObjectStoreUrl,
@@ -204,19 +184,10 @@ impl TableProvider for LogsTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        // ── Per-block plan emission ────────────────────────────────
-        //
-        // Same structural shape as `MetricsTable::scan` — comments
-        // there cover the row-group-pruning rationale. The only
-        // signal-specific concern here is the column we pin the
-        // fingerprint predicate to (`stream_fingerprint` vs
-        // metrics' `series_fingerprint`).
-        //
-        // The parquet files carry only the *physical* schema; `labels` is
-        // synthesised on top by `LabelEnrichExec`. So the predicate and
-        // the `ParquetSource` use `physical_schema`, while `projection`
-        // (which indexes into the *table* schema, `labels` last) is
-        // translated below.
+        // Same shape as `MetricsTable::scan`: one scan per block, on the
+        // *physical* schema it was written with. `labels` is synthesised on top
+        // by `LabelEnrichExec`, while `projection` indexes into the *table*
+        // schema, `labels` last.
         let physical_schema = logs_schema();
         let table_schema = self.schema();
         let labels_idx = physical_schema.fields().len();
@@ -227,120 +198,70 @@ impl TableProvider for LogsTable {
         let (normalized_projection, want_labels) =
             scan_columns(projection, labels_idx, STREAM_FINGERPRINT);
 
-        let make_branch = |fp_set: Option<&Arc<Vec<u64>>>,
-                           file_path: String,
-                           file_size: u64,
-                           schema_version: u32|
-         -> DfResult<Arc<dyn ExecutionPlan>> {
-            let branch_schema = logs_physical_schema(schema_version)?;
-            let branch_df_schema = DFSchema::try_from(branch_schema.clone())?;
-            let mut block_filters: Vec<Expr> = filters
+        let mut scans = Vec::with_capacity(self.blocks.len());
+        // Only request normalized columns that physically exist in a block's
+        // version. V1 fidelity fields are appended as typed NULL arrays.
+        let mut input_projections = Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
+            let meta = &block.entry.meta;
+            let schema = logs_physical_schema(meta.schema_version)?;
+            let block_filters = filters
                 .iter()
                 .filter(|filter| {
                     filter
                         .column_refs()
                         .iter()
-                        .all(|column| branch_schema.index_of(&column.name).is_ok())
+                        .all(|column| schema.index_of(&column.name).is_ok())
                 })
                 .cloned()
+                .chain(time_filters("ts_unix_nano", self.ts_min, self.ts_max))
+                // Body full-text: an exact, case-sensitive substring predicate.
+                // `contains(body, pat)` (not `LIKE '%pat%'`) so the search text
+                // is matched literally, with no `%`/`_` wildcards, which is
+                // exactly the semantics the trigram bloom skip relies on. This
+                // is the correctness backstop: even if a block's bloom let it
+                // through as a false positive, this filter drops non-matching
+                // rows.
+                .chain(self.body_contains.as_ref().map(|pat| {
+                    datafusion::functions::expr_fn::contains(
+                        col("body"),
+                        Expr::Literal(ScalarValue::Utf8(Some(pat.clone())), None),
+                    )
+                }))
                 .collect();
-            if let Some(fp_set) = fp_set {
-                let lits: Vec<Expr> = fp_set
-                    .iter()
-                    .map(|fp| Expr::Literal(ScalarValue::UInt64(Some(*fp)), None))
-                    .collect();
-                block_filters
-                    .push(datafusion::logical_expr::col("stream_fingerprint").in_list(lits, false));
-            }
-            if let Some(min) = self.ts_min {
-                block_filters.push(
-                    datafusion::logical_expr::col("ts_unix_nano")
-                        .gt_eq(Expr::Literal(ScalarValue::UInt64(Some(min)), None)),
-                );
-            }
-            if let Some(max) = self.ts_max {
-                block_filters.push(
-                    datafusion::logical_expr::col("ts_unix_nano")
-                        .lt_eq(Expr::Literal(ScalarValue::UInt64(Some(max)), None)),
-                );
-            }
-            // Body full-text: an exact, case-sensitive substring predicate.
-            // `contains(body, pat)` (not `LIKE '%pat%'`) so the search text is
-            // matched literally — no `%`/`_` wildcard interpretation — which
-            // is exactly the semantics the trigram bloom skip relies on. This
-            // is the correctness backstop: even if a block's bloom let it
-            // through as a false positive, this filter drops non-matching rows.
-            if let Some(pat) = &self.body_contains {
-                block_filters.push(datafusion::functions::expr_fn::contains(
-                    datafusion::logical_expr::col("body"),
-                    Expr::Literal(ScalarValue::Utf8(Some(pat.clone())), None),
-                ));
-            }
-
-            let predicate = conjunction(block_filters)
-                .map(|p| state.create_physical_expr(p, &branch_df_schema))
-                .transpose()?
-                .unwrap_or_else(|| physical_lit(true));
-
-            let source = Arc::new(
-                ParquetSource::new(branch_schema.clone())
-                    .with_predicate(predicate)
-                    .with_pushdown_filters(true),
-            );
-            // Only request normalized columns that physically exist in this
-            // version. V1 fidelity fields are appended as typed NULL arrays.
-            // Predicate columns need not be listed: ParquetSource reads those
-            // itself.
             let input_projection: Vec<usize> = normalized_projection
                 .iter()
                 .copied()
-                .filter(|idx| *idx < branch_schema.fields().len())
+                .filter(|idx| *idx < schema.fields().len())
                 .collect();
-            let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
-                .with_projection_indices(Some(input_projection.clone()))?
-                .with_limit(limit)
-                .with_file(PartitionedFile::new(file_path, file_size));
-
-            let scan = DataSourceExec::from_data_source(builder.build());
-            Ok(Arc::new(LogsNormalizeExec::new(
-                scan,
-                schema_version,
-                input_projection,
-                normalized_projection.clone(),
-            )))
-        };
-
-        // ── Build the physical (parquet) scan ──────────────────────
-        let scan_plan: Arc<dyn ExecutionPlan> = if self.blocks.is_empty() {
-            // No overlapping blocks. Emit a single empty `DataSourceExec`
-            // so `SELECT count(*) FROM logs` returns 0 cleanly. Mirrors
-            // metrics behaviour.
-            let source =
-                Arc::new(ParquetSource::new(physical_schema.clone()).with_pushdown_filters(true));
-            let builder = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
-                .with_projection_indices(Some(normalized_projection.clone()))?
-                .with_limit(limit);
-            DataSourceExec::from_data_source(builder.build())
-        } else {
-            let mut branches: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(self.blocks.len());
-            for block in &self.blocks {
-                let meta = &block.entry.meta;
-                let path = block_path(
-                    &meta.signal,
-                    meta.ts_min_unix_nano,
-                    meta.writer_id,
-                    meta.uuid,
-                    "parquet",
-                );
-                branches.push(make_branch(
-                    block.fp_set.as_ref(),
-                    path,
-                    meta.byte_size,
-                    meta.schema_version,
-                )?);
-            }
-            UnionExec::try_new(branches)?
-        };
+            input_projections.push(input_projection.clone());
+            scans.push(BlockScan {
+                meta,
+                schema,
+                fingerprints: block
+                    .fp_set
+                    .clone()
+                    .map(|wanted| ("stream_fingerprint", wanted)),
+                filters: block_filters,
+                projection: Some(input_projection),
+            });
+        }
+        let scans = scan_blocks(state, &self.object_store_url, limit, scans).await?;
+        let branches = self
+            .blocks
+            .iter()
+            .zip(input_projections)
+            .zip(scans)
+            .filter_map(|((block, input_projection), scan)| {
+                Some(Arc::new(LogsNormalizeExec::new(
+                    scan?,
+                    block.entry.meta.schema_version,
+                    input_projection,
+                    normalized_projection.clone(),
+                )) as Arc<dyn ExecutionPlan>)
+            })
+            .collect();
+        let scan_plan = union(branches, &physical_schema, Some(&normalized_projection))?;
 
         // ── Label join (synthesised `labels` column) ───────────────
         //

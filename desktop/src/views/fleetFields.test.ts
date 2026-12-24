@@ -143,6 +143,7 @@ describe("fleetFields", () => {
       admission: { waiting: 1, max_wait_ms: 25, timeouts_total: 2, rejected_total: 3 },
       recovery: { response_resets_total: 4, repair_attempts_total: 5, repair_failures_total: 1 },
       postings_cache: { hits: 9, misses: 1 },
+      footer_cache: { hits: 3, misses: 1, bytes_in: 1_048_576 },
       result_cache: { hits: 1, misses: 1 },
       label_suggestions: {
         resident_bytes_estimate: 65_536,
@@ -171,6 +172,8 @@ describe("fleetFields", () => {
     expect(fields.get("cgroup estimated release")).toBe("512.0 KiB");
     expect(fields.get("cgroup observed committed reduction")).toBe("256.0 KiB");
     expect(fields.get("cgroup runtime cancellations")).toBe("3");
+    expect(fields.get("footer hit rate")).toBe("75%");
+    expect(fields.get("footer cache memory")).toBe("1.0 MiB");
     expect(fields.get("label suggestions memory")).toBe("64.0 KiB");
     expect(fields.get("label suggestion names")).toBe("12");
     expect(fields.get("label suggestion values")).toBe("345");
