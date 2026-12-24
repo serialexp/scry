@@ -4694,6 +4694,7 @@ dependencies = [
  "scry-duration",
  "scry-match",
  "scry-proto",
+ "scry-status",
  "serde",
  "serde_json",
  "tokio",
@@ -5249,6 +5250,7 @@ version = "0.27.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "scry-alloc",
  "serde",
  "serde_json",
  "tokio",

@@ -30,6 +30,9 @@ pub struct StatusSnapshot {
     pub now_unix_ms: u64,
     pub uptime_secs: f64,
     pub rss_kib: Option<u64>,
+    /// Memory allocated and not freed; see [`allocated_kib`].
+    #[serde(default)]
+    pub allocated_kib: Option<u64>,
     pub data: serde_json::Value,
 }
 
@@ -219,6 +222,12 @@ pub fn rss_kib() -> Option<u64> {
         .ok()
 }
 
+/// Memory the program is using, as opposed to [`rss_kib`], which includes freed
+/// memory that the allocator has not returned.
+pub fn allocated_kib() -> Option<u64> {
+    scry_alloc::allocated_bytes().ok().map(|bytes| bytes / 1024)
+}
+
 pub fn unix_ms_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -248,6 +257,7 @@ mod tests {
             now_unix_ms: 1,
             uptime_secs: 2.0,
             rss_kib: None,
+            allocated_kib: None,
             data: serde_json::json!({"ok": true}),
         }
     }

@@ -1,5 +1,6 @@
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
+use scry_status::{allocated_kib, rss_kib, unix_ms_now};
 use serde_json::json;
 
 #[derive(Debug)]
@@ -73,7 +74,7 @@ impl AgentRuntimeStats {
         self.log_records += u64::from(records);
         self.log_uncompressed_bytes += u64::from(uncompressed);
         self.log_compressed_bytes += compressed as u64;
-        self.last_send_unix_ms = Some(unix_ms());
+        self.last_send_unix_ms = Some(unix_ms_now());
     }
 
     pub fn record_metric_batch(&mut self, samples: u32, uncompressed: u32, compressed: usize) {
@@ -81,7 +82,7 @@ impl AgentRuntimeStats {
         self.metric_samples += u64::from(samples);
         self.metric_uncompressed_bytes += u64::from(uncompressed);
         self.metric_compressed_bytes += compressed as u64;
-        self.last_send_unix_ms = Some(unix_ms());
+        self.last_send_unix_ms = Some(unix_ms_now());
     }
 
     pub fn record_profile_batch(&mut self, blobs: u32, uncompressed: u32, compressed: usize) {
@@ -89,7 +90,7 @@ impl AgentRuntimeStats {
         self.profile_blobs += u64::from(blobs);
         self.profile_uncompressed_bytes += u64::from(uncompressed);
         self.profile_compressed_bytes += compressed as u64;
-        self.last_send_unix_ms = Some(unix_ms());
+        self.last_send_unix_ms = Some(unix_ms_now());
     }
 
     pub fn snapshot(&self, inputs: SnapshotInputs<'_>) -> serde_json::Value {
@@ -103,9 +104,10 @@ impl AgentRuntimeStats {
             "instance_id": format!("agent/{}", inputs.node),
             "addr": inputs.node,
             "version": env!("CARGO_PKG_VERSION"),
-            "now_unix_ms": unix_ms(),
+            "now_unix_ms": unix_ms_now(),
             "uptime_secs": self.started.elapsed().as_secs_f64(),
             "rss_kib": rss_kib(),
+            "allocated_kib": allocated_kib(),
             "data": {
                 "server_addr": inputs.server_addr,
                 "log_batches": self.log_batches,
@@ -144,24 +146,6 @@ impl AgentRuntimeStats {
             }
         })
     }
-}
-
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn rss_kib() -> Option<u64> {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
 }
 
 #[cfg(test)]

@@ -482,6 +482,8 @@ export interface FleetInstance {
   now_unix_ms: number;
   uptime_secs: number;
   rss_kib: number | null;
+  /** Memory in use; RSS also counts freed memory not yet returned. Absent from older binaries. */
+  allocated_kib?: number | null;
   data: Record<string, unknown>;
 }
 
@@ -514,6 +516,7 @@ export async function fetchFleetStatus(
       typeof parsed.now_unix_ms !== "number" ||
       typeof parsed.uptime_secs !== "number" ||
       (parsed.rss_kib !== null && typeof parsed.rss_kib !== "number") ||
+      (parsed.allocated_kib != null && typeof parsed.allocated_kib !== "number") ||
       !parsed.data ||
       typeof parsed.data !== "object" ||
       Array.isArray(parsed.data)

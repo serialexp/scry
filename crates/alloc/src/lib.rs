@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-use tikv_jemalloc_ctl::{arenas, epoch, Access, AsName, Mib};
+use tikv_jemalloc_ctl::{arenas, epoch, stats, Access, AsName, Mib};
 
 pub use tikv_jemallocator::Jemalloc;
 
@@ -112,6 +112,15 @@ fn shared_arenas() -> Result<usize, tikv_jemalloc_ctl::Error> {
     let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
     let existing = arenas::narenas::read()? as usize;
     Ok(*ARENAS.get_or_init(|| cpus.min(existing).max(1)))
+}
+
+/// Bytes the program has allocated and not freed. What the process holds beyond
+/// this is mostly freed memory that has not been returned to the system.
+///
+/// Meaningful only where [`Jemalloc`] is the global allocator.
+pub fn allocated_bytes() -> Result<u64, tikv_jemalloc_ctl::Error> {
+    epoch::advance()?;
+    Ok(stats::allocated::read()? as u64)
 }
 
 /// Ask jemalloc to purge all currently unused dirty and muzzy pages across
@@ -316,6 +325,15 @@ mod tests {
         });
         assert_eq!(used.len(), cpus);
         assert!(used.iter().all(|arena| (*arena as usize) < cpus));
+    }
+
+    #[test]
+    fn allocated_bytes_counts_live_memory() {
+        const SIZE: usize = 64 * 1024 * 1024;
+        let held = std::hint::black_box(vec![0xA5_u8; SIZE]);
+        assert!(allocated_bytes().unwrap() >= SIZE as u64);
+        drop(held);
+        assert!(allocated_bytes().unwrap() < SIZE as u64);
     }
 
     #[test]

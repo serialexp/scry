@@ -3,7 +3,7 @@ use std::{
     time::Instant,
 };
 
-use scry_status::{rss_kib, unix_ms_now, LocalStatus, StatusSnapshot};
+use scry_status::{allocated_kib, rss_kib, unix_ms_now, LocalStatus, StatusSnapshot};
 
 use crate::{engine::EngineReport, Mode};
 
@@ -142,6 +142,7 @@ impl LocalStatus for ErrorsStatus {
             now_unix_ms,
             uptime_secs: self.started.elapsed().as_secs_f64(),
             rss_kib: rss_kib(),
+            allocated_kib: allocated_kib(),
             data: serde_json::json!({
                 "deployment_id": self.deployment_id,
                 "mode": match self.mode {

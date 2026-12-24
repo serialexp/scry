@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FleetInstance } from "../protocol/client";
-import { fleetVersion } from "./Fleet";
+import { fleetMemory, fleetVersion } from "./Fleet";
 import { fleetFields, fleetProblems } from "./fleetFields";
 
 function instance(role: string, data: Record<string, unknown>): FleetInstance {
@@ -233,6 +233,13 @@ describe("fleetFields", () => {
       .toBe("0.18.0");
     expect(fleetVersion(instance("agent", { version: "0.17.1" }))).toBe("0.17.1");
     expect(fleetVersion(instance("query", {}))).toBe("—");
+  });
+
+  it("shows how much of the held memory is in use where that is reported", () => {
+    const held = { ...instance("ingest", {}), rss_kib: 1_572_864 };
+    expect(fleetMemory({ ...held, allocated_kib: 307_200 })).toBe("1.50 GiB (300.0 MiB in use)");
+    expect(fleetMemory({ ...held, allocated_kib: null })).toBe("1.50 GiB");
+    expect(fleetMemory(held)).toBe("1.50 GiB");
   });
 });
 

@@ -43,7 +43,7 @@ use tokio::sync::watch;
 // Generic status envelope and HTTP fleet page live in `scry-status`.
 
 pub use scry_status::{
-    rss_kib, serve_status, unix_ms_now, FleetSource, LocalStatus, StatusSnapshot,
+    allocated_kib, rss_kib, serve_status, unix_ms_now, FleetSource, LocalStatus, StatusSnapshot,
 };
 
 /// System 1-minute load average used by adaptive compression.
@@ -794,6 +794,7 @@ impl LocalStatus for ServerMetrics {
             now_unix_ms: unix_ms_now(),
             uptime_secs: self.started.elapsed().as_secs_f64(),
             rss_kib: rss_kib(),
+            allocated_kib: allocated_kib(),
             data: self.ingest_data(),
         }
     }
@@ -1486,6 +1487,7 @@ impl LocalStatus for QueryMetrics {
             now_unix_ms: unix_ms_now(),
             uptime_secs: self.started.elapsed().as_secs_f64(),
             rss_kib: rss_kib(),
+            allocated_kib: allocated_kib(),
             data: self.query_data(),
         }
     }

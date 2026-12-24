@@ -36,6 +36,12 @@ export function fleetVersion(instance: FleetInstance): string {
   return typeof legacy === "string" && legacy ? legacy : "—";
 }
 
+/** Memory the process holds and, where it reports that, how much it is using. */
+export function fleetMemory(instance: FleetInstance): string {
+  const held = formatBytes(instance.rss_kib);
+  return instance.allocated_kib == null ? held : `${held} (${formatBytes(instance.allocated_kib)} in use)`;
+}
+
 const FleetCard: Component<{ instance: FleetInstance }> = (props) => {
   const fields = createMemo(() => fleetFields(props.instance));
   const problems = createMemo(() => fleetProblems(props.instance));
@@ -63,7 +69,7 @@ const FleetCard: Component<{ instance: FleetInstance }> = (props) => {
       <dl class="fleet-basics">
         <div><dt>Version</dt><dd>{fleetVersion(props.instance)}</dd></div>
         <div><dt>Uptime</dt><dd>{formatDuration(props.instance.uptime_secs)}</dd></div>
-        <div><dt>RSS</dt><dd>{formatBytes(props.instance.rss_kib)}</dd></div>
+        <div><dt>RSS</dt><dd>{fleetMemory(props.instance)}</dd></div>
         <div><dt>Report age</dt><dd>{Math.floor(age() / 1000)}s</dd></div>
       </dl>
       <Show when={fields().length > 0}>

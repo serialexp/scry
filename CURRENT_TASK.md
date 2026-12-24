@@ -20,6 +20,10 @@ on Bart's machine (`survey-0.27.0/all.tsv`, `survey-0.28.0/replay.tsv`).
   attempt answered (`repeat`) and after how long;
 - scans stop reading columns early when most of that is wasted (D-083). In `scan_latency`
   a trace lookup over 60 blocks reads 13 MB instead of 42.
+- scry-server should no longer grow to its memory limit after merging traces (D-084). It was freed
+  memory that jemalloc kept on idle threads. Reproduced and measured with
+  `thread_growth`, not yet seen in production: after deploying, compare "RSS" with "in use"
+  on the Fleet page and watch for restarts of `scry-server-0`.
 
 After the release, repeat the survey: `query_survey --replay
 flamegraphs/survey-0.27.0/all.tsv --replay-shift <hours since 2026-12-24 07:03 UTC>`.

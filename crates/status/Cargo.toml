@@ -10,6 +10,7 @@ description = "Shared status snapshot, fleet source seam, and local HTTP status 
 [dependencies]
 anyhow      = { workspace = true }
 async-trait = { workspace = true }
+scry-alloc  = { workspace = true }
 serde       = { workspace = true, features = ["derive"] }
 serde_json  = { workspace = true }
 tokio       = { workspace = true }

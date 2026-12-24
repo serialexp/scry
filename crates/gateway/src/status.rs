@@ -52,6 +52,7 @@ impl LocalStatus for GatewayStatus {
             now_unix_ms: scry_status::unix_ms_now(),
             uptime_secs: self.started.elapsed().as_secs_f64(),
             rss_kib: scry_status::rss_kib(),
+            allocated_kib: scry_status::allocated_kib(),
             data,
         }
     }

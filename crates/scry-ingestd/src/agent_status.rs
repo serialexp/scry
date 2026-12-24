@@ -213,6 +213,7 @@ mod tests {
                 now_unix_ms: marker,
                 uptime_secs: 1.0,
                 rss_kib: None,
+                allocated_kib: None,
                 data: json!({}),
             },
         }
