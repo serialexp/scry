@@ -43,6 +43,15 @@
   without page reads. Profile it before changing anything.
 - Decoded batches are now the largest item in a merge estimate: 64 MiB for eight
   inputs, from a flat 4 MiB cap per batch, when real batches are far smaller.
+- scry-server is OOM-killed at its 2 GiB limit after it merges traces (found 2026-12-24:
+  killed 12:18, 14:48 and 16:12 UTC, on 0.28.0). Each time it had merged 8 traces blocks from
+  level 1 to 2 some 8-18 minutes earlier (12:00:12, 14:40:30, 16:00:53). The merge itself took
+  seconds, but the working set then rose by some 60 MiB a minute, from ~1.1 GiB to the limit.
+  After the one at 08:01, on 0.27.0, it rose to 1.7 GiB and stayed there. Merges by
+  scry-compact do not do this to the server, and those of 23 December and 04:02 did little.
+  Cause unknown: find out whether it is live memory or pages that jemalloc keeps. The
+  server exports neither, so start with allocated/resident gauges, and a local run that
+  merges traces while ingesting.
 - scry-server still refuses the largest metrics merges on gothab with 0.27.0. The first
   one (L1->L2, 2026-12-24) needed 321 MiB of a 256 MiB budget: input metas 45.8,
   fingerprints 45.8, series types 22.9, runs 47.6, pages 61.8, batches 64.0, fixed
