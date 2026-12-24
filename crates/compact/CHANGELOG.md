@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.27.0 (2026-12-24)
+
+### Features
+
+- read merge inputs a few pages at a time
+
+### Bug Fixes
+
+- stop reserving merge memory that is never used
+
 ## 0.24.3 (2026-12-21)
 
 ### Bug Fixes

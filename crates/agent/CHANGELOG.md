@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.27.0 (2026-12-24)
+
+### Bug Fixes
+
+- spread scrapes across the interval
+
 ## 0.24.3 (2026-12-21)
 
 ### Bug Fixes
