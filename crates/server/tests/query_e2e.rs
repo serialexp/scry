@@ -1107,9 +1107,7 @@ async fn logs_round_trip() {
     //
     // Exercises the default-SQL path's `SELECT * FROM logs` resolution
     // (i.e. the per-signal `default_table_name` branch in the
-    // service). Also confirms the empty-matcher postings fallback
-    // walks `meta.all_fingerprints` rather than the metrics-only
-    // `series_types`.
+    // service).
     let req_all = QueryRequest {
         signal: Signal::Logs as u8,
         query: Query::default(),

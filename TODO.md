@@ -163,17 +163,25 @@ work is tracked below.
       24,000-row smoke merges now receive permit-relative working memory while
       pathological cardinality still fails as a controlled resource outcome.
 - [ ] Budget per-query fingerprint→label materialization outside DataFusion.
-      Intern while constructing, build only when projected, and cap/reserve
-      fingerprints, label pairs, candidates, and bytes.
+      It is limited to matching fingerprints and interned per block; still to
+      do: build only when projected, and cap/reserve fingerprints, label pairs,
+      candidates, and bytes.
 - [ ] Stream queryd metadata pair discovery into bounded sets. Projected postings
       reads currently materialize a complete sidecar before applying the
       1,000/10,000 suggestion limits, multiplied by fill concurrency.
 - [ ] Add in-flight byte admission to object-store range reads. The buffer pool
       caps only idle retained buffers; checked-out concurrent Parquet ranges are
       unbounded outside the DataFusion pool.
-- [ ] Treat postings/bloom cache budgets as peak-fill budgets as well as retained
-      budgets: HEAD/reserve before download, cap decoded structures, and prevent
-      concurrent oversized fills from exceeding the process envelope.
+- [ ] Treat the bloom cache budget as a peak-fill budget as well as a retained
+      budget: reserve by stored size before download, as postings fills do
+      (`PostingsCacheConfig::max_fill_bytes`), and cap decoded structures of both.
+- [ ] Shrink decoded postings. A production metrics index takes ~4 MB decoded
+      against ~1 MB stored, nearly all of it 8-byte fingerprints repeated once
+      per label, so queryd's 128 MiB cache holds ~33 blocks and a 7-day query
+      (~100 blocks) never finds its indexes cached. Per-block ordinals into one
+      fingerprint list would halve it.
+- [ ] Stop writing `all_fingerprints` to `meta.json`: no query reads it any more.
+      Check compaction and reconcile first.
 - [ ] Do not spawn one rejection task per excess query socket. Reject/drop inline
       under a short timeout or use a separately bounded rejection pool.
 - [ ] Tighten live-query memory: enforce a smaller frame bound before allocation,

@@ -1181,9 +1181,7 @@ impl MetricsBlockBuilder {
             .map(|s| (s.fingerprint, s.metric_type))
             .collect();
         // `all_fingerprints` is the signal-agnostic view of
-        // `series_types`. Cheap to derive (one u64 per series) and
-        // lets `scry_query::postings::resolve_fingerprints` handle
-        // empty-matcher queries without a metrics-specific branch.
+        // `series_types`, cheap to derive (one u64 per series).
         let all_fingerprints: Vec<u64> = series_types.iter().map(|(fp, _)| *fp).collect();
         let mut meta = BlockMeta {
             uuid: block_uuid,

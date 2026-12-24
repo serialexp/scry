@@ -54,16 +54,15 @@ use datafusion::physical_plan::ExecutionPlan;
 use object_store::ObjectStore;
 use scry_block::block_path;
 use scry_catalog::{Catalog, CatalogEntry};
-use tracing::warn;
 
 use crate::bloom_cache::BloomCache;
 use crate::label_enrich::{
-    expr_references_labels, freeze_fp_labels, labels_field, labels_map_field_names, FpAcc,
-    FpLabels, LabelEnrichExec,
+    expr_references_labels, labels_field, labels_map_field_names, FpLabels, LabelCollector,
+    LabelEnrichExec,
 };
 use crate::logs_normalize::{physical_schema as logs_physical_schema, LogsNormalizeExec};
-use crate::postings;
 use crate::postings_cache::PostingsCache;
+use crate::resolve::{BodyFilter, Resolver};
 use crate::table::{object_store_url_for, time_overlaps};
 use crate::Query;
 
@@ -481,90 +480,24 @@ pub async fn build_logs_table_from_candidates(
         }
     };
 
-    let mut blocks: Vec<LogsBlockEntry> = Vec::with_capacity(candidates.len());
-    // Accumulates `fingerprint → {(name, value)}` across every surviving
-    // block's postings sidecar; frozen into the table's `fp_labels` map
-    // below. Fingerprints are global, so a stream resolves to the same
-    // labels in every block — duplicates collapse in the `BTreeSet`.
-    let mut fp_acc: FpAcc = FpAcc::new();
-    let matchers_empty = q.matchers.is_empty();
-    for entry in candidates {
-        // ── Body-bloom skip (full-text accelerator) ────────────────
-        //
-        // If the query carries a `body_contains` substring and this
-        // block's bloom sidecar authoritatively rules it out, drop the
-        // block before any postings or parquet I/O. The exact
-        // `contains(body, pat)` predicate added in `LogsTable::scan`
-        // remains the correctness backstop for survivors, so a bloom
-        // false positive only costs a scan and a missing/bad bloom just
-        // means "don't skip" (see `body_bloom::block_excluded_by_bloom`).
-        if let Some(pat) = q.body_contains.as_deref() {
-            let excluded = match bloom_cache {
-                Some(bc) => bc.block_excluded(store.clone(), &entry.meta, pat).await,
-                None => {
-                    crate::body_bloom::block_excluded_by_bloom(store.clone(), &entry.meta, pat)
-                        .await
-                }
-            };
-            if excluded {
-                continue;
-            }
-        }
-
-        // PostingsCache is signal-agnostic (keyed by block UUID +
-        // matcher set), so the metrics infrastructure carries over
-        // unchanged. The empty-matcher fallback inside the cache /
-        // resolver fetches `meta.all_fingerprints` from the
-        // sidecar — same shape both signals populate.
-        let resolved = match cache {
-            Some(c) => c.resolve(store.clone(), &entry.meta, &q.matchers).await?,
-            None => postings::resolve_fingerprints(store.clone(), &entry.meta, &q.matchers).await?,
-        };
-        match resolved {
-            None => {
-                // Postings intersect was empty → block fully pruned.
-                // Drop it before it ever reaches DataFusion.
-            }
-            Some(set) => {
-                let fp_set = if matchers_empty {
-                    None
-                } else {
-                    let mut v: Vec<u64> = set.into_iter().collect();
-                    v.sort_unstable();
-                    Some(Arc::new(v))
-                };
-
-                // Invert this block's full postings index into the
-                // `fingerprint → labels` accumulator so the synthesised
-                // `labels` column can be populated at scan time. For
-                // matcher queries the index is already cached (resolve
-                // fetched it); the empty-matcher path resolves via
-                // `meta.json`, so this is the one extra GET that surfaces
-                // labels — and it's cached for subsequent queries. A
-                // missing/bad sidecar is non-fatal: labels just don't
-                // appear for that block's streams.
-                let index = match cache {
-                    Some(c) => c.get_or_fetch(store.clone(), &entry.meta).await,
-                    None => postings::fetch_and_parse_postings(store.clone(), &entry.meta)
-                        .await
-                        .map(Arc::new),
-                };
-                match index {
-                    Ok(index) => index.invert_into(&mut fp_acc),
-                    Err(e) => warn!(
-                        uuid = %entry.meta.uuid,
-                        error = %e,
-                        "logs label join: postings fetch failed; labels omitted for this block"
-                    ),
-                }
-
-                blocks.push(LogsBlockEntry { entry, fp_set });
-            }
-        }
+    let mut labels = LabelCollector::default();
+    let blocks = Resolver {
+        store,
+        cache,
+        matchers: &q.matchers,
+        body: q.body_contains.as_deref().map(|pattern| BodyFilter {
+            pattern,
+            cache: bloom_cache,
+        }),
     }
-
-    // Freeze the accumulator into the shared `fingerprint → labels` map.
-    let fp_labels: FpLabels = freeze_fp_labels(fp_acc);
+    .resolve(candidates, Some(&mut labels))
+    .await?
+    .into_iter()
+    .map(|block| LogsBlockEntry {
+        entry: block.entry,
+        fp_set: block.fp_set,
+    })
+    .collect();
 
     LogsTable::new(
         &bucket,
@@ -572,7 +505,7 @@ pub async fn build_logs_table_from_candidates(
         q.ts_min,
         q.ts_max,
         q.body_contains.clone(),
-        Arc::new(fp_labels),
+        Arc::new(labels.finish()),
     )
     .map_err(|e| anyhow::anyhow!("constructing LogsTable: {e}"))
 }

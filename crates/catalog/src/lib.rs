@@ -2149,8 +2149,7 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogEntry> {
             // through `reconcile_from_bucket` / read the sidecar.
             series_types: None,
             // Likewise: the full fingerprint list lives only in the
-            // sidecar. Callers that hit the empty-matcher fallback
-            // read the sidecar (see `scry_query::postings`).
+            // sidecar.
             all_fingerprints: None,
             has_body_bloom: has_body_bloom_raw != 0,
             body_bloom_size_bytes: body_bloom_size_bytes.map(|v| v as u64),

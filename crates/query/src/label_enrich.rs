@@ -11,7 +11,7 @@
 //! first-class result column without re-ingesting any data.
 
 use std::any::Any;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -29,20 +29,89 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 
+use crate::postings_cache::PostingsIndex;
+
 /// A stream/series' resolved labels: `(name, value)` pairs, deduplicated and
-/// sorted (the `BTreeSet` build order is preserved on freeze). `Arc<str>`
+/// sorted by name. `Arc<str>`
 /// so the same label strings are shared across fingerprints without
 /// re-allocating per row at scan time.
-pub type LabelPairs = Arc<Vec<(Arc<str>, Arc<str>)>>;
+pub type LabelPairs = Arc<Vec<LabelPair>>;
+
+/// One interned `(name, value)` label.
+pub type LabelPair = (Arc<str>, Arc<str>);
 
 /// `fingerprint → labels` map for a query's candidate blocks, built by
 /// inverting their postings sidecars. Shared (`Arc`) into the scan plan so
 /// [`LabelEnrichExec`] can attach labels to each row.
 pub type FpLabels = HashMap<u64, LabelPairs>;
 
-/// The mutable accumulator that a block's `PostingsIndex::invert_into`
-/// merges into; frozen into an [`FpLabels`] by [`freeze_fp_labels`].
-pub type FpAcc = HashMap<u64, BTreeSet<(String, String)>>;
+/// Builds an [`FpLabels`] from the postings indexes of a query's blocks.
+///
+/// A fingerprint is a hash of its labels, so it has the same labels in every
+/// block: they are taken from the first block that has it. Each distinct label
+/// string of a block is allocated once and shared by all its fingerprints.
+#[derive(Debug, Default)]
+pub struct LabelCollector {
+    /// `fingerprint → (block it came from, labels)`.
+    by_fp: HashMap<u64, (usize, Vec<LabelPair>)>,
+    blocks: usize,
+}
+
+impl LabelCollector {
+    /// Add the labels of `wanted` (sorted), or of every fingerprint in `index`
+    /// when `None`.
+    pub fn add_block(&mut self, index: &PostingsIndex, wanted: Option<&[u64]>) {
+        let missing: Option<Vec<u64>> = wanted.map(|fps| {
+            fps.iter()
+                .copied()
+                .filter(|fp| !self.by_fp.contains_key(fp))
+                .collect()
+        });
+        if missing.as_ref().is_some_and(|fps| fps.is_empty()) {
+            return;
+        }
+        let block = self.blocks;
+        self.blocks += 1;
+
+        for (name, values) in index.iter() {
+            let mut shared_name: Option<Arc<str>> = None;
+            for (value, fps) in values {
+                let mut shared_value: Option<Arc<str>> = None;
+                for fp in fps.iter() {
+                    if let Some(missing) = &missing {
+                        if missing.binary_search(fp).is_err() {
+                            continue;
+                        }
+                    }
+                    let (from, labels) =
+                        self.by_fp.entry(*fp).or_insert_with(|| (block, Vec::new()));
+                    if *from == block {
+                        labels.push((
+                            shared_name
+                                .get_or_insert_with(|| Arc::from(name.as_str()))
+                                .clone(),
+                            shared_value
+                                .get_or_insert_with(|| Arc::from(value.as_str()))
+                                .clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The collected labels, each list sorted by name.
+    pub fn finish(self) -> FpLabels {
+        self.by_fp
+            .into_iter()
+            .map(|(fp, (_, mut labels))| {
+                labels.sort_unstable();
+                labels.shrink_to_fit();
+                (fp, Arc::new(labels))
+            })
+            .collect()
+    }
+}
 
 /// The `labels` column appended to a table by the query-side label join. A
 /// `Map<Utf8,Utf8>` carrying a stream/series' resolved labels, which live
@@ -78,21 +147,6 @@ pub fn labels_map_field_names() -> MapFieldNames {
         key: "keys".to_string(),
         value: "values".to_string(),
     }
-}
-
-/// Freeze a per-block accumulator into the shared `fingerprint → labels`
-/// map, interning each string once via `Arc<str>`.
-pub fn freeze_fp_labels(fp_acc: FpAcc) -> FpLabels {
-    fp_acc
-        .into_iter()
-        .map(|(fp, pairs)| {
-            let v: Vec<(Arc<str>, Arc<str>)> = pairs
-                .into_iter()
-                .map(|(k, val)| (Arc::from(k.as_str()), Arc::from(val.as_str())))
-                .collect();
-            (fp, Arc::new(v))
-        })
-        .collect()
 }
 
 /// Does `expr` reference the synthesised `labels` column? Such filters can't
@@ -263,4 +317,65 @@ fn enrich_batch(
     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
     columns.push(Arc::new(labels));
     RecordBatch::try_new(out_schema.clone(), columns).map_err(DataFusionError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index(entries: &[(&str, &str, &[u64])]) -> PostingsIndex {
+        let mut by_name: HashMap<String, HashMap<String, Arc<Vec<u64>>>> = HashMap::new();
+        for (name, value, fps) in entries {
+            by_name
+                .entry(name.to_string())
+                .or_default()
+                .insert(value.to_string(), Arc::new(fps.to_vec()));
+        }
+        PostingsIndex::new(by_name)
+    }
+
+    fn pairs(labels: &FpLabels, fp: u64) -> Vec<(&str, &str)> {
+        labels[&fp].iter().map(|(k, v)| (&**k, &**v)).collect()
+    }
+
+    #[test]
+    fn collects_only_the_wanted_fingerprints_sorted_by_name() {
+        let mut collector = LabelCollector::default();
+        collector.add_block(
+            &index(&[
+                ("service", "api", &[1, 2, 3]),
+                ("env", "prod", &[1, 3]),
+                ("env", "stage", &[2]),
+            ]),
+            Some(&[1, 2]),
+        );
+        let labels = collector.finish();
+        assert_eq!(labels.len(), 2);
+        assert_eq!(pairs(&labels, 1), [("env", "prod"), ("service", "api")]);
+        assert_eq!(pairs(&labels, 2), [("env", "stage"), ("service", "api")]);
+    }
+
+    #[test]
+    fn a_fingerprint_seen_in_several_blocks_gets_its_labels_once() {
+        for wanted in [None, Some([1u64, 2].as_slice())] {
+            let mut collector = LabelCollector::default();
+            collector.add_block(&index(&[("env", "prod", &[1]), ("job", "a", &[1])]), wanted);
+            collector.add_block(
+                &index(&[("env", "prod", &[1, 2]), ("job", "a", &[1, 2])]),
+                wanted,
+            );
+            let labels = collector.finish();
+            assert_eq!(pairs(&labels, 1), [("env", "prod"), ("job", "a")]);
+            assert_eq!(pairs(&labels, 2), [("env", "prod"), ("job", "a")]);
+        }
+    }
+
+    #[test]
+    fn label_strings_are_shared_between_fingerprints() {
+        let mut collector = LabelCollector::default();
+        collector.add_block(&index(&[("env", "prod", &[1, 2])]), None);
+        let labels = collector.finish();
+        assert!(Arc::ptr_eq(&labels[&1][0].0, &labels[&2][0].0));
+        assert!(Arc::ptr_eq(&labels[&1][0].1, &labels[&2][0].1));
+    }
 }

@@ -52,6 +52,7 @@ pub mod metrics_sql;
 pub mod postings;
 pub mod postings_cache;
 pub mod profiles;
+mod resolve;
 pub mod result_cache;
 mod table;
 pub mod traces;
@@ -65,9 +66,9 @@ use datafusion::prelude::DataFrame;
 use object_store::ObjectStore;
 use scry_catalog::{Catalog, CatalogEntry};
 use serde::{Deserialize, Serialize};
-use tracing::warn;
 
-use crate::label_enrich::{freeze_fp_labels, FpAcc};
+use crate::label_enrich::LabelCollector;
+use crate::resolve::Resolver;
 
 pub use bloom_cache::{
     BloomCache, BloomCacheConfig, BloomCacheResidency, BloomCacheStats,
@@ -79,7 +80,6 @@ pub use metadata::{
     collect_label_names, collect_label_values, meta_query, LabelMetadataConfig,
     LabelMetadataCoordinator, LabelMetadataStats, MetaError,
 };
-pub use postings::resolve_fingerprints;
 pub use postings_cache::{
     PostingsCache, PostingsCacheConfig, PostingsCacheStats, PostingsIndex,
     DEFAULT_BUDGET_BYTES as DEFAULT_POSTINGS_CACHE_BYTES,
@@ -119,11 +119,8 @@ pub use traces::{
 ///
 /// An empty `matchers` set returns every series/stream in every
 /// overlapping block — useful as a "scan everything" sanity
-/// primitive. The fingerprint set for the empty-matcher case is
-/// derived from `BlockMeta::all_fingerprints` (sidecar JSON)
-/// rather than from a postings scan, since the postings file is
-/// keyed by `(label_name, label_value)` and has no natural
-/// "all-fingerprints" row.
+/// primitive. It needs no fingerprint filter, so it reads no
+/// postings sidecar unless labels are wanted.
 ///
 /// When a signal eventually diverges (logs gaining body-substring
 /// predicates in the tantivy phase, traces gaining trace-id
@@ -278,90 +275,25 @@ pub async fn build_metrics_table_from_candidates(
         }
     };
 
-    // ── Step 2: postings resolve (per block) ──────────────────────
-    //
-    // Serial for now — at v0.2/v0.3 scale (≤ low hundreds of blocks
-    // per query) the dominant cost is the parquet scan, not the
-    // postings GETs. If postings start dominating a query, the v0.2
-    // querier's `buffer_unordered` is the template — but the right
-    // answer is probably to cache the sidecar contents (blocks are
-    // immutable; v0.3 step 3 does exactly that via `PostingsCache`).
-    //
-    // v0.3 step 4: we keep each block's fingerprint set *separately*
-    // rather than unioning them. `MetricsTable::scan` emits one
-    // `DataSourceExec` per block with that block's own fp predicate,
-    // which lets row-group pruning fire against the tightest possible
-    // set per file.
-    let mut blocks: Vec<BlockEntry> = Vec::with_capacity(candidates.len());
-    let matchers_empty = q.matchers.is_empty();
-    // Opt-in fingerprint→label join (D-058): accumulate `fingerprint → labels`
-    // by inverting each surviving block's postings sidecar. `None` unless the
-    // query asked for it, so a label-less query never inverts anything.
-    let mut fp_acc: Option<FpAcc> = q.with_labels.then(FpAcc::new);
-    for entry in candidates {
-        // Use the cache when one is provided. The cache resolves
-        // empty matchers via the un-cached fallback path so callers
-        // don't have to branch on `matchers.is_empty()` themselves.
-        let resolved = match cache {
-            Some(c) => c.resolve(store.clone(), &entry.meta, &q.matchers).await?,
-            None => postings::resolve_fingerprints(store.clone(), &entry.meta, &q.matchers).await?,
-        };
-        match resolved {
-            None => {
-                // Postings intersect was empty → block fully pruned;
-                // don't even add it to `blocks`. Preserves the v0.2
-                // "matched 0 fingerprints (postings pruned)" outcome
-                // — DataFusion never opens the parquet.
-            }
-            Some(set) => {
-                let fp_set = if matchers_empty {
-                    // Empty matcher set deliberately skips attaching a
-                    // fingerprint filter — the v0.2 contract is "return
-                    // every sample in every overlapping block".
-                    None
-                } else {
-                    // Sort once for stable test output and slightly
-                    // tighter physical-eval (DataFusion's `InListExpr`
-                    // handles either shape, but sorted means
-                    // predictable + better row-group min/max
-                    // alignment).
-                    let mut v: Vec<u64> = set.into_iter().collect();
-                    v.sort_unstable();
-                    Some(Arc::new(v))
-                };
-                // Labels wanted → invert this surviving block's postings into
-                // the accumulator. The matcher resolve above already fetched +
-                // cached the parsed index (`PostingsCache::resolve` calls
-                // `get_or_fetch` internally), so with a cache present this is a
-                // cache hit and adds no object-store I/O. Only the empty-matcher
-                // path (which resolves fingerprints from the meta sidecar, not
-                // the postings) pays one postings GET per block for the labels.
-                // A fetch failure is non-fatal: labels for this block are simply
-                // omitted (each row still carries an — empty — `labels` map).
-                if let Some(acc) = fp_acc.as_mut() {
-                    let index = match cache {
-                        Some(c) => c.get_or_fetch(store.clone(), &entry.meta).await,
-                        None => postings::fetch_and_parse_postings(store.clone(), &entry.meta)
-                            .await
-                            .map(Arc::new),
-                    };
-                    match index {
-                        Ok(idx) => idx.invert_into(acc),
-                        Err(e) => warn!(
-                            block = %entry.meta.uuid,
-                            error = %e,
-                            "metrics label join: postings fetch failed; labels omitted for this block"
-                        ),
-                    }
-                }
-                blocks.push(BlockEntry { entry, fp_set });
-            }
-        }
+    // Each block keeps its own fingerprint set rather than a union:
+    // `MetricsTable::scan` emits one `DataSourceExec` per block with that
+    // block's predicate, so row-group pruning works against the tightest set.
+    let mut labels = q.with_labels.then(LabelCollector::default);
+    let blocks = Resolver {
+        store,
+        cache,
+        matchers: &q.matchers,
+        body: None,
     }
-
-    // Freeze the accumulator (when labels were requested) into the shared
-    // `fingerprint → labels` map handed to the table.
-    let fp_labels = fp_acc.map(|acc| Arc::new(freeze_fp_labels(acc)));
+    .resolve(candidates, labels.as_mut())
+    .await?
+    .into_iter()
+    .map(|block| BlockEntry {
+        entry: block.entry,
+        fp_set: block.fp_set,
+    })
+    .collect();
+    let fp_labels = labels.map(|labels| Arc::new(labels.finish()));
 
     MetricsTable::new(&bucket, blocks, q.ts_min, q.ts_max, fp_labels)
         .map_err(|e| anyhow::anyhow!("constructing MetricsTable: {e}"))

@@ -36,14 +36,9 @@
 //!   entry is still being populated; the eviction loop refuses to
 //!   touch it. Otherwise a giant pending fetch could evict itself
 //!   between `get_or_try_init` returning and the weight-update step.
-//! - **Empty-matcher path is not cached.** That code path reads
-//!   `meta.json` to enumerate every fingerprint in the block — a
-//!   diagnostic "scan everything" mode, not the hot query shape.
-//!   It falls straight through to the existing
-//!   [`crate::postings::resolve_fingerprints`] which has its own
-//!   `meta.json` GET.
-//! - **No memory budget for the empty-matcher fallback either.** If
-//!   that path ever shows up in a profile, give it its own cache.
+//! - **Fills are admitted by count and by bytes.** Queries resolve many
+//!   blocks at once, so the reads and decodes in progress are bounded
+//!   across all of them: many small sidecars, or a few large ones.
 //!
 //! ## What the budget covers
 //!
@@ -55,7 +50,7 @@
 //! Reality is ±30% depending on hash table load factor and allocator
 //! behaviour, but the order of magnitude is what matters for capacity planning.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -67,7 +62,7 @@ use tokio::sync::{OnceCell, Semaphore};
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::postings::{fetch_and_parse_postings, intersect_matchers};
+use crate::postings::fetch_and_parse_postings;
 use crate::result_cache::ReleaseReport;
 
 /// Default byte budget for the postings cache: 256 MiB. Postings
@@ -76,7 +71,12 @@ use crate::result_cache::ReleaseReport;
 pub const DEFAULT_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum distinct postings sidecars fetched/decoded concurrently. Duplicate
 /// requests still share one `OnceCell` fill and consume only one permit.
-pub const DEFAULT_MAX_CONCURRENT_FILLS: usize = 4;
+pub const DEFAULT_MAX_CONCURRENT_FILLS: usize = 16;
+/// Maximum total stored size of the sidecars being fetched/decoded. Decoded
+/// they take roughly three times as much.
+pub const DEFAULT_MAX_FILL_BYTES: usize = 32 * 1024 * 1024;
+/// Granularity of the byte admission; keeps the permits within `u32`.
+const FILL_UNIT_BYTES: usize = 1024;
 
 /// Postings cache configuration. Read from env via
 /// [`PostingsCacheConfig::from_env`] or built directly.
@@ -87,6 +87,9 @@ pub struct PostingsCacheConfig {
     pub budget_bytes: usize,
     /// Maximum distinct cold fills executing concurrently.
     pub max_concurrent_fills: usize,
+    /// Maximum total stored size of those fills. A sidecar larger than this,
+    /// or of unknown size, is filled alone.
+    pub max_fill_bytes: usize,
 }
 
 impl Default for PostingsCacheConfig {
@@ -94,6 +97,7 @@ impl Default for PostingsCacheConfig {
         Self {
             budget_bytes: DEFAULT_BUDGET_BYTES,
             max_concurrent_fills: DEFAULT_MAX_CONCURRENT_FILLS,
+            max_fill_bytes: DEFAULT_MAX_FILL_BYTES,
         }
     }
 }
@@ -220,29 +224,10 @@ impl PostingsIndex {
         }
     }
 
-    /// Invert this `(name → value → fingerprints)` index into a
-    /// per-fingerprint label set, merging the result into `acc`.
-    ///
-    /// Each stored `(name, value)` entry contributes its pair to every
-    /// fingerprint that carries it. The logs query path calls this across
-    /// the candidate blocks to build the `fingerprint → labels` map it
-    /// uses to surface stream labels as a result column — fingerprints are
-    /// global xxh3 hashes, so the same stream resolves to the same labels
-    /// in every block. `acc` is a `BTreeSet` so the resulting label list is
-    /// deduplicated and in a stable order.
-    pub fn invert_into(
-        &self,
-        acc: &mut HashMap<u64, std::collections::BTreeSet<(String, String)>>,
-    ) {
-        for (name, inner) in &self.entries {
-            for (value, fps) in inner {
-                for &fp in fps.iter() {
-                    acc.entry(fp)
-                        .or_default()
-                        .insert((name.clone(), value.clone()));
-                }
-            }
-        }
+    /// Every label name with its values and their fingerprints. Order is
+    /// arbitrary.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &HashMap<String, Arc<Vec<u64>>>)> {
+        self.entries.iter()
     }
 
     fn estimate(entries: &HashMap<String, HashMap<String, Arc<Vec<u64>>>>) -> usize {
@@ -302,11 +287,19 @@ pub struct PostingsCache {
     fetch_errors: AtomicU64,
     fetch_nanos: AtomicU64,
     fill_permits: Arc<Semaphore>,
+    /// Admission by stored size, in [`FILL_UNIT_BYTES`] units.
+    fill_byte_permits: Arc<Semaphore>,
+    fill_byte_units: u32,
 }
 
 impl PostingsCache {
     pub fn new(cfg: PostingsCacheConfig) -> Self {
+        let fill_byte_units =
+            u32::try_from((cfg.max_fill_bytes / FILL_UNIT_BYTES).clamp(1, Semaphore::MAX_PERMITS))
+                .unwrap_or(u32::MAX);
         Self {
+            fill_byte_permits: Arc::new(Semaphore::new(fill_byte_units as usize)),
+            fill_byte_units,
             state: Mutex::new(LruState {
                 map: LinkedHashMap::new(),
                 bytes_in: 0,
@@ -385,32 +378,19 @@ impl PostingsCache {
         Ok(report)
     }
 
-    /// Resolve AND'd matchers to the fingerprint set that overlaps
-    /// every matcher in the given block, using the cache where
-    /// possible. Same return contract as
-    /// [`crate::postings::resolve_fingerprints`]:
-    /// - `Ok(None)` — at least one matcher had no hits; block prunes.
-    /// - `Ok(Some(set))` — non-empty intersection.
-    ///
-    /// Empty matchers fall through to the un-cached free function.
-    pub async fn resolve(
-        &self,
-        store: Arc<dyn ObjectStore>,
-        meta: &BlockMeta,
-        matchers: &[(String, String)],
-    ) -> Result<Option<HashSet<u64>>> {
-        if matchers.is_empty() {
-            // The empty-matcher path uses meta.json, not
-            // postings.parquet, and is diagnostic. Skip the cache.
-            return crate::postings::resolve_fingerprints(store, meta, matchers).await;
+    /// Byte-admission units a fill of `meta`'s sidecar takes: at least one, at
+    /// most all of them.
+    fn fill_units(&self, meta: &BlockMeta) -> u32 {
+        match meta.postings_size_bytes {
+            Some(bytes) => u32::try_from(bytes.div_ceil(FILL_UNIT_BYTES as u64))
+                .unwrap_or(u32::MAX)
+                .clamp(1, self.fill_byte_units),
+            None => self.fill_byte_units,
         }
-        let index = self.get_or_fetch(store, meta).await?;
-        Ok(intersect_matchers(&index, matchers))
     }
 
-    /// Core single-flight + LRU logic. Public for callers (and tests)
-    /// that want the parsed index itself (e.g., to inspect how big a
-    /// block's postings are).
+    /// The block's parsed index, from the cache or object storage:
+    /// single-flight + LRU logic.
     pub async fn get_or_fetch(
         &self,
         store: Arc<dyn ObjectStore>,
@@ -454,6 +434,8 @@ impl PostingsCache {
         let store_for_fetch = store.clone();
         let meta_for_fetch = meta.clone();
         let permits = self.fill_permits.clone();
+        let byte_permits = self.fill_byte_permits.clone();
+        let fill_units = self.fill_units(meta);
         // Timed around `get_or_try_init` rather than around the fetch itself, so
         // the number covers what the *caller* actually waited for: the fill for
         // the single-flight winner, the fill's remaining duration for anyone who
@@ -500,6 +482,10 @@ impl PostingsCache {
                 // additional capacity.
                 let _permit = permits
                     .acquire_owned()
+                    .await
+                    .expect("postings fill semaphore is never closed");
+                let _byte_permits = byte_permits
+                    .acquire_many_owned(fill_units)
                     .await
                     .expect("postings fill semaphore is never closed");
                 fetch_and_parse_postings(store_for_fetch, &meta_for_fetch)
@@ -878,11 +864,13 @@ mod tests {
         let one = PostingsCache::new(PostingsCacheConfig {
             budget_bytes: 1024,
             max_concurrent_fills: 0,
+            ..Default::default()
         });
         assert_eq!(one.fill_permits.available_permits(), 1);
         let many = PostingsCache::new(PostingsCacheConfig {
             budget_bytes: 1024,
             max_concurrent_fills: 3,
+            ..Default::default()
         });
         assert_eq!(many.fill_permits.available_permits(), 3);
     }

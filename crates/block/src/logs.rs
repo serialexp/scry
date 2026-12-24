@@ -20,8 +20,7 @@
 //!   reason as metrics' labels-on-samples decision.
 //! - `<block>.meta.json` — the catalog's source of truth for block
 //!   existence; carries `has_postings`/`postings_size_bytes` plus
-//!   the per-block `all_fingerprints` list that empty-matcher
-//!   queries materialise without scanning the postings file.
+//!   the per-block `all_fingerprints` list.
 //!
 //! Wire input is `LogsBatch { streams: Vec<LogStream { entries:
 //! Vec<LogEntry> }> }` (see `scry_proto::generated`). Each batch
@@ -909,9 +908,7 @@ impl LogsBlockBuilder {
             postings_size_bytes: Some(postings_size),
             // Logs have no per-fingerprint type metadata (no
             // counter-vs-gauge equivalent). `series_types` stays
-            // `None`; queries that need the full fingerprint set use
-            // `all_fingerprints` instead — the signal-agnostic shape
-            // that drives `scry_query::postings::resolve_fingerprints`.
+            // `None`; `all_fingerprints` is the signal-agnostic list.
             series_types: None,
             all_fingerprints: Some(all_fingerprints),
             has_body_bloom: bloom_bytes.is_some(),

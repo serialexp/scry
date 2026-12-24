@@ -308,9 +308,7 @@ async fn logs_querier_end_to_end() {
 
     // ── 5. Empty matchers → all 500 rows (300 + 200) ──────────────
     //
-    // Drives the postings.rs empty-matcher fallback through
-    // `meta.all_fingerprints` (the new signal-agnostic field), not
-    // the metrics-only `series_types`.
+    // No matcher means no fingerprint filter at all.
     let q5 = Query::default();
     let (batches, _plan) = run_query(&catalog, store.clone(), &q5).await;
     assert_eq!(total_rows(&batches), 500);

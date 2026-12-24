@@ -1777,6 +1777,7 @@ mod tests {
                 Arc::new(PostingsCache::new(PostingsCacheConfig {
                     budget_bytes: 1024,
                     max_concurrent_fills: 1,
+                    ..Default::default()
                 })),
                 Arc::new(LabelMetadataCoordinator::default()),
                 Arc::new(BloomCache::new(BloomCacheConfig {

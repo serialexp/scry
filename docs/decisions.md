@@ -948,7 +948,8 @@ is the signal-agnostic shape both block builders populate, and
 `scry-query::postings::resolve_fingerprints` now drives off it. The
 old `series_types` field stays populated for metrics blocks (type-
 aware queries don't exist yet but will) but is no longer the
-empty-matcher read path.
+empty-matcher read path. *(Superseded 2026-12: a query without matchers
+applies no fingerprint filter, so it no longer reads either list.)*
 
 The catalog (`signal` is just a column; index already covers
 `(signal, date, ts_min, ts_max)`), the WAL (subdirectory is keyed off
