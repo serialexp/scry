@@ -50,7 +50,7 @@ use datafusion::datasource::memory::DataSourceExec;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
+use datafusion::logical_expr::{col, Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::expressions::{lit as physical_lit, Column};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -88,6 +88,52 @@ fn metrics_table_schema() -> SchemaRef {
         .collect();
     fields.push(labels_field());
     Arc::new(Schema::new(fields))
+}
+
+/// For a filter that only asks whether a row is a structured point, which of
+/// the two it wants: `Some(true)` for `point IS NOT NULL`, `Some(false)` for
+/// `point IS NULL`.
+fn point_presence(filter: &Expr) -> Option<bool> {
+    let (expr, present) = match filter {
+        Expr::IsNotNull(expr) => (expr, true),
+        Expr::IsNull(expr) => (expr, false),
+        _ => return None,
+    };
+    matches!(expr.as_ref(), Expr::Column(column) if column.name == "point").then_some(present)
+}
+
+/// The filter that answers [`point_presence`] from the block's own columns, or
+/// `None` when it holds for every row.
+///
+/// `point` is a struct of some 70 Parquet columns, and the Parquet reader
+/// cannot filter on a struct: it would decode all of them just to see which
+/// rows have one. Every structured point is written together with the ID of
+/// its descriptor, and no other row has one, so that single column answers it.
+/// Version 2 stored the point as one binary column, and version 1 had none; a
+/// caller asking for points skips version 1 blocks altogether.
+fn point_filter(present: bool, schema_version: u32) -> Option<Expr> {
+    let column = match schema_version {
+        1 => return None,
+        2 => col("point"),
+        _ => col("descriptor_id"),
+    };
+    Some(if present {
+        column.is_not_null()
+    } else {
+        column.is_null()
+    })
+}
+
+/// Whether a block stores `column` as the current schema does, so that a
+/// filter written for the table can run on the block's file.
+fn same_column(block: &Schema, current: &Schema, column: &str) -> bool {
+    match (
+        block.field_with_name(column),
+        current.field_with_name(column),
+    ) {
+        (Ok(block), Ok(current)) => block.data_type() == current.data_type(),
+        _ => false,
+    }
 }
 
 /// Build the `s3://<bucket>` URL we register the object store under
@@ -285,13 +331,14 @@ impl TableProvider for MetricsTable {
             let branch_df_schema = DFSchema::try_from(branch_schema.clone())?;
             let mut block_filters: Vec<Expr> = filters
                 .iter()
-                .filter(|filter| {
-                    filter
+                .filter_map(|filter| match point_presence(filter) {
+                    Some(present) => point_filter(present, schema_version),
+                    None => filter
                         .column_refs()
                         .iter()
-                        .all(|column| branch_schema.index_of(&column.name).is_ok())
+                        .all(|column| same_column(&branch_schema, &physical_schema, &column.name))
+                        .then(|| filter.clone()),
                 })
-                .cloned()
                 .collect();
             if let Some(fp_set) = fp_set {
                 // Materialise the IN-list. DataFusion's `InListExpr`
@@ -301,19 +348,16 @@ impl TableProvider for MetricsTable {
                     .iter()
                     .map(|fp| Expr::Literal(ScalarValue::UInt64(Some(*fp)), None))
                     .collect();
-                block_filters
-                    .push(datafusion::logical_expr::col("series_fingerprint").in_list(lits, false));
+                block_filters.push(col("series_fingerprint").in_list(lits, false));
             }
             if let Some(min) = self.ts_min {
                 block_filters.push(
-                    datafusion::logical_expr::col("ts_unix_nano")
-                        .gt_eq(Expr::Literal(ScalarValue::UInt64(Some(min)), None)),
+                    col("ts_unix_nano").gt_eq(Expr::Literal(ScalarValue::UInt64(Some(min)), None)),
                 );
             }
             if let Some(max) = self.ts_max {
                 block_filters.push(
-                    datafusion::logical_expr::col("ts_unix_nano")
-                        .lt_eq(Expr::Literal(ScalarValue::UInt64(Some(max)), None)),
+                    col("ts_unix_nano").lt_eq(Expr::Literal(ScalarValue::UInt64(Some(max)), None)),
                 );
             }
 
@@ -373,7 +417,13 @@ impl TableProvider for MetricsTable {
 
         // Build the physical scan plan (the parquet union), producing the
         // physical columns only. The `labels` enrichment is layered on after.
-        let scan_plan: Arc<dyn ExecutionPlan> = if self.blocks.is_empty() {
+        let only_structured = filters.iter().any(|f| point_presence(f) == Some(true));
+        let blocks: Vec<&BlockEntry> = self
+            .blocks
+            .iter()
+            .filter(|block| !(only_structured && block.entry.meta.schema_version == 1))
+            .collect();
+        let scan_plan: Arc<dyn ExecutionPlan> = if blocks.is_empty() {
             // No overlapping blocks. Emit a single empty `DataSourceExec` (no
             // files) with the physical schema preserved so downstream
             // operators have a typed input — `SELECT count(*) FROM metrics`
@@ -386,8 +436,8 @@ impl TableProvider for MetricsTable {
                 .with_limit(limit);
             DataSourceExec::from_data_source(builder.build())
         } else {
-            let mut branches: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(self.blocks.len());
-            for block in &self.blocks {
+            let mut branches: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(blocks.len());
+            for block in blocks {
                 let meta = &block.entry.meta;
                 let path = block_path(
                     &meta.signal,
@@ -437,11 +487,17 @@ impl TableProvider for MetricsTable {
         // pruning we do (row-group stats + row filter) may produce false
         // positives at the row level, so DataFusion keeps those filters at the
         // `FilterExec` layer too as a safety net.
+        //
+        // `point IS [NOT] NULL` is `Exact`, because re-checking it above the
+        // scan would mean reading the whole `point` struct: see
+        // [`point_filter`].
         Ok(filters
             .iter()
             .map(|f| {
                 if expr_references_labels(f) {
                     TableProviderFilterPushDown::Unsupported
+                } else if point_presence(f).is_some() {
+                    TableProviderFilterPushDown::Exact
                 } else {
                     TableProviderFilterPushDown::Inexact
                 }

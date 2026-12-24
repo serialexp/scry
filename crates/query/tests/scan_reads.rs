@@ -2,14 +2,27 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::array::{
+    ArrayRef, BinaryArray, Float64Array, Int64Array, RecordBatch, UInt32Array, UInt64Array,
+    UInt8Array,
+};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::physical_plan::{collect, ExecutionPlan};
 use datafusion::prelude::SessionContext;
 use object_store::memory::InMemory;
-use object_store::ObjectStore;
-use scry_block::{BlockBuilder, BlockBuilderConfig, LogsBlockBuilder, MetricsBlockBuilder};
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
+use parquet::arrow::ArrowWriter;
+use scry_block::{
+    block_path, BlockBuilder, BlockBuilderConfig, LogsBlockBuilder, MetricsBlockBuilder,
+};
 use scry_catalog::{Catalog, CatalogEntry};
+use scry_proto::generated::{
+    IntegerValueV2Input, MetricDescriptorV2, MetricNumberV2, MetricNumberV2Value, MetricPointV2,
+    MetricPointV2Value, ScalarPointV2Input,
+};
 use scry_proto::streaming::{LogsAppender, MetricsAppender};
+use scry_proto::streaming_v2::MetricsV2Appender;
 use scry_query::{
     list_logs_candidates, list_metrics_candidates, register_logs_table_from_candidates,
     register_metrics_table_from_candidates, Query,
@@ -170,4 +183,176 @@ async fn series_names_are_joined_without_reading_descriptors_or_points() {
 | 1.0   | api | 7  |
 +-------+-----+----+"
     );
+}
+
+fn structured(ts: u64, value: i64) -> (MetricDescriptorV2, MetricPointV2) {
+    let descriptor = MetricDescriptorV2 {
+        id: 1,
+        name: "requests".into(),
+        description: String::new(),
+        unit: "1".into(),
+        metric_kind: 1,
+        temporality: 2,
+        monotonic: 1,
+        resource_attrs: vec![],
+        scope_name: String::new(),
+        scope_version: String::new(),
+        scope_attrs: vec![],
+    };
+    let point = MetricPointV2 {
+        value: MetricPointV2Value::ScalarPointV2(
+            ScalarPointV2Input {
+                descriptor_id: 1,
+                start_unix_nano: 1,
+                ts_unix_nano: ts,
+                flags: 0,
+                attributes: vec![],
+                exemplars: vec![],
+                number: MetricNumberV2 {
+                    value: MetricNumberV2Value::IntegerValueV2(
+                        IntegerValueV2Input { value }.into(),
+                    ),
+                },
+            }
+            .into(),
+        ),
+    };
+    (descriptor, point)
+}
+
+/// Store `batch` as a metrics block of an older schema version.
+async fn put_old_block(
+    store: &InMemory,
+    like: &CatalogEntry,
+    version: u32,
+    batch: RecordBatch,
+) -> CatalogEntry {
+    let mut bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let mut entry = like.clone();
+    entry.meta.uuid = Uuid::now_v7();
+    entry.meta.schema_version = version;
+    entry.meta.byte_size = bytes.len() as u64;
+    let meta = &entry.meta;
+    let path = block_path(
+        "metrics",
+        meta.ts_min_unix_nano,
+        meta.writer_id,
+        meta.uuid,
+        "parquet",
+    );
+    store.put(&Path::from(path), bytes.into()).await.unwrap();
+    entry
+}
+
+/// Charts ask for `point IS NULL`, and `point` is most of a block.
+#[tokio::test]
+async fn telling_plain_samples_from_structured_points_reads_no_points() {
+    let store = InMemory::new();
+    let mut block = MetricsBlockBuilder::new(Uuid::now_v7(), BlockBuilderConfig::default());
+    block.observe_series(7, 1, labels(&[("__name__", "up")]));
+    block.append_sample(7, 10, 1.0);
+    let (descriptor, point) = structured(11, 2);
+    block.descriptor(&descriptor).unwrap();
+    block.point(&point).unwrap();
+    let (_tmp, catalog) = upload(block, &store).await;
+    let current = list_metrics_candidates(&catalog, &Query::default())
+        .unwrap()
+        .remove(0);
+
+    let u64s = |v: &[u64]| Arc::new(UInt64Array::from(v.to_vec())) as ArrayRef;
+    let v1 = RecordBatch::try_from_iter([
+        ("series_fingerprint", u64s(&[7])),
+        ("ts_unix_nano", u64s(&[20])),
+        ("value", Arc::new(Float64Array::from(vec![4.0])) as ArrayRef),
+    ])
+    .unwrap();
+    let (descriptor, point) = structured(31, 16);
+    let (descriptor, point) = (descriptor.encode().unwrap(), point.encode().unwrap());
+    let v2 = RecordBatch::try_from_iter_with_nullable([
+        ("series_fingerprint", u64s(&[7, 8]), false),
+        ("ts_unix_nano", u64s(&[30, 31]), false),
+        (
+            "value",
+            Arc::new(Float64Array::from(vec![8.0, 16.0])) as ArrayRef,
+            true,
+        ),
+        (
+            "descriptor_id",
+            Arc::new(UInt32Array::from(vec![None, Some(1)])),
+            true,
+        ),
+        (
+            "metric_kind",
+            Arc::new(UInt8Array::from(vec![None, Some(1)])),
+            true,
+        ),
+        (
+            "scalar_i64",
+            Arc::new(Int64Array::from(vec![None, Some(16)])),
+            true,
+        ),
+        (
+            "scalar_f64",
+            Arc::new(Float64Array::from(vec![None::<f64>, None])),
+            true,
+        ),
+        (
+            "descriptor",
+            Arc::new(BinaryArray::from(vec![None, Some(descriptor.as_slice())])),
+            true,
+        ),
+        (
+            "point",
+            Arc::new(BinaryArray::from(vec![None, Some(point.as_slice())])),
+            true,
+        ),
+    ])
+    .unwrap();
+    let store_v1 = put_old_block(&store, &current, 1, v1).await;
+    let store_v2 = put_old_block(&store, &current, 2, v2).await;
+    let store: Arc<dyn ObjectStore> = Arc::new(store);
+
+    for (filter, reads, only_current, every_version) in [
+        ("point IS NULL", vec!["value"], "1.0", "13.0"),
+        ("point IS NOT NULL", vec!["value"], "2.0", "18.0"),
+        ("NOT (point IS NULL)", vec!["value"], "2.0", "18.0"),
+        // Anything else about the point still has to look at it.
+        (
+            "point IS NULL OR value > 1",
+            vec!["value", "point"],
+            "3.0",
+            "31.0",
+        ),
+    ] {
+        let sql = format!("SELECT CAST(sum(value) AS VARCHAR) AS v FROM metrics WHERE {filter}");
+        let answer = |v: &str| {
+            let rule = "-".repeat(v.len() + 2);
+            let pad = " ".repeat(v.len() - 1);
+            format!("+{rule}+\n| v{pad} |\n+{rule}+\n| {v} |\n+{rule}+")
+        };
+        for (blocks, expected) in [
+            (vec![current.clone()], only_current),
+            (
+                vec![current.clone(), store_v1.clone(), store_v2.clone()],
+                every_version,
+            ),
+        ] {
+            let ctx = SessionContext::new();
+            register_metrics_table_from_candidates(
+                &ctx,
+                blocks,
+                store.clone(),
+                None,
+                &Query::default(),
+            )
+            .await
+            .unwrap();
+            let (read, rows) = run(&ctx, &sql).await;
+            assert_eq!(read, reads, "{sql}");
+            assert_eq!(rows, answer(expected), "{sql}");
+        }
+    }
 }
