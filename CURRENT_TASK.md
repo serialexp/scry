@@ -1,3 +1,30 @@
+# Current task — query performance: release all fixes together, then compare
+
+Bart asked how long random queries take against production, and wants every
+optimisation in one release so that the same survey shows before and after.
+
+**Before** (0.27.0, server time; `crates/query/examples/query_survey.rs`): charts of
+one metric 2–5 s over 15 min to 1 h and 11–22 s over 24 h, charts by label without
+a metric 22–40 s, most 7-day queries and "slowest traces" over 6 h or more refused.
+Raw results are in the gitignored `flamegraphs/survey-0.27.0/`, on Bart's machine.
+
+**Done, committed, not pushed:** label indexes of many blocks read at once; only
+needed columns read; structured points told apart without reading them; footer cache
+and one round of requests per row group (D-081); sorted groups counted once
+(`own_slices.rs`). `cargo run --release -p scry-query --example scan_latency` measures
+scans locally with slow object storage.
+
+**Next, each only with Bart's OK:**
+
+1. Fetch and rebase on the 0.27.0 release commit, push, merge the release PR.
+2. Raise `defaultScryImage` in Gothab, preview, deploy. Leave Gothab's main alone
+   until @wild-whale has posted that their deploy is live.
+3. Run the survey again with the same arguments and compare. Look at 7-day charts by
+   label without a metric: they were cancelled while planning, probably for the size
+   of decoded postings, which is not fixed (see `TODO.md`).
+
+---
+
 # Current task — runaway catalog full-walk (D-066), then per-phase query timing
 
 ## Problem
