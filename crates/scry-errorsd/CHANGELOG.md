@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.0 (2026-12-25)
+
+### Features
+
+- report memory in use next to RSS
+
 ## 0.24.1 (2026-09-26)
 
 ### Bug Fixes

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.29.0 (2026-12-25)
+
+### Features
+
+- report memory in use next to RSS
+
+### Bug Fixes
+
+- survive blocks compacted while a partition is reread
+
 ## 0.28.0 (2026-12-24)
 
 ### Bug Fixes

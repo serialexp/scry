@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.29.0 (2026-12-25)
+
+### Features
+
+- repeat an earlier survey's queries
+
+### Performance Improvements
+
+- stop reading columns early when that is wasted
+
 ## 0.28.0 (2026-12-24)
 
 ### Features

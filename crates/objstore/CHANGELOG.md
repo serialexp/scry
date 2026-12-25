@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.0 (2026-12-25)
+
+### Features
+
+- send stalled reads again
+
 ## 0.24.3 (2026-12-21)
 
 ### Bug Fixes
