@@ -11,13 +11,15 @@ import {
   type DashboardGetResult,
   type DashboardPutResult,
   type DashboardSummary,
+  type MetaScope,
   type QueryResult,
   type QuerySpec,
 } from "./protocol/client";
-import { QueryErrCode, Signal } from "./protocol/constants";
+import { QueryErrCode, Signal, type SignalName } from "./protocol/constants";
 import { decodeMetricsChart, decodeSeriesNames, type MetricsChartData } from "./metricsChart";
 import { snapQuickRangeNs, type VolumeData } from "./volume";
 import {
+  MAX_DASHBOARD_PANELS,
   buildPanelQuery,
   cloneDashboard,
   createDefaultPanel,
@@ -27,11 +29,14 @@ import {
   decodeStatValue,
   decodeTablePreview,
   effectivePanelMatchers,
+  panelFromExplore,
   parseDashboardDocument,
+  slugifyDashboardId,
   validateDashboardId,
   type DashboardDocument,
   type DashboardPanel,
   type DashboardPanelKind,
+  type ExplorePanelInput,
   type StatResult,
   type TablePreview,
 } from "./dashboards";
@@ -54,6 +59,25 @@ export interface DashboardClient {
   put(dest: string, id: string, expectedEtag: string, json: string): Promise<DashboardPutResult>;
   remove(dest: string, id: string, expectedEtag: string): Promise<boolean>;
   query(dest: string, spec: QuerySpec): Promise<QueryResult>;
+  labelNames?: (dest: string, scope: MetaScope) => Promise<string[]>;
+  labelValues?: (dest: string, scope: MetaScope, name: string) => Promise<string[]>;
+}
+
+export interface PinToDashboardRequest {
+  mode: "existing" | "new";
+  dashboardId?: string;
+  newName?: string;
+  newId?: string;
+  newFolder?: string;
+  timeRange?: string;
+  panelInput: ExplorePanelInput;
+}
+
+export interface PinToDashboardResult {
+  ok: boolean;
+  dashboardId?: string;
+  dashboardName?: string;
+  error?: string;
 }
 
 export interface DashboardStoreState {
@@ -82,6 +106,10 @@ export interface DashboardStoreState {
   lastRefreshedAt: number | null;
 
   panelResults: Record<string, PanelRuntimeState>;
+
+  metaLabelNames: Record<string, string[]>;
+  metaLabelValues: Record<string, string[]>;
+  metaLoading: Record<string, boolean>;
 }
 
 const MAX_CONCURRENT_PANELS = 4;
@@ -130,12 +158,111 @@ export function createDashboardStore(
     lastRefreshedAt: null,
 
     panelResults: {},
+
+    metaLabelNames: {},
+    metaLabelValues: {},
+    metaLoading: {},
   });
 
   let listGen = 0;
   let docGen = 0;
   let runGen = 0;
+  let metaGen = 0;
+  const inflightMeta = new Map<string, Promise<string[]>>();
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
+
+  function signalSupportsLabels(signal: SignalName): boolean {
+    return signal !== "Profiles";
+  }
+
+  function metaScopeFor(signal: SignalName): { dest: string; scope: MetaScope; key: string } {
+    const dest = getDest().trim();
+    const spanMs = dashboardRangeMs(state.rangeLabel);
+    const { tsMinNs, tsMaxNs } = snapQuickRangeNs(nowMs(), spanMs);
+    return {
+      dest,
+      scope: { signal: Signal[signal], tsMin: tsMinNs, tsMax: tsMaxNs },
+      key: `${dest}|${signal}|${state.rangeLabel}`,
+    };
+  }
+
+  function editorLabelNames(signal: SignalName): string[] {
+    if (!signalSupportsLabels(signal)) return [];
+    const { key } = metaScopeFor(signal);
+    return state.metaLabelNames[key] ?? [];
+  }
+
+  function editorLabelValues(signal: SignalName, name: string): string[] {
+    const clean = name.trim();
+    if (!clean || !signalSupportsLabels(signal)) return [];
+    const { key } = metaScopeFor(signal);
+    return state.metaLabelValues[`${key}|${clean}`] ?? [];
+  }
+
+  function isEditorMetaLoading(signal: SignalName, labelName?: string): boolean {
+    if (!signalSupportsLabels(signal)) return false;
+    const { key } = metaScopeFor(signal);
+    const fullKey = labelName !== undefined ? `v|${key}|${labelName.trim()}` : `n|${key}`;
+    return state.metaLoading[fullKey] === true;
+  }
+
+  async function ensureEditorLabelNames(signal: SignalName): Promise<string[]> {
+    if (!client.labelNames || !signalSupportsLabels(signal)) return [];
+    const { dest, scope, key } = metaScopeFor(signal);
+    const cached = state.metaLabelNames[key];
+    if (cached !== undefined) return cached;
+    const flightKey = `n|${key}`;
+    const existing = inflightMeta.get(flightKey);
+    if (existing) return existing;
+
+    const gen = metaGen;
+    setState("metaLoading", flightKey, true);
+    const req = client
+      .labelNames(dest, scope)
+      .then((names) => {
+        if (gen === metaGen) {
+          setState("metaLabelNames", key, names);
+        }
+        return names;
+      })
+      .catch(() => [] as string[])
+      .finally(() => {
+        inflightMeta.delete(flightKey);
+        if (gen === metaGen) setState("metaLoading", flightKey, false);
+      });
+    inflightMeta.set(flightKey, req);
+    return req;
+  }
+
+  async function ensureEditorLabelValues(signal: SignalName, name: string): Promise<string[]> {
+    const clean = name.trim();
+    if (!client.labelValues || !clean || !signalSupportsLabels(signal)) return [];
+    const { dest, scope, key } = metaScopeFor(signal);
+    const valKey = `${key}|${clean}`;
+    const cached = state.metaLabelValues[valKey];
+    if (cached !== undefined) return cached;
+    const flightKey = `v|${valKey}`;
+    const existing = inflightMeta.get(flightKey);
+    if (existing) return existing;
+
+    const gen = metaGen;
+    setState("metaLoading", flightKey, true);
+    const req = client
+      .labelValues(dest, scope, clean)
+      .then((values) => {
+        if (gen === metaGen) {
+          setState("metaLabelValues", valKey, values);
+        }
+        return values;
+      })
+      .catch(() => [] as string[])
+      .finally(() => {
+        inflightMeta.delete(flightKey);
+        if (gen === metaGen) setState("metaLoading", flightKey, false);
+      });
+    inflightMeta.set(flightKey, req);
+    return req;
+  }
 
   function currentDoc(): DashboardDocument | null {
     return state.editing && state.draft ? state.draft : state.activeDoc;
@@ -172,7 +299,7 @@ export function createDashboardStore(
     armAutoRefresh(clean);
   }
 
-  async function refreshList(force = false): Promise<void> {
+  async function refreshList(force = false, autoSelect = true): Promise<void> {
     const gen = ++listGen;
     const dest = getDest().trim();
     setState({ listStatus: "loading", listError: null });
@@ -184,8 +311,8 @@ export function createDashboardStore(
         listStatus: "ready",
         listError: null,
       });
-      // Auto-select the first dashboard if none is selected and we aren't creating a new one.
-      if (!state.selectedId && !state.isNew && summaries.length > 0) {
+      // Auto-select the first dashboard if requested, none is selected, and we aren't creating a new one.
+      if (autoSelect && !state.selectedId && !state.isNew && summaries.length > 0) {
         void selectDashboard(summaries[0]!.id);
       }
     } catch (err) {
@@ -297,6 +424,7 @@ export function createDashboardStore(
       void selectDashboard(state.summaries[0]!.id);
     } else if (state.activeDoc) {
       setState({
+        selectedId: state.activeDoc.id,
         rangeLabel: state.activeDoc.time_range || "1h",
         refreshSecs: state.activeDoc.refresh_secs || 0,
       });
@@ -634,13 +762,94 @@ export function createDashboardStore(
     await executePanel(panel, dest, tsMinNs, tsMaxNs, gen);
   }
 
+  async function pinPanelToDashboard(req: PinToDashboardRequest): Promise<PinToDashboardResult> {
+    const dest = getDest().trim();
+    try {
+      if (req.mode === "existing") {
+        const targetId = req.dashboardId?.trim() ?? "";
+        if (!targetId) {
+          return { ok: false, error: "Select a destination dashboard." };
+        }
+        const fetched = await client.get(dest, targetId);
+        if (!fetched.found) {
+          return { ok: false, error: `Dashboard "${targetId}" was not found.` };
+        }
+        const doc = parseDashboardDocument(fetched.json);
+        if (doc.panels.length >= MAX_DASHBOARD_PANELS) {
+          return {
+            ok: false,
+            error: `Dashboard "${doc.name}" already has the maximum of ${MAX_DASHBOARD_PANELS} panels.`,
+          };
+        }
+        const panel = panelFromExplore(req.panelInput, doc.panels);
+        const updated: DashboardDocument = {
+          ...cloneDashboard(doc),
+          panels: [...doc.panels, panel],
+        };
+        const putRes = await client.put(dest, doc.id, fetched.etag, JSON.stringify(updated));
+        const persisted = parseDashboardDocument(putRes.json);
+        if (state.selectedId === persisted.id && !state.editing) {
+          setState({
+            activeDoc: persisted,
+            activeEtag: putRes.etag,
+            docStatus: "ready",
+            docError: null,
+          });
+          void runAllPanels();
+        }
+        void refreshList(true, false);
+        return { ok: true, dashboardId: persisted.id, dashboardName: persisted.name };
+      }
+
+      const name = req.newName?.trim() ?? "";
+      if (!name) {
+        return { ok: false, error: "Dashboard name is required." };
+      }
+      const id = req.newId?.trim() ? req.newId.trim() : slugifyDashboardId(name);
+      const idErr = validateDashboardId(id);
+      if (idErr) {
+        return { ok: false, error: idErr };
+      }
+      const folder = req.newFolder?.trim() ?? "";
+      const fresh: DashboardDocument = {
+        ...createEmptyDashboard(name, folder),
+        id,
+        time_range: req.timeRange?.trim() || "1h",
+        panels: [panelFromExplore(req.panelInput, [])],
+      };
+      const putRes = await client.put(dest, fresh.id, "*", JSON.stringify(fresh));
+      const persisted = parseDashboardDocument(putRes.json);
+      void refreshList(true, false);
+      return { ok: true, dashboardId: persisted.id, dashboardName: persisted.name };
+    } catch (err) {
+      if (err instanceof QueryError && err.code === QueryErrCode.CONFLICT) {
+        return {
+          ok: false,
+          error:
+            req.mode === "new"
+              ? "A dashboard with that ID already exists. Choose a different name or add to the existing dashboard."
+              : "This dashboard was modified concurrently. Please try again.",
+        };
+      }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   function resetForTargetChange(): void {
     listGen++;
     docGen++;
     runGen++;
+    metaGen++;
+    inflightMeta.clear();
     stopAutoRefresh();
     setState("summaries", reconcile([]));
     setState("panelResults", reconcile({}));
+    setState("metaLabelNames", reconcile({}));
+    setState("metaLabelValues", reconcile({}));
+    setState("metaLoading", reconcile({}));
     setState({
       listStatus: "idle",
       listError: null,
@@ -685,6 +894,12 @@ export function createDashboardStore(
     exportActiveDashboardJson,
     runAllPanels,
     runSinglePanel,
+    pinPanelToDashboard,
+    editorLabelNames,
+    editorLabelValues,
+    isEditorMetaLoading,
+    ensureEditorLabelNames,
+    ensureEditorLabelValues,
     resetForTargetChange,
   };
 }

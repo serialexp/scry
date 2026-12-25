@@ -9,8 +9,10 @@ import {
   createMemo,
   createSignal,
   onCleanup,
+  untrack,
   type Component,
 } from "solid-js";
+import { useNavigate, useParams } from "@solidjs/router";
 
 import { dashboardStore, inBrowser, state } from "../store";
 import {
@@ -24,6 +26,9 @@ import PanelCard from "../components/dashboards/PanelCard";
 import PanelEditor from "../components/dashboards/PanelEditor";
 
 const Dashboards: Component = () => {
+  const params = useParams<{ dashboardId?: string }>();
+  const navigate = useNavigate();
+
   const [confirmDelete, setConfirmDelete] = createSignal(false);
   const [importOpen, setImportOpen] = createSignal(false);
   const [importText, setImportText] = createSignal("");
@@ -31,6 +36,15 @@ const Dashboards: Component = () => {
   const [exportNotice, setExportNotice] = createSignal<string | null>(null);
 
   const dest = () => (inBrowser ? state.target.trim() : state.addr.trim());
+  const routeId = createMemo(() => {
+    const raw = params.dashboardId;
+    if (!raw) return null;
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  });
   const folderGroups = createMemo(() =>
     groupDashboardsByFolder(dashboardStore.state.summaries, dashboardStore.state.searchQuery),
   );
@@ -42,9 +56,48 @@ const Dashboards: Component = () => {
     const current = dest();
     if (prevDest !== null && prevDest !== current) {
       dashboardStore.resetForTargetChange();
+      if (untrack(routeId)) {
+        navigate("/dashboards", { replace: true });
+      }
     }
     prevDest = current;
-    void dashboardStore.refreshList(false);
+    void dashboardStore.refreshList(false, false);
+  });
+
+  // Track only route param changes so entering `+ New` or `Import` draft mode
+  // (which clears `selectedId` before navigation settles) never re-selects the
+  // previous dashboard.
+  createEffect(() => {
+    const id = routeId();
+    if (!id) return;
+    untrack(() => {
+      if (
+        dashboardStore.state.selectedId !== id ||
+        (dashboardStore.state.docStatus === "idle" && !dashboardStore.state.isNew)
+      ) {
+        setConfirmDelete(false);
+        void dashboardStore.selectDashboard(id);
+      }
+    });
+  });
+
+  // Redirect bare `/dashboards` to the first saved dashboard once loaded.
+  createEffect(() => {
+    if (routeId()) return;
+    if (
+      !dashboardStore.state.isNew &&
+      !dashboardStore.state.editing &&
+      dashboardStore.state.listStatus === "ready" &&
+      dashboardStore.state.summaries.length > 0
+    ) {
+      const summaries = dashboardStore.state.summaries;
+      const preferred =
+        dashboardStore.state.selectedId &&
+        summaries.some((s) => s.id === dashboardStore.state.selectedId)
+          ? dashboardStore.state.selectedId
+          : summaries[0]!.id;
+      navigate(`/dashboards/${encodeURIComponent(preferred)}`, { replace: true });
+    }
   });
 
   onCleanup(() => {
@@ -67,6 +120,12 @@ const Dashboards: Component = () => {
     window.setTimeout(() => setExportNotice(null), 2500);
   }
 
+  function handleStartNew(): void {
+    setConfirmDelete(false);
+    dashboardStore.startNewDashboard();
+    if (routeId()) navigate("/dashboards");
+  }
+
   function handleImportSubmit(): void {
     const err = dashboardStore.importDashboardJson(importText());
     if (err) {
@@ -76,6 +135,7 @@ const Dashboards: Component = () => {
     setImportOpen(false);
     setImportText("");
     setImportError(null);
+    if (routeId()) navigate("/dashboards");
   }
 
   function handleImportFile(e: Event): void {
@@ -88,9 +148,35 @@ const Dashboards: Component = () => {
     });
   }
 
+  async function handleSave(forceOverwrite: boolean): Promise<void> {
+    const wasNew = dashboardStore.state.isNew;
+    const ok = await dashboardStore.saveDraft(forceOverwrite);
+    if (ok && dashboardStore.state.selectedId) {
+      const savedId = dashboardStore.state.selectedId;
+      if (routeId() !== savedId) {
+        navigate(`/dashboards/${encodeURIComponent(savedId)}`, { replace: wasNew });
+      }
+    }
+  }
+
+  function handleCancelEdit(): void {
+    const wasNew = dashboardStore.state.isNew;
+    dashboardStore.cancelEditing();
+    if (wasNew && dashboardStore.state.selectedId) {
+      navigate(`/dashboards/${encodeURIComponent(dashboardStore.state.selectedId)}`, {
+        replace: true,
+      });
+    }
+  }
+
   async function handleConfirmDelete(): Promise<void> {
     const ok = await dashboardStore.deleteActiveDashboard();
-    if (ok) setConfirmDelete(false);
+    if (!ok) return;
+    setConfirmDelete(false);
+    const nextId = dashboardStore.state.selectedId;
+    navigate(nextId ? `/dashboards/${encodeURIComponent(nextId)}` : "/dashboards", {
+      replace: true,
+    });
   }
 
   return (
@@ -109,10 +195,7 @@ const Dashboards: Component = () => {
             <button
               type="button"
               class="dash-btn dash-btn-primary"
-              onClick={() => {
-                setConfirmDelete(false);
-                dashboardStore.startNewDashboard();
-              }}
+              onClick={handleStartNew}
             >
               + New
             </button>
@@ -130,7 +213,7 @@ const Dashboards: Component = () => {
               type="button"
               class="dash-icon-btn"
               title="Refresh dashboard list from object storage"
-              onClick={() => void dashboardStore.refreshList(true)}
+              onClick={() => void dashboardStore.refreshList(true, false)}
             >
               ↻
             </button>
@@ -174,7 +257,11 @@ const Dashboards: Component = () => {
                             }}
                             onClick={() => {
                               setConfirmDelete(false);
-                              void dashboardStore.selectDashboard(item.id);
+                              if (routeId() === item.id) {
+                                void dashboardStore.selectDashboard(item.id);
+                              } else {
+                                navigate(`/dashboards/${encodeURIComponent(item.id)}`);
+                              }
                             }}
                           >
                             <span class="dash-tree-title">{item.name}</span>
@@ -261,7 +348,7 @@ const Dashboards: Component = () => {
                     <button
                       type="button"
                       class="dash-btn dash-btn-primary"
-                      onClick={() => dashboardStore.startNewDashboard()}
+                      onClick={handleStartNew}
                     >
                       Create your first dashboard
                     </button>
@@ -434,7 +521,7 @@ const Dashboards: Component = () => {
                       type="button"
                       class="dash-btn dash-btn-primary"
                       disabled={dashboardStore.state.saving}
-                      onClick={() => void dashboardStore.saveDraft(false)}
+                      onClick={() => void handleSave(false)}
                     >
                       {dashboardStore.state.saving ? "Saving…" : "Save"}
                     </button>
@@ -442,7 +529,7 @@ const Dashboards: Component = () => {
                       type="button"
                       class="dash-btn"
                       disabled={dashboardStore.state.saving}
-                      onClick={() => dashboardStore.cancelEditing()}
+                      onClick={handleCancelEdit}
                     >
                       Cancel
                     </button>
@@ -473,7 +560,7 @@ const Dashboards: Component = () => {
                       <button
                         type="button"
                         class="dash-btn dash-btn-sm dash-btn-danger"
-                        onClick={() => void dashboardStore.saveDraft(true)}
+                        onClick={() => void handleSave(true)}
                       >
                         Overwrite anyway
                       </button>

@@ -2,9 +2,10 @@
 //!
 //! Reads and mutates `dashboardStore.state.draft` directly (no prop drilling).
 
-import { For, Show, type Component } from "solid-js";
+import { For, Show, createEffect, type Component } from "solid-js";
 
 import { dashboardStore } from "../../store";
+import AutocompleteInput from "../AutocompleteInput";
 import { AGG_FNS, defaultMetricChartOptions, type AggFn } from "../../metricsChart";
 import { SIGNAL_NAMES, type SignalName } from "../../protocol/constants";
 import {
@@ -22,6 +23,30 @@ const PanelEditor: Component = () => {
     if (!id || !draft) return null;
     return draft.panels.find((p) => p.id === id) ?? null;
   };
+
+  // Warm metadata for autocomplete whenever the edited panel's signal changes.
+  createEffect(() => {
+    const p = panel();
+    if (!p) return;
+    void dashboardStore.ensureEditorLabelNames(p.signal);
+    if (p.signal === "Metrics" && (p.kind === "metrics" || p.kind === "stat")) {
+      void dashboardStore.ensureEditorLabelValues("Metrics", "__name__");
+    }
+  });
+
+  function applyMetricChange(metric: string): void {
+    const p = panel();
+    if (!p) return;
+    const next: Partial<DashboardPanel> = { metric };
+    if (p.rate === undefined) {
+      const defaults = defaultMetricChartOptions(metric);
+      if (defaults.rate) {
+        next.rate = true;
+        next.agg = defaults.agg;
+      }
+    }
+    patch(next);
+  }
 
   function patch(changes: Partial<DashboardPanel>): void {
     const p = panel();
@@ -151,22 +176,15 @@ const PanelEditor: Component = () => {
             <Show when={p().signal === "Metrics" && (p().kind === "metrics" || p().kind === "stat")}>
               <label class="dash-field">
                 <span>Metric (__name__)</span>
-                <input
-                  type="text"
+                <AutocompleteInput
+                  ariaLabel="Metric (__name__)"
                   placeholder="e.g. http_requests_total"
                   value={p().metric ?? ""}
-                  onInput={(e) => {
-                    const metric = e.currentTarget.value;
-                    const next: Partial<DashboardPanel> = { metric };
-                    if (p().rate === undefined) {
-                      const defaults = defaultMetricChartOptions(metric);
-                      if (defaults.rate) {
-                        next.rate = true;
-                        next.agg = defaults.agg;
-                      }
-                    }
-                    patch(next);
-                  }}
+                  options={dashboardStore.editorLabelValues("Metrics", "__name__")}
+                  loading={dashboardStore.isEditorMetaLoading("Metrics", "__name__")}
+                  onFocus={() => void dashboardStore.ensureEditorLabelValues("Metrics", "__name__")}
+                  onInput={applyMetricChange}
+                  onSelect={applyMetricChange}
                 />
               </label>
 
@@ -276,18 +294,38 @@ const PanelEditor: Component = () => {
                 <For each={p().matchers}>
                   {(m, idx) => (
                     <div class="dash-matcher-row">
-                      <input
-                        type="text"
+                      <AutocompleteInput
+                        class="dash-matcher-ac"
+                        ariaLabel={`Matcher ${idx() + 1} label`}
                         placeholder="label"
                         value={m.name}
-                        onInput={(e) => updateMatcher(idx(), "name", e.currentTarget.value)}
+                        options={dashboardStore.editorLabelNames(p().signal)}
+                        loading={dashboardStore.isEditorMetaLoading(p().signal)}
+                        onFocus={() => void dashboardStore.ensureEditorLabelNames(p().signal)}
+                        onInput={(val) => updateMatcher(idx(), "name", val)}
+                        onSelect={(val) => {
+                          updateMatcher(idx(), "name", val);
+                          void dashboardStore.ensureEditorLabelValues(p().signal, val);
+                        }}
                       />
                       <span class="dash-eq">=</span>
-                      <input
-                        type="text"
+                      <AutocompleteInput
+                        class="dash-matcher-ac"
+                        ariaLabel={`Matcher ${idx() + 1} value`}
                         placeholder="value"
                         value={m.value}
-                        onInput={(e) => updateMatcher(idx(), "value", e.currentTarget.value)}
+                        options={dashboardStore.editorLabelValues(p().signal, m.name)}
+                        loading={
+                          m.name.trim() !== "" &&
+                          dashboardStore.isEditorMetaLoading(p().signal, m.name)
+                        }
+                        onFocus={() => {
+                          if (m.name.trim() !== "") {
+                            void dashboardStore.ensureEditorLabelValues(p().signal, m.name);
+                          }
+                        }}
+                        onInput={(val) => updateMatcher(idx(), "value", val)}
+                        onSelect={(val) => updateMatcher(idx(), "value", val)}
                       />
                       <button
                         type="button"

@@ -159,4 +159,118 @@ test.describe("Dashboards view", () => {
 
     expect(errors).toEqual([]);
   });
+
+  test("deep-links to /dashboards/:id across reloads and handles missing IDs cleanly", async ({
+    page,
+    request,
+  }) => {
+    const errors = await startAuthed(page, request);
+
+    // Direct deep link opens the requested dashboard rather than snapping to the first one.
+    await page.goto("/#/dashboards/svc-red");
+    await expect(page.getByRole("heading", { name: "Service Health" })).toBeVisible();
+    await expect(page).toHaveURL(/#\/dashboards\/svc-red$/);
+
+    // Reloading preserves the deep-linked dashboard.
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Service Health" })).toBeVisible();
+    await expect(page).toHaveURL(/#\/dashboards\/svc-red$/);
+
+    // Switching in the sidebar updates the URL.
+    await page.locator(".dash-sidebar").getByRole("button", { name: /Ingest Overview/i }).click();
+    await expect(page).toHaveURL(/#\/dashboards\/ingest-overview$/);
+    await expect(page.getByRole("heading", { name: "Ingest Overview" })).toBeVisible();
+
+    // Unknown dashboard ID shows a clean not-found message.
+    await page.goto("/#/dashboards/does-not-exist");
+    await expect(page.getByText(/Dashboard "does-not-exist" was not found/i)).toBeVisible();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("autocompletes metric names and label matchers in PanelEditor", async ({ page, request }) => {
+    const errors = await startAuthed(page, request);
+    await page.goto("/#/dashboards/svc-red");
+    await expect(page.getByRole("heading", { name: "Service Health" })).toBeVisible();
+
+    await page.getByRole("button", { name: /^Edit$/i }).click();
+    await page.getByRole("button", { name: /\+ Time series/i }).click();
+
+    const editor = page.locator("section.dash-panel-editor");
+    await expect(editor).toBeVisible();
+
+    const metricCombo = editor.getByRole("combobox", { name: "Metric (__name__)" });
+    await metricCombo.click();
+    await expect(editor.getByRole("option", { name: "http_requests_total" })).toBeVisible();
+    await editor.getByRole("option", { name: "http_requests_total" }).click();
+    await expect(metricCombo).toHaveValue("http_requests_total");
+    // Picking a counter metric auto-enables Rate (/s).
+    await expect(editor.getByRole("checkbox", { name: /Rate \(\/s\)/i })).toBeChecked();
+
+    await editor.getByRole("button", { name: /\+ Matcher/i }).click();
+    const labelCombo = editor.getByRole("combobox", { name: "Matcher 1 label" });
+    await labelCombo.click();
+    await expect(editor.getByRole("option", { name: "service" })).toBeVisible();
+    await editor.getByRole("option", { name: "service" }).click();
+    await expect(labelCombo).toHaveValue("service");
+
+    const valueCombo = editor.getByRole("combobox", { name: "Matcher 1 value" });
+    await valueCombo.click();
+    await expect(editor.getByRole("option", { name: "api" })).toBeVisible();
+    await editor.getByRole("option", { name: "api" }).click();
+    await expect(valueCombo).toHaveValue("api");
+
+    await editor.getByRole("button", { name: /Run preview/i }).click();
+    await page.getByRole("button", { name: /^Cancel$/i }).click();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("pins queries and charts from Explore into existing and new dashboards", async ({
+    page,
+    request,
+  }) => {
+    const errors = await startAuthed(page, request);
+
+    // Explore -> Metrics: select counter metric and pin to an existing dashboard.
+    await page.getByRole("button", { name: "Metrics", exact: true }).click();
+    const metricInput = page.getByRole("combobox", { name: "metric" });
+    await metricInput.click();
+    await page.getByRole("option", { name: "http_requests_total" }).click();
+    await expect(page.getByRole("checkbox", { name: /rate \(\/s\)/i })).toBeChecked();
+
+    await page.getByRole("button", { name: /\+ Dashboard/i }).click();
+    const dialog = page.getByRole("dialog", { name: "Add to dashboard" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("textbox", { name: "Panel title" })).toHaveValue(
+      "http_requests_total",
+    );
+    await dialog.getByRole("textbox", { name: "Panel title" }).fill("Pinned Request Rate");
+    await dialog.getByRole("combobox", { name: "Destination dashboard" }).selectOption("svc-red");
+    await dialog.getByRole("button", { name: /^Add panel$/i }).click();
+
+    await expect(dialog.getByText(/Added/i)).toBeVisible();
+    await dialog.getByRole("button", { name: /Open dashboard/i }).click();
+
+    await expect(page).toHaveURL(/#\/dashboards\/svc-red$/);
+    await expect(page.locator(".dash-panel").filter({ hasText: "Pinned Request Rate" })).toBeVisible();
+    await expect(page.locator(".dash-panel")).toHaveCount(5);
+
+    // Pin a Logs view into a brand-new dashboard.
+    await page.getByRole("link", { name: "Explore" }).click();
+    await page.getByRole("button", { name: "Logs", exact: true }).click();
+    await page.getByRole("button", { name: /\+ Dashboard/i }).click();
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("tab", { name: "New dashboard" }).click();
+    await dialog.getByRole("textbox", { name: "New dashboard name" }).fill("Pinned Logs Board");
+    await dialog.getByRole("textbox", { name: "New dashboard folder" }).fill("Incident");
+    await dialog.getByRole("button", { name: /Create & add panel/i }).click();
+    await dialog.getByRole("button", { name: /Open dashboard/i }).click();
+
+    await expect(page).toHaveURL(/#\/dashboards\/pinned-logs-board$/);
+    await expect(page.getByRole("heading", { name: "Pinned Logs Board" })).toBeVisible();
+    await expect(page.locator(".dash-panel")).toHaveCount(1);
+
+    expect(errors).toEqual([]);
+  });
 });

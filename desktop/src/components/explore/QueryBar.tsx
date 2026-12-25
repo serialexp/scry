@@ -46,6 +46,7 @@ import {
   toggleRootSpans,
 } from "../../store";
 import { TimingPopover } from "./TimingPopover";
+import PinToDashboardModal from "./PinToDashboardModal";
 import { PhSpinnerGapIcon } from "solidjs-phosphor";
 
 /** Signal tabs, in the mock's order. Dot colour distinguishes them at a
@@ -71,6 +72,7 @@ const QueryBar: Component = () => {
   const isRunning = () => state.status === "running";
   const [draft, setDraft] = createSignal("");
   const [advOpen, setAdvOpen] = createSignal(false);
+  const [pinOpen, setPinOpen] = createSignal(false);
 
   // Warm the label cache whenever the scope changes (signal / target / time).
   createEffect(() => {
@@ -270,6 +272,17 @@ const QueryBar: Component = () => {
 
         <button
           type="button"
+          class="qbar-pin-btn"
+          title="Save this query or chart to a dashboard"
+          onClick={() => {
+            commitDraft();
+            setPinOpen(true);
+          }}
+        >
+          + Dashboard
+        </button>
+        <button
+          type="button"
           class="adv-toggle"
           classList={{ active: advOpen() }}
           title="Advanced query controls"
@@ -291,6 +304,8 @@ const QueryBar: Component = () => {
           {isRunning() ? "Running…" : "Run"}
         </button>
       </div>
+
+      <PinToDashboardModal open={pinOpen()} onClose={() => setPinOpen(false)} />
 
       {/* Advanced panel: the raw controls that don't fit the compact bar. */}
       <Show when={advOpen()}>

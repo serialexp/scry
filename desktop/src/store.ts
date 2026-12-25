@@ -34,7 +34,12 @@ import {
 } from "./protocol/client";
 import { createIssueStore } from "./issueStore";
 import { createDashboardStore } from "./dashboardStore";
-import { dashboardRangeMs, effectivePanelMatchers, type DashboardPanel } from "./dashboards";
+import {
+  dashboardRangeMs,
+  effectivePanelMatchers,
+  type DashboardPanel,
+  type ExplorePanelInput,
+} from "./dashboards";
 import { LiveUnavailableError } from "./protocol/transport";
 import {
   TailError,
@@ -447,9 +452,31 @@ export const dashboardStore = createDashboardStore(
     remove: (dest, id, etag) =>
       issueRequest((transport) => deleteDashboard(transport, dest, id, etag)),
     query: (dest, spec) => issueRequest((transport) => runQuery(transport, dest, spec)),
+    labelNames: (dest, scope) =>
+      issueRequest((transport) => fetchLabelNames(transport, dest, scope)),
+    labelValues: (dest, scope, name) =>
+      issueRequest((transport) => fetchLabelValues(transport, dest, scope, name)),
   },
   () => (inBrowser ? state.target : state.addr),
 );
+
+/** Snapshot the current Explore query/chart state so it can be pinned to a dashboard. */
+export function currentExplorePanelInput(): ExplorePanelInput {
+  const matchers = state.matchers
+    .map((m) => ({ name: m.name.trim(), value: m.value }))
+    .filter((m) => m.name !== "");
+  const limitNum = Number(state.limit.trim());
+  return {
+    signal: state.signal,
+    matchers,
+    sql: state.sql.trim() || undefined,
+    limit: Number.isFinite(limitNum) && limitNum > 0 ? Math.floor(limitNum) : undefined,
+    metric: state.signal === "Metrics" ? selectedMetric() : undefined,
+    agg: state.signal === "Metrics" ? metricAgg() : undefined,
+    rate: state.signal === "Metrics" ? metricRate() : undefined,
+    grouped: state.signal === "Metrics" ? metricGrouped() : undefined,
+  };
+}
 
 /** Populate Explore with a dashboard panel's query parameters and execute it. */
 export function loadPanelIntoExplore(panel: DashboardPanel, rangeLabel: string): void {

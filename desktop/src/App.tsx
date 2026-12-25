@@ -81,6 +81,7 @@ const App: Component = () => {
           <Route path="/" component={() => <Navigate href="/explore" />} />
           <Route path="/explore" component={Explore} />
           <Route path="/dashboards" component={Dashboards} />
+          <Route path="/dashboards/:dashboardId" component={Dashboards} />
           <Route path="/alerts" component={Alerts} />
           <Route path="/errors" component={Errors} />
           <Route path="/errors/:issueId" component={IssueDetail} />

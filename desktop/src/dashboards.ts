@@ -48,6 +48,7 @@ export const DASHBOARD_REFRESH_OPTIONS = [
 ] as const;
 
 export const DASHBOARD_TIME_RANGES: { label: string; ms: number }[] = [
+  { label: "5m", ms: 5 * 60_000 },
   { label: "15m", ms: 15 * 60_000 },
   { label: "1h", ms: 60 * 60_000 },
   { label: "6h", ms: 6 * 60 * 60_000 },
@@ -119,6 +120,19 @@ export interface TablePreview {
 export interface FolderGroup {
   folder: string;
   items: DashboardSummary[];
+}
+
+export interface ExplorePanelInput {
+  signal: SignalName;
+  matchers: DashboardMatcher[];
+  sql?: string;
+  limit?: number;
+  metric?: string;
+  agg?: AggFn;
+  rate?: boolean;
+  grouped?: boolean;
+  title?: string;
+  kind?: DashboardPanelKind;
 }
 
 const VALID_KINDS = new Set<string>(["metrics", "stat", "volume", "table"]);
@@ -224,6 +238,116 @@ export function createDefaultPanel(
         limit: 50,
       };
   }
+}
+
+/** Panel visualizations compatible with a given Explore signal. */
+export function allowedPanelKindsForSignal(signal: SignalName): DashboardPanelKind[] {
+  switch (signal) {
+    case "Metrics":
+      return ["metrics", "stat", "table"];
+    case "Logs":
+      return ["volume", "table", "stat"];
+    case "Traces":
+    case "Profiles":
+      return ["table", "stat"];
+  }
+}
+
+/** Pick a sensible default dashboard panel kind for the active Explore query. */
+export function defaultExplorePanelKind(input: ExplorePanelInput): DashboardPanelKind {
+  if (input.sql && input.sql.trim() !== "") return "table";
+  if (input.signal === "Metrics") return "metrics";
+  if (input.signal === "Logs") return "volume";
+  return "table";
+}
+
+function extractExploreMetric(input: ExplorePanelInput): string {
+  const explicit = input.metric?.trim();
+  if (explicit) return explicit;
+  const matcher = input.matchers.find((m) => m.name.trim() === "__name__" && m.value.trim() !== "");
+  return matcher ? matcher.value.trim() : "";
+}
+
+/** Build a clean default title when pinning an Explore view into a dashboard. */
+export function defaultExplorePanelTitle(
+  input: ExplorePanelInput,
+  kind: DashboardPanelKind = defaultExplorePanelKind(input),
+): string {
+  const explicit = input.title?.trim();
+  if (explicit) return explicit;
+
+  const metric = input.signal === "Metrics" ? extractExploreMetric(input) : "";
+  if (metric) {
+    return kind === "stat" && input.rate ? `${metric} (rate/s)` : metric;
+  }
+
+  const firstMatcher = input.matchers.find(
+    (m) => m.name.trim() !== "" && m.name.trim() !== "__name__",
+  );
+  const suffix = firstMatcher ? ` — ${firstMatcher.name.trim()}=${firstMatcher.value}` : "";
+  if (input.sql && input.sql.trim() !== "") return `${input.signal} Query${suffix}`;
+  if (kind === "volume") return `Log Volume${suffix}`;
+  if (kind === "stat") return `${input.signal} Count${suffix}`;
+  return `${input.signal}${suffix}`;
+}
+
+/** Convert an Explore query snapshot into a canonical `DashboardPanel`. */
+export function panelFromExplore(
+  input: ExplorePanelInput,
+  existing: DashboardPanel[] = [],
+): DashboardPanel {
+  const allowed = allowedPanelKindsForSignal(input.signal);
+  const fallback = defaultExplorePanelKind(input);
+  const kind: DashboardPanelKind =
+    input.kind && allowed.includes(input.kind) ? input.kind : fallback;
+
+  const cleanMatchers: DashboardMatcher[] = input.matchers
+    .map((m) => ({ name: m.name.trim(), value: m.value }))
+    .filter((m) => m.name !== "");
+
+  const metric = input.signal === "Metrics" ? extractExploreMetric(input) : "";
+  const matchers =
+    input.signal === "Metrics" && (kind === "metrics" || kind === "stat") && metric !== ""
+      ? cleanMatchers.filter((m) => m.name !== "__name__")
+      : cleanMatchers;
+
+  const col_span = kind === "stat" ? 4 : kind === "table" ? 12 : 6;
+  const panel: DashboardPanel = {
+    id: nextPanelId(existing),
+    title: defaultExplorePanelTitle(input, kind),
+    kind,
+    signal: input.signal,
+    col_span,
+    matchers,
+  };
+
+  const trimmedSql = input.sql?.trim();
+  if (trimmedSql) {
+    panel.sql = trimmedSql;
+  } else if (kind === "stat" && input.signal !== "Metrics") {
+    panel.sql = `SELECT count(*) AS total FROM ${input.signal.toLowerCase()}`;
+  }
+
+  if (input.signal === "Metrics" && (kind === "metrics" || kind === "stat")) {
+    panel.metric = metric;
+    panel.agg = input.agg ?? "avg";
+    if (input.rate !== undefined) panel.rate = input.rate;
+    if (kind === "metrics") {
+      panel.grouped = input.grouped === true;
+    } else if (input.rate) {
+      panel.unit = "/s";
+    }
+  }
+
+  if (kind === "table") {
+    const rawLimit = input.limit;
+    panel.limit =
+      rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit > 0
+        ? Math.min(1000, Math.floor(rawLimit))
+        : 50;
+  }
+
+  return panel;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {

@@ -7,8 +7,11 @@ import {
   decodeLogVolume,
   decodeStatValue,
   decodeTablePreview,
+  allowedPanelKindsForSignal,
+  defaultExplorePanelKind,
   formatStatNumber,
   groupDashboardsByFolder,
+  panelFromExplore,
   parseDashboardDocument,
   slugifyDashboardId,
   validateDashboardId,
@@ -155,5 +158,71 @@ describe("panel query builders and decoders", () => {
     expect(preview.totalRows).toBe(3);
     expect(preview.rows).toHaveLength(2);
     expect(preview.rows[0]).toEqual(["api", "10"]);
+  });
+});
+
+describe("panelFromExplore", () => {
+  it("builds a Metrics time-series panel with rate/agg/grouped and moves __name__ into metric", () => {
+    const panel = panelFromExplore(
+      {
+        signal: "Metrics",
+        matchers: [
+          { name: "__name__", value: "http_requests_total" },
+          { name: "service", value: "api" },
+          { name: "  ", value: "ignored" },
+        ],
+        metric: "http_requests_total",
+        agg: "sum",
+        rate: true,
+        grouped: true,
+      },
+      [createDefaultPanel("metrics", [])],
+    );
+    expect(panel.id).toBe("panel-2");
+    expect(panel.kind).toBe("metrics");
+    expect(panel.title).toBe("http_requests_total");
+    expect(panel.metric).toBe("http_requests_total");
+    expect(panel.agg).toBe("sum");
+    expect(panel.rate).toBe(true);
+    expect(panel.grouped).toBe(true);
+    expect(panel.matchers).toEqual([{ name: "service", value: "api" }]);
+  });
+
+  it("builds a Metrics stat panel with /s unit when rate is enabled", () => {
+    const panel = panelFromExplore({
+      signal: "Metrics",
+      kind: "stat",
+      matchers: [{ name: "__name__", value: "http_requests_total" }],
+      agg: "sum",
+      rate: true,
+    });
+    expect(panel.kind).toBe("stat");
+    expect(panel.col_span).toBe(4);
+    expect(panel.title).toBe("http_requests_total (rate/s)");
+    expect(panel.unit).toBe("/s");
+    expect(panel.matchers).toEqual([]);
+  });
+
+  it("defaults Logs to volume, custom SQL to table, and non-Metrics stat to count SQL", () => {
+    expect(allowedPanelKindsForSignal("Logs")).toEqual(["volume", "table", "stat"]);
+    expect(defaultExplorePanelKind({ signal: "Logs", matchers: [] })).toBe("volume");
+    expect(
+      defaultExplorePanelKind({ signal: "Logs", matchers: [], sql: "SELECT * FROM logs LIMIT 5" }),
+    ).toBe("table");
+
+    const vol = panelFromExplore({
+      signal: "Logs",
+      matchers: [{ name: "service", value: "checkout" }],
+    });
+    expect(vol.kind).toBe("volume");
+    expect(vol.title).toBe("Log Volume — service=checkout");
+
+    const traceStat = panelFromExplore({
+      signal: "Traces",
+      kind: "stat",
+      matchers: [{ name: "service.name", value: "api" }],
+    });
+    expect(traceStat.kind).toBe("stat");
+    expect(traceStat.sql).toBe("SELECT count(*) AS total FROM traces");
   });
 });
